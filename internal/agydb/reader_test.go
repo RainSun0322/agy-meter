@@ -1,0 +1,177 @@
+package agydb
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+
+	"agy-meter/internal/agydb/agydbtest"
+)
+
+var t0 = time.Date(2026, 12, 23, 11, 24, 58, 0, time.UTC)
+
+func u(id string, in, cr, think, ans int64) agydbtest.Usage {
+	return agydbtest.Usage{Enum: 1467, ID: id, Input: in, CacheRead: cr, Thinking: think, Answer: ans}
+}
+
+func list(dir string) string {
+	es, _ := os.ReadDir(dir)
+	var n []string
+	for _, e := range es {
+		i, _ := e.Info()
+		n = append(n, fmt.Sprintf("%s:%d:%d", e.Name(), i.Size(), i.ModTime().UnixNano()))
+	}
+	sort.Strings(n)
+	return strings.Join(n, " ")
+}
+
+func TestReadCountsEachCallOnce(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "a b#c%.db") // characters that matter in a URI
+	d := agydbtest.Create(t, path)
+	d.Turn(t0, "gemini-4-neon", "Gemini 4 Neon (High)", u("r1", 12998, 7013, 307, 211))
+	d.Turn(t0.Add(time.Minute), "gemini-4-neon", "Gemini 4 Neon (High)", u("r2", 13988, 7023, 308, 212),
+		agydbtest.Usage{ID: "r2-failed", Input: 50, Answer: 1}, agydbtest.Usage{})
+	d.Compact(t0.Add(2*time.Minute), u("r3", 40718, 7293, 335, 239))
+	d.Close()
+
+	before := list(filepath.Dir(path))
+	calls, note, err := NewReader().Read(path)
+	if err != nil || note != "" {
+		t.Fatal(err, note)
+	}
+	if after := list(filepath.Dir(path)); after != before {
+		t.Errorf("reading left a trace:\n%s\n%s", before, after)
+	}
+	got := map[string]Call{}
+	for _, c := range calls {
+		got[c.ID] = c
+	}
+	if len(calls) != 4 || len(got) != 4 {
+		t.Fatalf("want 4 distinct calls, got %+v", calls)
+	}
+	want := Call{ID: "r1", Time: t0, Model: "gemini-4-neon", Label: "Gemini 4 Neon (High)", Input: 12998, CacheRead: 7013, Output: 518, Thinking: 307}
+	if c := got["r1"]; !c.Time.Equal(t0) || c.Input != want.Input || c.Output != want.Output || c.Thinking != want.Thinking || c.CacheRead != want.CacheRead || c.Model != want.Model || c.Label != want.Label {
+		t.Errorf("r1 = %+v", c)
+	}
+	if c := got["r3"]; c.Model != "gemini-4-neon" || c.Output != 574 || !c.Time.Equal(t0.Add(2*time.Minute)) {
+		t.Errorf("compaction = %+v", c)
+	}
+	if got["r2-failed"].Input != 50 {
+		t.Error("a failed attempt that consumed tokens is missing")
+	}
+	for _, c := range calls {
+		if strings.Contains(fmt.Sprintf("%+v", c), "SECRET") {
+			t.Error("conversation content leaked into", c)
+		}
+	}
+}
+
+func TestIncrementalAndRewind(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "c.db")
+	d := agydbtest.Create(t, path)
+	defer d.Close() // stays open: the reader must cope with a live writer
+	r := NewReader()
+	ids := func() string {
+		t.Helper()
+		calls, _, err := r.Read(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var s []string
+		for _, c := range calls {
+			s = append(s, c.ID)
+		}
+		return strings.Join(s, ",")
+	}
+	d.Turn(t0, "m", "M", u("a", 100, 0, 1, 2))
+	d.Turn(t0, "m", "M", u("b", 200, 0, 1, 2))
+	if got := ids(); got != "a,b" {
+		t.Fatal("first read:", got)
+	}
+	if got := ids(); got != "" {
+		t.Fatal("unchanged rows were decoded again:", got)
+	}
+	d.Turn(t0, "m", "M", u("c", 300, 0, 1, 2))
+	if got := ids(); got != "c" {
+		t.Fatal("incremental read:", got)
+	}
+	d.Rewind(2)
+	d.Turn(t0, "m", "M", u("d", 200, 0, 1, 2)) // same row number and size as b
+	if got := ids(); got != "a,d" {
+		t.Fatal("after rewind:", got)
+	}
+}
+
+func TestFormatErrors(t *testing.T) {
+	dir := t.TempDir()
+	foreign := agydbtest.Create(t, filepath.Join(dir, "foreign.db"))
+	foreign.Exec("DROP TABLE gen_metadata")
+	foreign.Exec("DROP TABLE steps")
+	foreign.Exec("CREATE TABLE conversation_summaries (a)")
+	foreign.Close()
+	if _, _, err := NewReader().Read(foreign.Path); !errors.Is(err, ErrForeign) {
+		t.Error("foreign:", err)
+	}
+	drift := agydbtest.Create(t, filepath.Join(dir, "drift.db"))
+	drift.Exec("ALTER TABLE gen_metadata RENAME COLUMN data TO payload")
+	drift.Close()
+	if _, _, err := NewReader().Read(drift.Path); !errors.Is(err, ErrFormat) {
+		t.Error("drift:", err)
+	}
+	junk := agydbtest.Create(t, filepath.Join(dir, "junk.db"))
+	junk.Exec("INSERT INTO gen_metadata (idx, data) VALUES (0, x'0affffff')")
+	junk.Close()
+	if _, _, err := NewReader().Read(junk.Path); !errors.Is(err, ErrFormat) {
+		t.Error("junk:", err)
+	}
+	odd := agydbtest.Create(t, filepath.Join(dir, "odd.db"))
+	odd.Turn(t0, "m", "M", agydbtest.Usage{ID: "z", Input: 5, Thinking: 10, Answer: 10, Output: 99})
+	odd.Close()
+	if c, note, err := NewReader().Read(odd.Path); err != nil || note == "" || c[0].Output != 99 {
+		t.Error("mismatch must be counted by total and noted:", c, note, err)
+	}
+}
+
+// TestRealDatabases checks a directory written by a real agy, when one is given:
+// AGY_DB_DIR=... AGY_DB_WANT="calls input cache_read output thinking"
+func TestRealDatabases(t *testing.T) {
+	dir := os.Getenv("AGY_DB_DIR")
+	if dir == "" {
+		t.Skip("AGY_DB_DIR not set")
+	}
+	files, _ := filepath.Glob(filepath.Join(dir, "*.db"))
+	seen, r := map[string]Call{}, NewReader()
+	before := list(dir)
+	for _, f := range files {
+		calls, note, err := r.Read(f)
+		if err != nil {
+			t.Fatal(f, err)
+		}
+		if note != "" {
+			t.Log(f, note)
+		}
+		for _, c := range calls {
+			seen[c.ID] = c
+		}
+	}
+	if list(dir) != before {
+		t.Error("reading left a trace")
+	}
+	var in, cr, out, th int64
+	for _, c := range seen {
+		if c.Time.Year() != 2026 || c.Model == "" {
+			t.Errorf("suspicious call %+v", c)
+		}
+		in, cr, out, th = in+c.Input, cr+c.CacheRead, out+c.Output, th+c.Thinking
+	}
+	got := fmt.Sprintf("%d %d %d %d %d", len(seen), in, cr, out, th)
+	t.Log(len(files), "databases:", got)
+	if want := os.Getenv("AGY_DB_WANT"); want != "" && got != want {
+		t.Errorf("got %s, want %s", got, want)
+	}
+}
