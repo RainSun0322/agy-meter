@@ -511,6 +511,16 @@ function editPrice(p) {
   });
 }
 
+// interval offers common intervals in minutes, and any other on request.
+function interval(st, key, label, minutes) {
+  const chosen = st[key], all = [...new Set([...minutes, chosen])].sort((a, b) => a - b);
+  return select([...all.map(m => [m, m ? span(m * 60) : '实时']), ['', '自定义…']], chosen, (v, ev) => {
+    if (v) return run(() => settings({ [key]: +v }));
+    ev.target.value = chosen;
+    edit(label, [{ name: 'minutes', label: '分钟', type: 'number', value: chosen || '' }], x => settings({ [key]: x.minutes ?? 0 }));
+  }, label);
+}
+
 async function preferences() {
   const row = (name, ...value) => el('div', { class: 'row' }, el('span', { class: 'mute' }, name), el('span', {}, value));
   const password = () => edit('修改密码', [
@@ -521,9 +531,12 @@ async function preferences() {
   if (!S.me.user.admin) return [account];
   const [st, ps] = await Promise.all([api('GET', '/api/admin/settings'), api('GET', '/api/admin/prices')]);
   const zones = [...new Set([st.timezone, ...Intl.supportedValuesOf('timeZone')])].filter(Boolean).map(z => [z, z]);
-  return [baseline(st), prices(st, ps), card('常规', null,
+  return [baseline(st), prices(st, ps), card('设备上报', null,
+    row('上报间隔', interval(st, 'report_every', '上报间隔', [0, 5, 10, 15, 30, 60])),
+    row('额度查询', seg([['timed', '定时'], ['used', '有新对话时'], ['off', '关闭']], st.quota_query, v => run(() => settings({ quota_query: v })), '额度查询')),
+    st.quota_query === 'timed' && row('空闲查询间隔', interval(st, 'quota_idle', '空闲查询间隔', [15, 30, 60, 120, 240, 720, 1440]))),
+  card('常规', null,
     row('时区', select([['', `跟随服务器（${st.server_zone}）`], ...zones], st.timezone, v => run(() => settings({ timezone: v })), '时区')),
-    row('定时查询额度', el('input', { type: 'checkbox', checked: st.quota_poll, 'aria-label': '定时查询额度', onchange: () => run(() => settings({ quota_poll: !st.quota_poll })) })),
     row('访问地址', st.public_url)), account];
 }
 

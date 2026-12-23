@@ -56,7 +56,7 @@ func Leave(ctx context.Context) error {
 			if d, err := newDaemon(cfg, q, io.Discard); err == nil {
 				d.homes[0].apiKey = usesAPIKey()
 				d.scan(ctx, time.Now(), true)
-				sendAll(ctx, q, cfg, d.report())
+				sendAll(ctx, q, cfg, d.report(), true)
 			}
 			q.Close()
 		}

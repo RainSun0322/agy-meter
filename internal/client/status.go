@@ -84,6 +84,7 @@ type State struct {
 	Problem  string `json:"problem,omitempty"`
 
 	Accounts []AccountState `json:"accounts,omitempty"`
+	Pace     api.Pace       `json:"pace"`
 }
 
 func (s State) save() {
@@ -112,6 +113,6 @@ func (d *Daemon) writeState(now time.Time, err error, pending int) {
 	} else {
 		s.LastSync = now.Unix()
 	}
-	s.Accounts = d.accounts()
+	s.Accounts, s.Pace = d.accounts(), d.pace
 	s.save()
 }

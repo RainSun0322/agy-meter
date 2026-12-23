@@ -67,7 +67,8 @@ type fake struct {
 	reports []api.Report
 	raw     strings.Builder
 	left    bool
-	noPoll  bool
+	pace    api.Pace
+	quotaAt map[string]int64
 }
 
 func (f *fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -88,7 +89,13 @@ func (f *fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var rep api.Report
 	json.Unmarshal(b, &rep)
 	f.reports = append(f.reports, rep)
-	json.NewEncoder(w).Encode(api.Reply{ServerTime: 1, NoPoll: f.noPoll})
+	for _, q := range rep.Quota {
+		if f.quotaAt == nil {
+			f.quotaAt = map[string]int64{}
+		}
+		f.quotaAt[q.Acct] = max(f.quotaAt[q.Acct], q.At)
+	}
+	json.NewEncoder(w).Encode(api.Reply{ServerTime: 1, QuotaAt: f.quotaAt, Pace: f.pace})
 }
 
 func (f *fake) calls() (out []api.Call) {
@@ -389,6 +396,12 @@ func standIn(dir string, args []string) {
 		args = args[1:]
 	}
 	email, err := os.ReadFile(filepath.Join(dir, who))
+	if len(args) > 0 && args[0] == "usage" {
+		if f, err := os.OpenFile(filepath.Join(dir, "asked"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+			f.WriteString("x")
+			f.Close()
+		}
+	}
 	switch cmd := strings.Join(args, " "); {
 	case cmd == "--version" || len(args) == 0:
 		os.Stdout.WriteString(map[bool]string{true: "1.5.24\n", false: "1.6.3\n"}[old])
@@ -694,7 +707,7 @@ func (r *rig) download() {
 			r.t.Fatal("the download does not end")
 		}
 	}
-	r.run(8)
+	r.run(16)
 }
 
 // A Windows machine as reported: the App is signed in, which brings no agy, and the one of
@@ -816,7 +829,7 @@ func TestAppWithAnOldAgyOnly(t *testing.T) {
 	r.start(&cfg)
 	r.run(3)
 	r.now = r.now.Add(2 * time.Minute)
-	r.run(1)
+	r.run(3)
 	if spareAgy() != "" {
 		t.Error("the client's own copy was kept although the machine has a newer agy")
 	}
@@ -893,37 +906,5 @@ func TestWhichProgram(t *testing.T) {
 	r.run(12)
 	if len(r.srv.calls()) != before+n {
 		t.Error("sent more than once more")
-	}
-}
-
-func TestServerStopsPolling(t *testing.T) {
-	r := newRig(t)
-	r.d.q.Close()
-	usage, _ := filepath.Abs(filepath.Join("..", "agycli", "testdata", "usage_family.json"))
-	signedIn := t.TempDir()
-	t.Setenv("AGY_STANDIN", signedIn)
-	t.Setenv("AGY_STANDIN_USAGE", usage)
-	os.WriteFile(filepath.Join(signedIn, "own"), []byte("alice@gmail.com"), 0o600)
-	self, _ := os.Executable()
-	cfg := *r.d.cfg
-	cfg.Agy = self
-	r.start(&cfg)
-	r.d.noPoll = true
-	r.srv.noPoll = true
-	r.run(8)
-	for _, rep := range r.srv.reports {
-		if len(rep.Quota) != 0 {
-			t.Fatal("asked for the quota although the server does not want that")
-		}
-	}
-	r.srv.noPoll = false
-	r.now = r.now.Add(10 * time.Minute) // the next heartbeat brings the change
-	r.run(12)
-	n := 0
-	for _, rep := range r.srv.reports {
-		n += len(rep.Quota)
-	}
-	if n != 4 {
-		t.Errorf("%d readings after allowing it again", n)
 	}
 }

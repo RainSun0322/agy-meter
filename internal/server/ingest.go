@@ -20,6 +20,7 @@ import (
 const (
 	maxReport = 4 << 20 // after decompression
 	maxTokens = 1 << 32
+	offline   = 15 * 60 // seconds without a sign of life: three heartbeats were missed
 )
 
 func readReport(w http.ResponseWriter, r *http.Request, v any) error {
@@ -200,19 +201,32 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request) error {
 			s.log.Print(err)
 		}
 	}
-	poll := true
-	if err := setting(r.Context(), s.db, "quota_poll", &poll); err != nil {
+	if out.Pace, err = s.paceFor(r.Context(), d.id); err != nil {
 		return err
-	}
-	if out.NoPoll = !poll; out.NoPoll {
-		for _, a := range in.Accounts { // clients before 0.2.1 only skip what was read just now
-			out.QuotaAt[a.Key] = max(in.SentAt, out.QuotaAt[a.Key])
-		}
 	}
 	if len(in.Quota) > 0 {
 		s.hooks.evaluate(r.Context())
 	}
 	return reply(w, out)
+}
+
+// paceFor returns what one device is asked to do. Idle devices with the same account would all
+// become curious at the same moment. So each waits longer than the ones before it, which gives
+// it time to learn from a heartbeat that somebody has asked already.
+func (s *Server) paceFor(ctx context.Context, device int64) (out api.Pace, err error) {
+	p, err := s.pace(ctx)
+	if err != nil {
+		return out, err
+	}
+	out.Every, out.NoPoll = int64(p.Every)*60, p.Query == queryOff
+	if p.Query != queryTimed {
+		return out, nil
+	}
+	var before int64
+	err = s.db.QueryRowContext(ctx, `SELECT count(DISTINCT d.id) FROM device_accounts mine JOIN device_accounts x ON x.account_id=mine.account_id AND x.device_id<mine.device_id AND x.current=1
+		JOIN devices d ON d.id=x.device_id WHERE mine.device_id=? AND mine.current=1 AND d.token IS NOT NULL AND d.seen_at>?`, device, s.now().Unix()-offline).Scan(&before)
+	out.Idle = int64(max(p.Idle, p.Every))*60 + before*600
+	return out, err
 }
 
 func validCall(c *api.Call, now int64) bool {

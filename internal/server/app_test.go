@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"io"
@@ -175,6 +176,7 @@ INSERT INTO users(username,admin,group_id,salt,created_at) VALUES('boss',1,1,x'0
 INSERT INTO devices(user_id,name,os,arch,created_at) VALUES(1,'pc','linux','amd64',0);
 INSERT INTO usage VALUES(300,1,0,'m',0,2,30,4,5,60,7),(600,1,0,'m',0,1,1,1,1,1,1);
 INSERT INTO seen VALUES(1,x'01');
+INSERT INTO settings VALUES('quota_poll','false');
 PRAGMA user_version = 1;`); err != nil {
 		t.Fatal(err)
 	}
@@ -191,6 +193,9 @@ PRAGMA user_version = 1;`); err != nil {
 		s.db.QueryRow(`SELECT count(*) FROM pragma_index_list('usage') WHERE name='usage_device'`).Scan(&fk)
 		if version != len(migrations)+1 || rows != 2 || input != 31 || thinking != 8 || app != 0 || seen != 1 || fk != 1 {
 			t.Error(version, rows, input, thinking, app, seen, fk)
+		}
+		if p, err := s.pace(context.Background()); err != nil || p != (pace{0, queryOff, 60}) {
+			t.Errorf("quota queries were switched off: %+v %v", p, err)
 		}
 		s.Close()
 	}

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"agy-meter/internal/agycli"
@@ -23,11 +24,10 @@ const (
 	hotFor        = 10 * time.Minute // keep checking a file this long after a change
 	redecodeEvery = 5 * time.Minute  // decode all rows of an active file again
 	heartbeat     = 5 * time.Minute
-	accountEvery  = 2 * time.Minute // at most, when sessions start
-	quiet         = time.Minute     // after this long, somebody else may be signed in
-	quotaActive   = 15 * time.Minute
-	quotaIdle     = time.Hour
-	quotaMemoryMB = 600 // agy usage was seen to need almost 300 MB
+	accountEvery  = 2 * time.Minute  // at most, when sessions start
+	quiet         = time.Minute      // after this long, somebody else may be signed in
+	quotaEvery    = 15 * time.Minute // at most, while usage is reported at once
+	quotaMemoryMB = 600              // agy usage was seen to need almost 300 MB
 )
 
 type watched struct {
@@ -49,7 +49,6 @@ type Daemon struct {
 	homes     []*home // the user's own first
 	lastHomes time.Time
 	changed   bool // what `status` shows has to be written again
-	noPoll    bool // the server does not want agy to be asked for the quota
 	files     map[string]*watched
 	dirs      map[string]time.Time
 	lastFull  time.Time
@@ -61,8 +60,13 @@ type Daemon struct {
 
 	spare *spare
 
+	pace   api.Pace    // what the server wishes, as far as known
+	told   bool        // by the server, since the start
+	silent atomic.Bool // agy must not be asked for the quota
+
 	readings map[string]api.Reading // last one queued, by account and bucket
-	quotaAt  map[string]int64       // as known by the server
+	quotaAt  map[string]int64       // when the quota of an account was last read, here or elsewhere
+	usedAt   map[string]int64       // when an account was last seen in use on this device
 	polling  bool
 	pollDone chan pollResult
 
@@ -82,6 +86,11 @@ func newDaemon(cfg *Config, q *Queue, out io.Writer) (*Daemon, error) {
 	d := &Daemon{cfg: cfg, q: q, rd: agydb.NewReader(), log: log.New(out, "", log.LstdFlags), files: map[string]*watched{},
 		dirs: map[string]time.Time{}, problems: map[string]string{}, readings: map[string]api.Reading{}, quotaAt: map[string]int64{},
 		pollDone: make(chan pollResult, 1), syncDone: make(chan syncResult, 1), up: uploader{cfg: cfg}, spare: newSpare()}
+	d.follow(ReadState().Pace)
+	var err error
+	if d.usedAt, err = q.lastUsed(); err != nil {
+		return nil, err
+	}
 	stamps, err := q.stamps()
 	if err != nil {
 		return nil, err
@@ -276,9 +285,10 @@ func (d *Daemon) readFile(ctx context.Context, now time.Time, path string, w *wa
 		if w.home.apiKey && strings.Contains(filepath.ToSlash(path), "/antigravity-cli/") {
 			acct = func(int64) string { return api.AcctAPIKey }
 		}
-		var n int
-		if n, err = d.q.addCalls(d.cfg, path, stampText(s), calls, acct, w.home.appOf); n > 0 {
-			w.home.lastCall = now
+		var used map[string]bool
+		used, err = d.q.addCalls(d.cfg, path, stampText(s), calls, acct, w.home.appOf)
+		for who := range used {
+			d.usedAt[who] = now.Unix()
 			d.up.wake()
 		}
 	}
@@ -290,32 +300,32 @@ func (d *Daemon) readFile(ctx context.Context, now time.Time, path string, w *wa
 	w.stamp = stampText(s)
 }
 
-// maybePoll asks agy for the quota where the last reading is old, one home at a time.
+// maybePoll asks agy for the quota where the last reading is old, one home at a time. Before
+// the server has answered it is not known whether that is wanted, or what others have read.
 func (d *Daemon) maybePoll(ctx context.Context, now time.Time) {
 	for _, h := range d.homes {
-		if d.polling || d.noPoll {
+		if d.polling || d.pace.NoPoll || !d.told {
 			return
 		}
 		d.poll(ctx, now, h)
 	}
 }
 
+// quotaIsOld reports whether the last reading of an account says too little: it was used
+// since then, or the server wants to know every now and then. An account that nobody has
+// read yet is always worth a question.
+func (d *Daemon) quotaIsOld(now time.Time, acct string) bool {
+	last, every := d.quotaAt[acct], d.up.every // another device or home may have asked as well
+	if every == 0 {
+		every = quotaEvery
+	}
+	age, idle := now.Sub(time.Unix(last, 0)), time.Duration(d.pace.Idle)*time.Second
+	return last == 0 || d.usedAt[acct] > last && age >= every || idle > 0 && age >= max(idle, d.up.every)
+}
+
 func (d *Daemon) poll(ctx context.Context, now time.Time, h *home) {
 	cur, err := d.q.lastLogin(h.id)
-	if err != nil || cur.key == "" || h.pollNext.After(now) {
-		return
-	}
-	every := quotaIdle
-	if now.Sub(h.lastCall) < quotaActive {
-		every = quotaActive
-	}
-	last := d.quotaAt[cur.key] // another device or home may have asked for the same account
-	for _, r := range d.readings {
-		if r.Acct == cur.key {
-			last = max(last, r.At)
-		}
-	}
-	if now.Unix()-last < int64(every/time.Second) {
+	if err != nil || cur.key == "" || h.pollNext.After(now) || !d.quotaIsOld(now, cur.key) {
 		return
 	}
 	h.pollNext = now.Add(5 * time.Minute)
@@ -326,9 +336,12 @@ func (d *Daemon) poll(ctx context.Context, now time.Time, h *home) {
 	go func() {
 		ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 		defer cancel()
-		r := pollResult{home: h, at: time.Now()}
+		r := pollResult{home: h, at: now}
 		if r.email, r.err = h.account(ctx); r.err == nil {
 			r.rs, r.err = h.usage(ctx)
+		}
+		for i := range r.rs {
+			r.rs[i].At = now.Unix() // what is used from here on may be missing
 		}
 		d.pollDone <- r
 	}()
@@ -357,6 +370,7 @@ func (d *Daemon) addReadings(key string, rs []api.Reading) {
 	var out []api.Reading
 	for _, r := range rs {
 		r.Acct = key
+		d.quotaAt[key] = max(d.quotaAt[key], r.At)
 		last, ok := d.readings[key+"|"+r.Bucket]
 		moved := r.Remaining != last.Remaining || max(r.ResetAt-last.ResetAt, last.ResetAt-r.ResetAt) > 90
 		if ok && !moved && r.At-last.At < int64(heartbeat/time.Second) {
@@ -374,10 +388,24 @@ func (d *Daemon) addReadings(key string, rs []api.Reading) {
 	d.up.wake()
 }
 
+// follow takes over what the server wishes.
+func (d *Daemon) follow(p api.Pace) {
+	if d.pace.NoPoll && !p.NoPoll {
+		for _, h := range d.homes {
+			if h.stale { // an old agy can now say at least whether anybody is signed in
+				h.asked = time.Time{}
+			}
+		}
+	}
+	d.pace, d.up.every = p, time.Duration(p.Every)*time.Second
+	d.silent.Store(p.NoPoll)
+}
+
 type syncResult struct {
-	noPoll  bool
+	pace    api.Pace
 	quotaAt map[string]int64
 	pending int
+	sent    bool // something new
 	err     error
 }
 
@@ -388,24 +416,33 @@ func (d *Daemon) sync(ctx context.Context, now time.Time) {
 	case r := <-d.syncDone:
 		d.syncing = false
 		for k, at := range r.quotaAt {
-			d.quotaAt[k] = at
+			d.quotaAt[k] = max(d.quotaAt[k], at)
 		}
 		if r.err != nil {
 			d.log.Printf("上报失败：%v", r.err)
 			d.up.failed(now)
 		} else {
-			d.up.ok(now)
-			d.noPoll = r.noPoll
+			d.up.ok(now, r.sent)
+			d.follow(r.pace)
+			if d.told = true; r.pending > 0 {
+				d.up.wake()
+			}
 		}
 		d.writeState(now, r.err, r.pending)
 	default:
 	}
-	if d.syncing || !d.up.due(now) {
+	contact, all := d.up.due(now)
+	if d.up.every > 0 && !d.told {
+		all = false // the first report can take a reading along that nobody has asked for yet
+	}
+	if d.syncing || !contact || all && d.up.every > 0 && d.polling { // so can this one
 		return
 	}
-	d.syncing, d.up.woken = true, false
+	if d.syncing = true; all {
+		d.up.woken = false
+	}
 	base := d.report()
-	go func() { d.syncDone <- sendAll(ctx, d.q, d.up.cfg, base) }()
+	go func() { d.syncDone <- sendAll(ctx, d.q, d.up.cfg, base, all) }()
 }
 
 func (d *Daemon) report() api.Report {
@@ -413,15 +450,17 @@ func (d *Daemon) report() api.Report {
 		Client: api.Client{Version: api.Version, OS: runtime.GOOS, Arch: runtime.GOARCH, Agy: d.agyVersion}}
 }
 
-// sendAll sends every waiting record in batches, or one empty report as a heartbeat.
-func sendAll(ctx context.Context, q *Queue, cfg *Config, base api.Report) (r syncResult) {
+// sendAll sends every waiting record in batches, or, unless all is set, one report that only
+// says how many there are.
+func sendAll(ctx context.Context, q *Queue, cfg *Config, base api.Report, all bool) (r syncResult) {
 	c := httpClient()
 	for {
-		rep := base
+		rep, done := base, func() error { return nil }
 		rep.SentAt = time.Now().Unix()
-		done, err := q.batch(&rep)
-		if err != nil {
-			r.err = err
+		if r.err = q.whoIsIn(&rep); r.err == nil && all {
+			done, r.err = q.batch(&rep)
+		}
+		if r.err != nil {
 			return
 		}
 		r.pending, _ = q.pending()
@@ -433,8 +472,9 @@ func sendAll(ctx context.Context, q *Queue, cfg *Config, base api.Report) (r syn
 		if r.err = done(); r.err != nil {
 			return
 		}
-		r.quotaAt, r.noPoll, r.pending = reply.QuotaAt, reply.NoPoll, rep.Pending
-		if rep.Pending == 0 {
+		r.quotaAt, r.pace, r.pending = reply.QuotaAt, reply.Pace, rep.Pending
+		r.sent = r.sent || len(rep.Usage)+len(rep.Quota) > 0
+		if !all || rep.Pending == 0 {
 			return
 		}
 	}

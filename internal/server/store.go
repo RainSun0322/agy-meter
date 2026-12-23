@@ -105,6 +105,9 @@ var migrations = []string{
 	DROP TABLE usage;
 	ALTER TABLE usage_new RENAME TO usage;
 	ALTER TABLE seen ADD COLUMN app INTEGER NOT NULL DEFAULT 0;`,
+	// Asking for the quota used to be on or off.
+	`INSERT INTO settings SELECT 'pace','{"quota_query":"off","quota_idle":60}' FROM settings WHERE key='quota_poll' AND value='false';
+	DELETE FROM settings WHERE key='quota_poll';`,
 }
 
 func Open(cfg Config) (*Server, error) {

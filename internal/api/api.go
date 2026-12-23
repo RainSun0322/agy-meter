@@ -102,8 +102,17 @@ type Reply struct {
 	// so that several devices on one account do not all query it.
 	QuotaAt map[string]int64 `json:"quota_at,omitempty"`
 	Version string           `json:"version"`
+	Pace
+}
+
+// Pace is how often a device should report and ask agy for the quota.
+type Pace struct {
 	// NoPoll asks the client not to run agy for the quota by itself.
 	NoPoll bool `json:"no_poll,omitempty"`
+	// Every is how many seconds to leave between reports of new usage; 0 sends it at once.
+	Every int64 `json:"every,omitempty"`
+	// Idle is after how many seconds to ask for the quota although nothing was used; 0 for never.
+	Idle int64 `json:"idle,omitempty"`
 }
 
 // Manifest lists the client builds the server offers.

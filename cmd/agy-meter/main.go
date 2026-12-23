@@ -178,8 +178,12 @@ func status() error {
 	if len(accounts) == 0 {
 		accounts = []string{"还没有发现会话"}
 	}
-	fmt.Printf("版本      %s\n设备      %s（归属 %s）\n服务端    %s\n后台程序  %s\n当前账号  %s\n上次上报  %s\n待上报    %d 条\n",
-		api.Version, cfg.Device, cfg.Owner, cfg.Server, running, strings.Join(accounts, "\n          "), at(s.LastSync), s.Pending)
+	every := ""
+	if s.Pace.Every > 0 {
+		every = fmt.Sprintf("，每 %d 分钟上报一次", s.Pace.Every/60)
+	}
+	fmt.Printf("版本      %s\n设备      %s（归属 %s）\n服务端    %s\n后台程序  %s\n当前账号  %s\n上次联系  %s\n待上报    %d 条%s\n",
+		api.Version, cfg.Device, cfg.Owner, cfg.Server, running, strings.Join(accounts, "\n          "), at(s.LastSync), s.Pending, every)
 	if s.Error != "" {
 		fmt.Printf("最近错误  %s（%s）\n", s.Error, at(s.LastTry))
 	}

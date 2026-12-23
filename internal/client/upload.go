@@ -26,8 +26,9 @@ var errRevoked = errors.New("服务端拒绝了本设备的令牌（设备或子
 // uploader decides when to send.
 type uploader struct {
 	cfg   *Config
-	last  time.Time
-	next  time.Time
+	every time.Duration // to leave between reports of new usage, as the server wishes
+	sent  time.Time     // when the server last got something new
+	next  time.Time     // the next sign of life, or attempt
 	delay time.Duration
 	woken bool
 }
@@ -40,14 +41,18 @@ func httpClient() *http.Client {
 
 func (u *uploader) wake() { u.woken = true }
 
-// due reports whether to send now: shortly after new data, otherwise as a heartbeat,
-// and never before a failure's delay has passed.
-func (u *uploader) due(now time.Time) bool {
-	return (u.woken && u.delay == 0 && now.Sub(u.last) >= 10*time.Second) || !now.Before(u.next)
+// due reports whether to contact the server now, and whether with all that is waiting. New
+// data goes out as often as the server wishes, a heartbeat in between says that the device is
+// still there, and nothing happens before a failure's delay has passed.
+func (u *uploader) due(now time.Time) (contact, all bool) {
+	all = now.Sub(u.sent) >= max(10*time.Second, u.every)
+	return u.woken && u.delay == 0 && all || !now.Before(u.next), all
 }
 
-func (u *uploader) ok(now time.Time) {
-	u.last, u.delay, u.next = now, 0, now.Add(jitter(heartbeat))
+func (u *uploader) ok(now time.Time, sent bool) {
+	if u.delay, u.next = 0, now.Add(jitter(heartbeat)); sent {
+		u.sent = now
+	}
 }
 
 func (u *uploader) failed(now time.Time) {

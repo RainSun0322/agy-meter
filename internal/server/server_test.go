@@ -1275,24 +1275,75 @@ func TestFallbackAccountOfADevice(t *testing.T) {
 	}
 }
 
-func TestQuotaPollingCanBeSwitchedOff(t *testing.T) {
+// How often devices report and ask for the quota is up to the administrator.
+func TestPaceOfDevices(t *testing.T) {
 	w := newWorld(t)
 	d := w.device(0, "pc")
+	for _, x := range []struct {
+		body string
+		want api.Pace
+		show pace
+	}{
+		{`{}`, api.Pace{Idle: 3600}, pace{0, "timed", 60}},
+		{`{"quota_query":"used"}`, api.Pace{}, pace{0, "used", 60}},
+		{`{"report_every":30}`, api.Pace{Every: 1800}, pace{30, "used", 60}},
+		{`{"quota_idle":240}`, api.Pace{Every: 1800}, pace{30, "used", 240}},
+		{`{"timezone":"Asia/Tokyo"}`, api.Pace{Every: 1800}, pace{30, "used", 240}},
+		{`{"quota_query":"timed"}`, api.Pace{Every: 1800, Idle: 14400}, pace{30, "timed", 240}},
+		{`{"quota_query":"off","report_every":0}`, api.Pace{NoPoll: true}, pace{0, "off", 240}},
+	} {
+		w.admn.ok("PUT", "/api/admin/settings", x.body, nil)
+		if _, r := d.send(api.Report{}); r.Pace != x.want {
+			t.Errorf("%s: devices are told %+v", x.body, r.Pace)
+		}
+		var st settings
+		if w.admn.ok("GET", "/api/admin/settings", "", &st); st.pace != x.show {
+			t.Errorf("%s: the panel shows %+v", x.body, st.pace)
+		}
+	}
+	for _, body := range []string{`{"report_every":4}`, `{"report_every":-5}`, `{"report_every":1441}`, `{"quota_idle":0}`, `{"quota_idle":1441}`, `{"quota_query":""}`, `{"quota_query":"always"}`} {
+		if code, _ := w.admn.do("PUT", "/api/admin/settings", body); code != 400 {
+			t.Errorf("%s: %d", body, code)
+		}
+	}
+	if p, _ := w.s.pace(context.Background()); p != (pace{0, "off", 240}) {
+		t.Errorf("%+v", p)
+	}
 	report := api.Report{Accounts: []api.Account{acct("main", true)}, Quota: w.gauges("main", w.now.Add(-time.Hour), .5, .5, .5, .5)}
-	if _, r := d.send(report); r.NoPoll || r.QuotaAt[key("main")] != w.now.Add(-time.Hour).Unix() {
+	if _, r := d.send(report); r.QuotaAt[key("main")] != w.now.Add(-time.Hour).Unix() {
 		t.Errorf("%+v", r)
 	}
-	w.admn.ok("PUT", "/api/admin/settings", `{"quota_poll":false}`, nil)
-	if _, r := d.send(report); !r.NoPoll || r.QuotaAt[key("main")] != w.now.Unix() {
-		t.Errorf("an old client has to think the reading is fresh: %+v", r)
+}
+
+func TestIdleDevicesDoNotAskAtTheSameTime(t *testing.T) {
+	w := newWorld(t)
+	main, both, side := api.Report{Accounts: []api.Account{acct("main", true)}}, api.Report{Accounts: []api.Account{acct("main", true), acct("side", true)}}, api.Report{Accounts: []api.Account{acct("side", true), acct("main", false)}}
+	a, b, c, d := w.device(0, "a"), w.device(0, "b"), w.device(0, "c"), w.device(0, "d")
+	idle := func() (out [4]int64) {
+		for range 2 {
+			for i, x := range []struct {
+				*dev
+				api.Report
+			}{{a, main}, {b, main}, {c, both}, {d, side}} {
+				if x.dev != nil {
+					_, r := x.send(x.Report)
+					out[i] = r.Idle / 60
+				}
+			}
+		}
+		return
 	}
-	var st settings
-	if w.admn.ok("GET", "/api/admin/settings", "", &st); st.Poll {
-		t.Error("the panel does not show it")
+	if got := idle(); got != [4]int64{60, 70, 80, 70} { // d only has company in c
+		t.Error(got)
 	}
-	w.admn.ok("PUT", "/api/admin/settings", `{"quota_poll":true}`, nil)
-	if _, r := d.send(report); r.NoPoll {
-		t.Errorf("%+v", r)
+	w.admn.ok("PUT", "/api/admin/settings", `{"report_every":90}`, nil)
+	if got := idle(); got != [4]int64{90, 100, 110, 100} {
+		t.Error("nobody has to ask more often than it reports:", got)
+	}
+	a = nil // goes offline, and the next one takes over
+	w.now = w.now.Add(20 * time.Minute)
+	if got := idle(); got != [4]int64{0, 90, 100, 100} {
+		t.Error(got)
 	}
 }
 

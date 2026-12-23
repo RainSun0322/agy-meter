@@ -104,31 +104,52 @@ func (q *Queue) stamps() (map[string]string, error) {
 
 func stampText(s agydb.Stamp) string { return fmt.Sprint(s) }
 
-// addCalls stores the calls of one database together with its stamp, and returns how many
-// have to be sent. acct decides whom a call belongs to by its time, app which program made
-// it. Calls that were sent without the program go out again.
-func (q *Queue) addCalls(cfg *Config, path, stamp string, calls []agydb.Call, acct func(ts int64) string, app func(origin int) string) (int, error) {
+// addCalls stores the calls of one database together with its stamp, and returns the accounts
+// of those that have to be sent. acct decides whom a call belongs to by its time, app which
+// program made it. Calls that were sent without the program go out again.
+func (q *Queue) addCalls(cfg *Config, path, stamp string, calls []agydb.Call, acct func(ts int64) string, app func(origin int) string) (used map[string]bool, err error) {
 	tx, err := q.db.Begin()
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	defer tx.Rollback()
-	added := 0
+	used = map[string]bool{}
 	for _, c := range calls {
 		ts := c.Time.Unix()
+		who := acct(ts)
 		r, err := tx.Exec(`INSERT INTO calls(id,ts,acct,model,label,input,cache_read,cache_write,output,thinking,app) VALUES(?,?,?,?,?,?,?,?,?,?,?)
 			ON CONFLICT DO UPDATE SET app=excluded.app, sent=0 WHERE app=''`,
-			cfg.callID(c.ID), ts, acct(ts), c.Model, c.Label, c.Input, c.CacheRead, c.CacheWrite, c.Output, c.Thinking, app(c.Origin))
+			cfg.callID(c.ID), ts, who, c.Model, c.Label, c.Input, c.CacheRead, c.CacheWrite, c.Output, c.Thinking, app(c.Origin))
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
-		n, _ := r.RowsAffected()
-		added += int(n)
+		if n, _ := r.RowsAffected(); n > 0 {
+			used[who] = true
+		}
 	}
 	if _, err := tx.Exec(`INSERT INTO files VALUES(?,?) ON CONFLICT(path) DO UPDATE SET stamp=excluded.stamp`, path, stamp); err != nil {
-		return 0, err
+		return nil, err
 	}
-	return added, tx.Commit()
+	return used, tx.Commit()
+}
+
+// lastUsed returns when each account was last used on this device.
+func (q *Queue) lastUsed() (map[string]int64, error) {
+	rows, err := q.db.Query(`SELECT acct,max(ts) FROM calls GROUP BY acct`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int64{}
+	for rows.Next() {
+		var acct string
+		var ts int64
+		if err := rows.Scan(&acct, &ts); err != nil {
+			return nil, err
+		}
+		out[acct] = ts
+	}
+	return out, rows.Err()
 }
 
 type login struct {
@@ -218,6 +239,46 @@ func (q *Queue) pending() (n int, err error) {
 	return
 }
 
+// whoIsIn adds the accounts that were ever signed in to a report.
+func (q *Queue) whoIsIn(rep *api.Report) error {
+	rows, err := q.db.Query(signedInNow)
+	if err != nil {
+		return err
+	}
+	current := map[string]bool{}
+	for rows.Next() {
+		var home, key string
+		if err := rows.Scan(&home, &key); err != nil {
+			rows.Close()
+			return err
+		}
+		current[key] = true
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	rows, err = q.db.Query(`SELECT key,email,plan FROM signins WHERE key<>'' AND key<>? ORDER BY ts`, api.AcctAPIKey)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	accts := map[string]int{}
+	for rows.Next() {
+		a := api.Account{}
+		if err := rows.Scan(&a.Key, &a.Email, &a.Plan); err != nil {
+			return err
+		}
+		a.Current = current[a.Key]
+		if i, ok := accts[a.Key]; ok {
+			rep.Accounts[i] = a
+			continue
+		}
+		accts[a.Key] = len(rep.Accounts)
+		rep.Accounts = append(rep.Accounts, a)
+	}
+	return rows.Err()
+}
+
 // batch fills a report with the oldest unsent data. The returned function forgets it
 // once the server has confirmed.
 func (q *Queue) batch(rep *api.Report) (done func() error, err error) {
@@ -248,44 +309,6 @@ func (q *Queue) batch(rep *api.Report) (done func() error, err error) {
 			return nil, err
 		}
 		rep.Quota = append(rep.Quota, r)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	rows, err = q.db.Query(signedInNow)
-	if err != nil {
-		return nil, err
-	}
-	current := map[string]bool{}
-	for rows.Next() {
-		var home, key string
-		if err := rows.Scan(&home, &key); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		current[key] = true
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	rows, err = q.db.Query(`SELECT key,email,plan FROM signins WHERE key<>'' AND key<>? ORDER BY ts`, api.AcctAPIKey)
-	if err != nil {
-		return nil, err
-	}
-	accts := map[string]int{}
-	for rows.Next() {
-		a := api.Account{}
-		if err := rows.Scan(&a.Key, &a.Email, &a.Plan); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		a.Current = current[a.Key]
-		if i, ok := accts[a.Key]; ok {
-			rep.Accounts[i] = a
-			continue
-		}
-		accts[a.Key] = len(rep.Accounts)
-		rep.Accounts = append(rep.Accounts, a)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

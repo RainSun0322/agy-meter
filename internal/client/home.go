@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"agy-meter/internal/agycli"
@@ -31,7 +32,6 @@ type home struct {
 	asked    time.Time // when agy was last asked who is signed in
 	vacant   time.Time // when nobody was signed in for certain, or the directory did not exist
 	changed  time.Time // when a conversation last changed
-	lastCall time.Time // when a call was last read
 	pollNext time.Time // no question about the quota before
 	apiKey   bool
 	note     string // why the account is unknown, if agy could not tell
@@ -48,7 +48,8 @@ type asker struct {
 	log      string
 	flags    []string
 	env      []string
-	apart    []string // where the App keeps a sign-in that agy cannot see
+	apart    []string     // where the App keeps a sign-in that agy cannot see
+	silent   *atomic.Bool // set while agy must not be asked for the quota
 
 	mu     sync.Mutex
 	last   string // the program that knew the account
@@ -86,10 +87,11 @@ func (a *asker) account(ctx context.Context) (string, error) {
 		}
 		return email, err
 	}
-	if paths[0] != a.owner() {
+	if paths[0] != a.owner() || a.silent != nil && a.silent.Load() {
 		return "", old
 	}
-	// An old agy can tell at least whether anybody signed in with itself. That takes longer.
+	// An old agy can tell at least whether anybody signed in with itself, when it is asked for
+	// the quota. That takes longer.
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if time.Since(a.probed) > time.Hour {
@@ -252,7 +254,7 @@ func (d *Daemon) refreshHomes(now time.Time) {
 	d.homes = findHomes(d.cfg, file("agy.log"))
 	here := map[string]bool{}
 	for i, h := range d.homes {
-		here[h.id] = true
+		here[h.id], h.silent = true, &d.silent
 		if old := known[h.id]; old != nil {
 			d.homes[i] = old
 		} else {

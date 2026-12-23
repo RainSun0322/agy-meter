@@ -308,7 +308,7 @@ func (s *Server) devices(w http.ResponseWriter, r *http.Request, v *Viewer) erro
 		if err := rows.Scan(&d.ID, &d.Name, &d.OS, &d.Arch, &d.Version, &d.Agy, &d.Owner, &d.Group, &d.OwnGroup, &d.Seen, &d.Active, &d.Pending, &d.Problem, &current, &d.Unknown, &d.Fallback); err != nil {
 			return err
 		}
-		d.Online = d.Active && now-d.Seen < 15*60 // three missed heartbeats
+		d.Online = d.Active && now-d.Seen < offline
 		d.Outdated = d.Active && d.Version != "" && d.Version != api.Version
 		var signedIn []string
 		for _, id := range strings.Split(current, ",") {
@@ -529,6 +529,37 @@ func (s *Server) savePool(w http.ResponseWriter, r *http.Request, v *Viewer) err
 	return done(w)
 }
 
+// pace is how often devices report and ask agy for the quota. Times are in minutes.
+type pace struct {
+	Every int    `json:"report_every"` // between reports of new usage; 0 sends it at once
+	Query string `json:"quota_query"`
+	Idle  int    `json:"quota_idle"` // between queries while nothing is used, for queryTimed
+}
+
+const (
+	queryTimed = "timed" // before a report of new usage, and now and then without any
+	queryUsed  = "used"  // only before a report of new usage
+	queryOff   = "off"
+)
+
+func (s *Server) pace(ctx context.Context) (p pace, err error) {
+	p = pace{Query: queryTimed, Idle: 60}
+	return p, setting(ctx, s.db, "pace", &p)
+}
+
+func (p pace) valid() error {
+	const shortest, longest = 5, 24 * 60 // a query takes agy several seconds and 300 MB
+	switch {
+	case p.Every != 0 && (p.Every < shortest || p.Every > longest):
+		return bad("上报间隔需要在 %d 到 %d 分钟之间", shortest, longest)
+	case p.Idle < shortest || p.Idle > longest:
+		return bad("空闲查询间隔需要在 %d 到 %d 分钟之间", shortest, longest)
+	case p.Query != queryTimed && p.Query != queryUsed && p.Query != queryOff:
+		return bad("未知的查询方式")
+	}
+	return nil
+}
+
 type settings struct {
 	Base     map[string]float64  `json:"pro_base"`
 	Timezone string              `json:"timezone"` // empty while following the server
@@ -538,20 +569,23 @@ type settings struct {
 	Buckets  []*gauge            `json:"buckets"`
 	Estimate map[string]estimate `json:"estimates"`
 	Public   string              `json:"public_url"`
-	Poll     bool                `json:"quota_poll"` // clients run agy for the quota by themselves
+	pace
 }
 
 func (s *Server) getSettings(w http.ResponseWriter, r *http.Request, v *Viewer) error {
 	ctx := r.Context()
-	out := settings{Zone: s.now().In(time.Local).Format("UTC-07:00"), Public: s.base(r), Poll: true}
+	out := settings{Zone: s.now().In(time.Local).Format("UTC-07:00"), Public: s.base(r)}
 	var err error
+	if out.pace, err = s.pace(ctx); err != nil {
+		return err
+	}
 	if out.Estimate, err = s.estimates(ctx); err != nil {
 		return err
 	}
 	if out.Base, err = s.proBase(ctx); err != nil {
 		return err
 	}
-	if err := errors.Join(setting(ctx, s.db, "timezone", &out.Timezone), setting(ctx, s.db, "price_feed", &out.Feed), setting(ctx, s.db, "price_feed_state", &out.State), setting(ctx, s.db, "quota_poll", &out.Poll)); err != nil {
+	if err := errors.Join(setting(ctx, s.db, "timezone", &out.Timezone), setting(ctx, s.db, "price_feed", &out.Feed), setting(ctx, s.db, "price_feed_state", &out.State)); err != nil {
 		return err
 	}
 	known := map[string]string{"gemini-5h": "5h", "gemini-weekly": "weekly", "3p-5h": "5h", "3p-weekly": "weekly"}
@@ -578,17 +612,21 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request, v *Viewer) 
 }
 
 func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request, v *Viewer) error {
-	var in struct {
+	ctx := r.Context()
+	old, err := s.pace(ctx)
+	if err != nil {
+		return err
+	}
+	in := struct {
 		Base     map[string]float64 `json:"pro_base"`
 		Timezone *string            `json:"timezone"`
 		Feed     *string            `json:"price_feed"`
-		Poll     *bool              `json:"quota_poll"`
 		Factor   map[string]float64 `json:"quota_factor"` // merged; 1 removes an entry
-	}
+		pace
+	}{pace: old}
 	if err := decode(r, &in); err != nil {
 		return err
 	}
-	ctx := r.Context()
 	if len(in.Factor) > 0 {
 		all, err := s.factors(ctx)
 		if err != nil {
@@ -606,8 +644,11 @@ func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request, v *Viewer)
 			return err
 		}
 	}
-	if in.Poll != nil {
-		if err := putSetting(ctx, s.db, "quota_poll", *in.Poll); err != nil {
+	if in.pace != old {
+		if err := in.pace.valid(); err != nil {
+			return err
+		}
+		if err := putSetting(ctx, s.db, "pace", in.pace); err != nil {
 			return err
 		}
 	}
