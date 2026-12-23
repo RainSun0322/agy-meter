@@ -20,11 +20,17 @@ const can = () => (S.as || S.me).user;
 const admin = () => !S.as && S.me.user.admin;
 const groupName = id => S.me.groups.find(g => g.id === id)?.name;
 
+// Every answer names the release of the panel it belongs to.
+let release = null, outdated = false;
+
 async function api(method, path, body) {
   let r;
   try {
     r = await fetch(path, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body && JSON.stringify(body) });
   } catch { throw new Error('无法连接服务端'); }
+  const from = r.headers.get('X-Panel');
+  outdated ||= !!(release && from && from !== release);
+  release ||= from;
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw Object.assign(new Error(j.error || `请求失败（${r.status}）`), { status: r.status });
   return j;
@@ -613,6 +619,7 @@ async function draw(quiet) {
     kids = [page[1].bar?.(), card(null, null, el('p', { class: 'err' }, e.message))];
   }
   if (mine !== turn) return false;
+  if (outdated && !$('dialog').open) return renew();
   drawn = Date.now();
   closeDetails();
   const same = main.dataset.page === page[0], y = scrollY, open = same && main.querySelector('details[open]');
@@ -628,12 +635,35 @@ async function draw(quiet) {
   return true;
 }
 
+// renew loads the page again after an upgrade of the server. What was chosen is kept.
+function renew() {
+  const { days, from, to, group, by, user } = S;
+  try { sessionStorage.setItem('view', JSON.stringify({ days, from, to, group, by, user, as: S.as?.user.id })); } catch { /* private mode */ }
+  location.reload();
+  return false;
+}
+
+async function resume() {
+  let view = null;
+  try {
+    view = JSON.parse(sessionStorage.getItem('view'));
+    sessionStorage.removeItem('view');
+  } catch { /* private mode */ }
+  if (!view) return;
+  const { as, ...chosen } = view;
+  Object.assign(S, chosen);
+  [from.value, to.value] = [S.from, S.to];
+  if (as) S.as = await api('GET', `/api/me?as=${as}`).catch(() => null);
+  toast(`已更新到 ${S.me.version}`);
+}
+
 async function start() {
   const token = location.hash.match(/^#link=(.+)$/)?.[1];
   if (token) return choosePassword(token);
   try { S.me = await api('GET', '/api/me'); } catch (e) {
     return e.status === 401 ? signIn() : $('main').replaceChildren(card(null, null, el('p', { class: 'err' }, e.message)));
   }
+  await resume();
   await draw();
 }
 async function signOut() {

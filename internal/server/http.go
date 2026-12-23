@@ -81,6 +81,7 @@ func (s *Server) wrap(h handler) http.HandlerFunc {
 // see to one group, or look at the panel as a sub-user sees it (read only).
 func (s *Server) view(h viewHandler) http.HandlerFunc {
 	return s.wrap(func(w http.ResponseWriter, r *http.Request) error {
+		w.Header().Set("X-Panel", panelTag())
 		v, err := s.session(r)
 		if err != nil {
 			return err
@@ -168,7 +169,7 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		w.Header().Set("Cache-Control", "no-cache")
-		w.Header().Set("ETag", `"`+api.Version+`-`+stamp()+`"`)
+		w.Header().Set("ETag", `"`+panelTag()+`"`)
 		static.ServeHTTP(w, r)
 	})
 	// Browsers say where a request comes from; other sites must not act for the user.
@@ -183,7 +184,9 @@ func (s *Server) Handler() http.Handler {
 	})
 }
 
-var stamp = sync.OnceValue(func() string {
+// panelTag tells one release of the panel from another. A page that is still open after an
+// upgrade notices by it that its own files are out of date.
+var panelTag = sync.OnceValue(func() string {
 	h := sha256.New()
 	fs.WalkDir(webFS, "web", func(p string, d fs.DirEntry, err error) error {
 		if err == nil && !d.IsDir() {
@@ -192,7 +195,7 @@ var stamp = sync.OnceValue(func() string {
 		}
 		return nil
 	})
-	return hex.EncodeToString(h.Sum(nil)[:6])
+	return api.Version + "-" + hex.EncodeToString(h.Sum(nil)[:6])
 })
 
 // base is the address under which this server is reached from outside.

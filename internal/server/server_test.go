@@ -1356,6 +1356,24 @@ func TestSignIn(t *testing.T) {
 	b.ok("POST", "/api/login", `{"username":"boss","password":"after the reset"}`, nil)
 }
 
+// A page that is still open after an upgrade has to notice that its files are out of date.
+func TestAnswersNameTheRelease(t *testing.T) {
+	w := newWorld(t)
+	head := func(path, name string) (string, string) {
+		res, err := w.admn.c.Get(w.url + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		return res.Header.Get(name), res.Header.Get("Cache-Control")
+	}
+	tag, _ := head("/api/me", "X-Panel")
+	file, cache := head("/app.js", "ETag")
+	if tag == "" || file != `"`+tag+`"` || cache != "no-cache" {
+		t.Errorf("answers say %q, the files %s, %s", tag, file, cache)
+	}
+}
+
 func TestProxyAndCrossSite(t *testing.T) {
 	w := newWorld(t)
 	req := httptest.NewRequest("GET", "/", nil)
