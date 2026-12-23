@@ -20,6 +20,13 @@ export function el(tag, props = {}, ...kids) {
   return add(e, kids);
 }
 
+// swap puts new children in place of the old ones. Those that stay are not touched, so that
+// they keep the focus, an open calendar and what is half typed.
+export function swap(parent, kids) {
+  for (const e of [...parent.childNodes]) if (!kids.includes(e)) e.remove();
+  kids.forEach((e, i) => { if (parent.childNodes[i] !== e) parent.insertBefore(e, parent.childNodes[i] || null); });
+}
+
 export function svg(tag, attrs = {}, ...kids) {
   const e = document.createElementNS('http://www.w3.org/2000/svg', tag);
   for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
@@ -77,10 +84,9 @@ export const card = (title, action, ...kids) => el('section', { class: 'card' },
 
 export function seg(items, value, set, label) {
   const box = el('div', { class: 'seg', role: 'group', 'aria-label': label }, items.map(([k, name]) =>
-    el('button', { type: 'button', 'aria-pressed': String(k === value), onclick: ev => {
-      for (const b of box.children) b.setAttribute('aria-pressed', String(b === ev.currentTarget));
-      set(k);
-    } }, name)));
+    el('button', { type: 'button', onclick: () => { box.show(k); set(k); } }, name)));
+  box.show = v => items.forEach(([k], i) => box.children[i].setAttribute('aria-pressed', String(k === v)));
+  box.show(value);
   return box;
 }
 

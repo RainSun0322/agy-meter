@@ -3,7 +3,6 @@ package server
 import (
 	"cmp"
 	"context"
-	"database/sql"
 	"fmt"
 	"net/http"
 	"slices"
@@ -319,12 +318,8 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request, v *Viewer) error 
 		unpriced = append(unpriced, nameOf(m))
 	}
 	sort.Strings(unpriced)
-	first, err := s.firstUse(ctx, v)
-	if err != nil {
-		return err
-	}
 	date := func(t time.Time) string { return t.In(loc).Format(time.DateOnly) }
-	return reply(w, map[string]any{"by": by, "from": date(from), "to": date(to.Add(-time.Second)), "first": date(first), "today": date(now),
+	return reply(w, map[string]any{"by": by, "from": date(from), "to": date(to.Add(-time.Second)), "today": date(now),
 		"total": total, "rows": list, "daily": daily, "models": shown, "unpriced": unpriced, "timezone": loc.String()})
 }
 
@@ -351,28 +346,6 @@ func period(r *http.Request, now time.Time) (from, to, chart time.Time, err erro
 		days = 7
 	}
 	return midnight(d - days + 1), midnight(d + 1), midnight(d - max(days, 7) + 1), nil
-}
-
-// firstUse is when the oldest usage that someone may see was recorded, or now.
-func (s *Server) firstUse(ctx context.Context, v *Viewer) (time.Time, error) {
-	q, args := `SELECT min(t) FROM usage`, []any{}
-	if !v.Admin || v.filter != 0 {
-		ids, err := s.visibleDevices(ctx, v)
-		if err != nil {
-			return time.Time{}, err
-		}
-		if q += ` WHERE device_id IN (` + marks(len(ids)) + `)`; len(ids) == 0 {
-			return s.now(), nil
-		}
-		for id := range ids {
-			args = append(args, id)
-		}
-	}
-	var t sql.NullInt64
-	if err := s.db.QueryRowContext(ctx, q, args...).Scan(&t); err != nil || !t.Valid {
-		return s.now(), err
-	}
-	return time.Unix(t.Int64, 0), nil
 }
 
 // parts returns how a row is split further. Nothing appears there that the viewer may not

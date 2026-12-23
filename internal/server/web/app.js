@@ -1,6 +1,6 @@
 import {
   $, ago, ask, button, card, closeDetails, code, copyable, date, details, detailsOpen, el, fmt, level, link, meter,
-  none, now, pct, seg, select, show, span, sub, table, toast, total, usd,
+  none, now, pct, seg, select, show, span, sub, swap, table, toast, total, usd,
 } from './ui.js';
 import { daily, paint, slots } from './charts.js';
 
@@ -49,33 +49,46 @@ async function confirmed(title, text, ok, save) {
 }
 const settings = values => api('PUT', '/api/admin/settings', values);
 
-/* ---------- overview ---------- */
-let typing = 0;
-function range() {
-  const pick = seg([[1, '今天'], [7, '7 天'], [30, '30 天'], [90, '90 天'], [0, '自定义']], S.days, k => {
-    if (!k && S.days) Object.assign(S, { from: S.seen.from, to: S.seen.to });
-    S.days = k;
-    draw();
-  }, '时间范围');
-  if (S.days) return pick;
-  const apply = (key, input) => {
-    clearTimeout(typing);
-    if (!input.value || !input.validity.valid || input.value === S[key]) return;
+/* ---------- period ---------- */
+// The bar above the numbers is made once and stays in the page while they are replaced.
+const bar = el('div', { class: 'bar' });
+const periods = seg([[1, '今天'], [7, '7 天'], [30, '30 天'], [90, '90 天'], [0, '自定义']], S.days, k => {
+  if (!k && S.days) [S.from, S.to] = [from.value, to.value] = [S.seen.from, S.seen.to];
+  S.days = k;
+  draw();
+}, '时间范围');
+const from = dateInput('from', '开始日期'), to = dateInput('to', '结束日期'), dates = el('div', { class: 'dates' }, from, '至', to);
+
+// Every digit of a year that is being typed makes a complete date: 0002, 0020, 0202, 2026.
+function dateInput(key, label) {
+  let wait = 0, typed = 0;
+  const set = () => {
+    clearTimeout(wait);
+    if (input.value === S[key] || input.value < '2020') return;
     S[key] = input.value;
-    if (S.from > S.to) S.from = S.to = input.value;
     draw();
   };
-  const date = (key, label) => el('input', {
-    type: 'date', value: S[key], min: S.seen.first, max: S.seen.today, 'aria-label': label, onblur: ev => apply(key, ev.target),
-    onchange: ev => { const input = ev.target; clearTimeout(typing); typing = setTimeout(() => apply(key, input), 900); }, // more digits may follow
+  const input = el('input', {
+    type: 'date', 'aria-label': label, onkeydown: () => typed = Date.now(),
+    onchange: () => { clearTimeout(wait); wait = setTimeout(set, Date.now() - typed < 300 ? 700 : 0); },
+    onblur: () => { set(); input.value = S[key]; },
   });
-  return [pick, el('div', { class: 'dates' }, date('from', '开始日期'), '至', date('to', '结束日期'))];
+  return input;
 }
+
+function controls(...more) {
+  periods.show(S.days);
+  from.max = to.max = S.seen.today || '';
+  swap(bar, [periods, !S.days && dates, ...more].filter(Boolean));
+  return bar;
+}
+
 async function getUsage(query) {
-  const u = await get('/api/usage', { ...S.days ? { days: S.days } : { from: S.from, to: S.to }, ...query });
-  S.seen = u;
-  return u;
+  const [first, last] = [S.from, S.to].sort(); // they may be entered in any order
+  return S.seen = await get('/api/usage', { ...S.days ? { days: S.days } : { from: first, to: last }, ...query });
 }
+
+/* ---------- overview ---------- */
 const tile = (label, value, ...more) => el('div', { class: 'tile' }, el('div', { class: 'sm mute' }, label), el('div', { class: 'value' }, value), more);
 const state = (text, colour) => el('span', { class: 'state', style: `--c:${colour}` }, text);
 const warning = v => { const l = level(v); return l && state(l[1], l[2]); };
@@ -112,7 +125,7 @@ async function overview() {
   if (admin() && !S.group && !v.pools.length && !u.rows.length) {
     return card(null, null, el('div', { class: 'empty' }, none('没有数据'), button('添加设备', addDevice, 'primary')));
   }
-  return [v && remaining(v), u && [el('div', { class: 'bar' }, range()), kpis(u), daily(u), breakdown(u)]];
+  return [v && remaining(v), u && [controls(), kpis(u), daily(u), breakdown(u)]];
 }
 
 /* ---------- usage ---------- */
@@ -149,15 +162,23 @@ function csv(u) {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
-async function usage() {
+let split = null; // the choice of dimensions
+const toCSV = button('导出 CSV', () => csv(S.seen), 'end');
+
+function dimensions() {
   const p = can(), allowed = {
     model: true, account: p.see_accounts, pool: p.see_accounts && p.see_quota, device: p.see_devices, app: true, group: p.admin && S.me.groups.length > 1,
   };
   const dims = Object.entries(DIMS).filter(([k]) => allowed[k]);
   if (!allowed[S.by]) S.by = 'model';
-  const u = await getUsage({ by: S.by });
-  return [el('div', { class: 'bar' }, range(), dims.length > 1 && seg(dims, S.by, k => { S.by = k; draw(); }, '统计维度'),
-    u.rows.length > 0 && button('导出 CSV', () => csv(u), 'end')), kpis(u), daily(u), breakdown(u)];
+  if (split?.names !== String(dims)) split = Object.assign(seg(dims, S.by, k => { S.by = k; draw(); }, '统计维度'), { names: String(dims) });
+  split.show(S.by);
+  return dims.length > 1 && split;
+}
+
+async function usage() {
+  const by = dimensions(), u = await getUsage({ by: S.by });
+  return [controls(by, u.rows.length > 0 && toCSV), kpis(u), daily(u), breakdown(u)];
 }
 
 /* ---------- quota ---------- */
@@ -542,9 +563,9 @@ async function choosePassword(token) {
 
 /* ---------- drawing ---------- */
 const PAGES = {
-  over: { name: '总览', show: p => p.see_usage || p.see_quota, draw: overview, live: true },
+  over: { name: '总览', show: p => p.see_usage || p.see_quota, draw: overview, live: true, bar: () => controls() },
   quota: { name: '额度', show: p => p.see_quota, draw: quota, live: true },
-  usage: { name: '用量', show: p => p.see_usage, draw: usage, live: true },
+  usage: { name: '用量', show: p => p.see_usage, draw: usage, live: true, bar: () => controls(dimensions()) },
   devices: { name: '设备与账号', show: p => p.see_devices || p.see_accounts, draw: devices, live: true },
   users: { name: '子用户', show: p => p.admin, draw: users },
   push: { name: '推送', show: p => p.see_quota && !S.as, draw: push },
@@ -583,12 +604,13 @@ async function draw(quiet) {
   if (!quiet) frame(page);
   if (!page) return main.replaceChildren(card(null, null, none('没有可查看的内容')));
   if (!quiet) main.classList.add('stale'); // the previous numbers stay readable while new ones load
+  if (!quiet && main.contains(bar)) page[1].bar?.();
   let kids;
   try { kids = await page[1].draw(); } catch (e) {
     if (e.status === 401) { S.me = S.as = null; return signIn(); }
     drawn = Date.now();
     if (quiet) { toast(e.message); return false; }
-    kids = [card(null, null, el('p', { class: 'err' }, e.message))];
+    kids = [page[1].bar?.(), card(null, null, el('p', { class: 'err' }, e.message))];
   }
   if (mine !== turn) return false;
   drawn = Date.now();
@@ -596,12 +618,12 @@ async function draw(quiet) {
   const same = main.dataset.page === page[0], y = scrollY, open = same && main.querySelector('details[open]');
   const was = same && main.contains(document.activeElement) && document.activeElement;
   main.classList.remove('stale');
-  main.replaceChildren(...[kids].flat(Infinity).filter(Boolean));
+  swap(main, [kids].flat(Infinity).filter(Boolean));
   paint(main);
   main.dataset.page = page[0];
   if (open) main.querySelector('details')?.setAttribute('open', '');
   const id = e => [e.tagName, e.textContent, e.getAttribute('aria-label'), e.type].join('|');
-  if (was) [...main.querySelectorAll(was.tagName)].find(e => id(e) === id(was))?.focus({ preventScroll: true });
+  if (was && !main.contains(was)) [...main.querySelectorAll(was.tagName)].find(e => id(e) === id(was))?.focus({ preventScroll: true });
   scrollTo(0, same ? y : 0);
   return true;
 }
@@ -623,7 +645,7 @@ async function signOut() {
 
 addEventListener('hashchange', () => S.me && !location.hash.startsWith('#link=') ? draw() : start());
 function refresh() {
-  const busy = document.hidden || $('dialog').open || detailsOpen() || document.querySelector('.tip:not([hidden]), .dates :focus');
+  const busy = document.hidden || $('dialog').open || detailsOpen() || document.querySelector('.tip:not([hidden])');
   if (S.me && S.auto && !busy && Date.now() - drawn >= 60000 && current()?.[1].live) draw(true);
 }
 setInterval(refresh, 5000);

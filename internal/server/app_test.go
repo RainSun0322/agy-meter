@@ -208,14 +208,16 @@ func TestCustomDates(t *testing.T) {
 	d.send(api.Report{Accounts: []api.Account{acct("main", true)}, Usage: []api.Call{
 		at(1, "2024-02-28 23:59", 1), at(2, "2024-02-29 00:01", 20), at(3, "2024-03-01 23:59", 300), at(4, "2024-03-02 00:00", 4000), at(5, "2026-12-23 08:00", 50000)}})
 	var u struct {
-		From, To, First, Today string
-		Total                  sum
-		Daily                  []dayRow
+		From, To, Today string
+		Total           sum
+		Daily           []dayRow
 	}
 	for q, want := range map[string]string{
 		"from=2024-02-29&to=2024-03-01": "2024-02-29 2024-03-01 320 2",
 		"from=2024-02-29&to=2024-02-29": "2024-02-29 2024-02-29 20 1",
 		"from=2024-02-01&to=2026-12-31": "2024-02-01 2026-12-31 54321 1057", // the days to come stay out of the chart
+		"from=2023-09-01&to=2023-10-23": "2023-09-01 2023-10-23 0 53",       // before the first usage
+		"from=2027-01-01&to=2027-01-31": "2027-01-01 2027-01-31 0 0",
 		"days=1":                        "2026-12-23 2026-12-23 50000 7",
 		"days=30":                       "2026-11-24 2026-12-23 50000 30",
 		"days=0":                        "2026-12-17 2026-12-23 50000 7",
@@ -228,7 +230,7 @@ func TestCustomDates(t *testing.T) {
 		for _, d := range u.Daily {
 			sum += d.Tokens["gemini-4-neon"]
 		}
-		if sum != u.Total.Input || u.First != "2024-02-28" || u.Today != "2026-12-23" {
+		if sum != u.Total.Input || u.Today != "2026-12-23" {
 			t.Errorf("%s: %d in the chart, %+v", q, sum, u)
 		}
 	}
@@ -236,9 +238,5 @@ func TestCustomDates(t *testing.T) {
 		if code, _ := w.admn.do("GET", "/api/usage?"+q, ""); code != 400 {
 			t.Errorf("%s: %d", q, code)
 		}
-	}
-	eve, _ := w.sub("eve", "") // has no device, so nothing about others may show
-	if eve.ok("GET", "/api/usage", "", &u); u.First != "2026-12-23" || u.Total.Input != 0 {
-		t.Errorf("%+v", u)
 	}
 }
