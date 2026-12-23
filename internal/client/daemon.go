@@ -27,6 +27,7 @@ const (
 	accountEvery  = 2 * time.Minute  // at most, when sessions start
 	quiet         = time.Minute      // after this long, somebody else may be signed in
 	quotaEvery    = 15 * time.Minute // at most, while usage is reported at once
+	quotaRetry    = 30 * time.Minute // after a question without an answer; then ever longer
 	quotaMemoryMB = 600              // agy usage was seen to need almost 300 MB
 )
 
@@ -289,6 +290,10 @@ func (d *Daemon) readFile(ctx context.Context, now time.Time, path string, w *wa
 		used, err = d.q.addCalls(d.cfg, path, stampText(s), calls, acct, w.home.appOf)
 		for who := range used {
 			d.usedAt[who] = now.Unix()
+			w.home.failed = 0 // there is a new reason to ask
+			if soon := now.Add(quotaRetry); w.home.pollNext.After(soon) {
+				w.home.pollNext = soon
+			}
 			d.up.wake()
 		}
 	}
@@ -313,19 +318,19 @@ func (d *Daemon) maybePoll(ctx context.Context, now time.Time) {
 
 // quotaIsOld reports whether the last reading of an account says too little: it was used
 // since then, or the server wants to know every now and then. An account that nobody has
-// read yet is always worth a question.
-func (d *Daemon) quotaIsOld(now time.Time, acct string) bool {
+// read yet is worth one question in any case.
+func (d *Daemon) quotaIsOld(now time.Time, h *home, acct string) bool {
 	last, every := d.quotaAt[acct], d.up.every // another device or home may have asked as well
 	if every == 0 {
 		every = quotaEvery
 	}
 	age, idle := now.Sub(time.Unix(last, 0)), time.Duration(d.pace.Idle)*time.Second
-	return last == 0 || d.usedAt[acct] > last && age >= every || idle > 0 && age >= max(idle, d.up.every)
+	return last == 0 && h.failed == 0 || d.usedAt[acct] > last && age >= every || idle > 0 && age >= max(idle, d.up.every)
 }
 
 func (d *Daemon) poll(ctx context.Context, now time.Time, h *home) {
 	cur, err := d.q.lastLogin(h.id)
-	if err != nil || cur.key == "" || h.pollNext.After(now) || !d.quotaIsOld(now, cur.key) {
+	if err != nil || cur.key == "" || h.pollNext.After(now) || !d.quotaIsOld(now, h, cur.key) {
 		return
 	}
 	h.pollNext = now.Add(5 * time.Minute)
@@ -350,11 +355,14 @@ func (d *Daemon) poll(ctx context.Context, now time.Time, h *home) {
 func (d *Daemon) takePoll(now time.Time, r pollResult) {
 	d.polling = false
 	if r.err != nil {
-		r.home.pollNext = now.Add(30 * time.Minute)
+		r.home.pollNext = now.Add(min(quotaRetry<<r.home.failed, 24*time.Hour))
+		r.home.failed = min(r.home.failed+1, 6)
 		d.log.Print(r.err)
 		if !errors.Is(r.err, agycli.ErrSignedOut) {
 			return
 		}
+	} else {
+		r.home.failed = 0
 	}
 	r.home.asked = now
 	key := d.signedIn(r.at, r.home, r.email, "")

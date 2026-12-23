@@ -33,6 +33,7 @@ type home struct {
 	vacant   time.Time // when nobody was signed in for certain, or the directory did not exist
 	changed  time.Time // when a conversation last changed
 	pollNext time.Time // no question about the quota before
+	failed   int       // questions about it in a row that got no answer
 	apiKey   bool
 	note     string // why the account is unknown, if agy could not tell
 	out      string // why nobody is signed in, if agy said so
@@ -342,7 +343,7 @@ func (d *Daemon) signedIn(at time.Time, h *home, email, plan string) (key string
 		l.key, l.email = d.cfg.AccountKey(email), MaskEmail(email)
 	}
 	if last, err := d.q.lastLogin(h.id); err == nil && last.key != l.key {
-		h.pollNext = time.Time{} // the quota of the new account is unknown
+		h.pollNext, h.failed = time.Time{}, 0 // the quota of the new account is unknown
 		if last.key == "" && !h.vacant.IsZero() {
 			l.ts = min(l.ts, h.vacant.Unix()) // whatever was used since then is on the new account
 		}

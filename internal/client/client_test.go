@@ -416,6 +416,9 @@ func standIn(dir string, args []string) {
 		os.Exit(1)
 	case cmd == "login --status":
 		os.Stdout.WriteString("Signed in as " + string(email) + " (Google OAuth).\n")
+	case cmd == "usage --json" && exists(filepath.Join(dir, "broken")):
+		os.Stderr.WriteString("Error: something went wrong\n")
+		os.Exit(1)
 	case cmd == "usage --json":
 		b, _ := os.ReadFile(filepath.Join("..", "agycli", "testdata", "usage_family.json"))
 		if b == nil {

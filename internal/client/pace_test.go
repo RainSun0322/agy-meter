@@ -139,6 +139,29 @@ func TestReadingsComeWithTheUsage(t *testing.T) {
 	}
 }
 
+// A question without an answer is asked again, but less and less often.
+func TestAgyDoesNotAnswer(t *testing.T) {
+	c := newClockwork(t, api.Pace{})
+	broken := filepath.Join(c.dir, "broken")
+	os.WriteFile(broken, nil, 0o600)
+	c.pass(24*60, false)
+	if n := c.asked(); n != 1 {
+		t.Errorf("asked %d times about an account that was never used", n)
+	}
+	c.pass(1, true)
+	c.pass(24*60, false)
+	if n := c.asked(); n != 1+6 { // at once, then after 1/2, 1, 2, 4 and 8 hours more
+		t.Errorf("asked %d times in the day after it was used", n-1)
+	}
+	os.Remove(broken)
+	c.pass(24*60, false)
+	c.pass(1, true)
+	c.pass(24*60, false)
+	if n := c.asked(); n != 1+6+1+1 {
+		t.Errorf("asked %d times after it worked again", n-7)
+	}
+}
+
 // Between reports the server learns that the device is still there, and the device what the
 // server wishes by now.
 func TestSignsOfLifeBetweenReports(t *testing.T) {
