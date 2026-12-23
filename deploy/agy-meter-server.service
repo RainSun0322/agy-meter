@@ -1,0 +1,29 @@
+# /etc/systemd/system/agy-meter-server.service
+#
+#   sudo install -m 755 agy-meter-server /usr/local/bin/      # 自己编译的在 dist/ 里
+#   sudo install -m 644 deploy/agy-meter-server.service /etc/systemd/system/
+#   sudo systemctl enable --now agy-meter-server
+#   sudo journalctl -u agy-meter-server -n 20      # 查看创建管理员的链接
+[Unit]
+Description=agy-meter server
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/agy-meter-server
+# 默认只监听本机，由反向代理转发。需要时取消注释并修改：
+#Environment=AGY_METER_LISTEN=127.0.0.1:8787
+#Environment=AGY_METER_PUBLIC_URL=https://meter.example.com
+#Environment=AGY_METER_TRUSTED_PROXIES=127.0.0.0/8,::1
+Environment=AGY_METER_DATA=/var/lib/agy-meter
+DynamicUser=yes
+StateDirectory=agy-meter
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

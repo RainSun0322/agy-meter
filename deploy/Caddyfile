@@ -1,0 +1,11 @@
+# 方式一：设备和面板都从公网访问
+meter.example.com {
+	reverse_proxy 127.0.0.1:8787
+}
+
+# 方式二：公网只接收设备上报和部署，面板留在内网
+#meter.example.com {
+#	@device path /v1/* /dl/* /install.sh /install.ps1
+#	reverse_proxy @device 127.0.0.1:8787
+#	respond 404
+#}
