@@ -3,6 +3,7 @@ package client
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"testing"
 	"time"
@@ -211,6 +212,9 @@ func TestOldAgyIsNotAskedEither(t *testing.T) {
 	c.d.q.Close()
 	old := filepath.Join(t.TempDir(), "old-agy")
 	place(t, old)
+	if runtime.GOOS == "windows" {
+		old += ".exe"
+	}
 	c.cfg.Agy = old
 	c.start(c.cfg)
 	c.pass(3, true)

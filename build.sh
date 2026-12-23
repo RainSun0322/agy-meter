@@ -3,7 +3,7 @@
 # 用法：./build.sh            VERSION=1.2.3 ./build.sh
 set -euo pipefail
 cd "$(dirname "$0")"
-VERSION=${VERSION:-0.2.1}
+VERSION=${VERSION:-0.2.2}
 GO_VERSION=1.27.5
 
 # 没有合适的 Go 时，下载一份到 .toolchain，不影响系统。
