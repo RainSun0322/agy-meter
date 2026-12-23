@@ -115,6 +115,7 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("POST /api/password", s.view(s.changePassword))
 	m.HandleFunc("GET /api/me", s.view(s.me))
 	m.HandleFunc("GET /api/usage", s.view(s.usage))
+	m.HandleFunc("GET /api/pools", s.view(s.pools))
 	m.HandleFunc("GET /api/devices", s.view(s.devices))
 	m.HandleFunc("GET /api/accounts", s.view(s.accountList))
 	for route, h := range map[string]viewHandler{
@@ -123,8 +124,9 @@ func (s *Server) Handler() http.Handler {
 		"POST /api/admin/deploy": s.deployCode,
 		"POST /api/admin/groups": s.saveGroup, "PUT /api/admin/groups/{id}": s.saveGroup, "DELETE /api/admin/groups/{id}": s.deleteGroup,
 		"PUT /api/admin/devices/{id}": s.saveDevice, "DELETE /api/admin/devices/{id}": s.deleteDevice,
-		"PUT /api/admin/accounts/{id}": s.saveAccount,
-		"PUT /api/admin/prices":        s.savePrice, "POST /api/admin/prices/refresh": s.refreshNow,
+		"PUT /api/admin/accounts/{id}": s.saveAccount, "PUT /api/admin/pools/{id}": s.savePool,
+		"GET /api/admin/settings": s.getSettings, "PUT /api/admin/settings": s.saveSettings,
+		"GET /api/admin/prices": s.listPrices, "PUT /api/admin/prices": s.savePrice, "POST /api/admin/prices/refresh": s.refreshNow,
 	} {
 		m.HandleFunc(route, s.admin(h))
 	}

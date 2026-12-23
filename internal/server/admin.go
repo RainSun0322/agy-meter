@@ -5,10 +5,14 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"net/url"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"agy-meter/internal/api"
 )
@@ -473,6 +477,280 @@ func (s *Server) saveAccount(w http.ResponseWriter, r *http.Request, v *Viewer) 
 		return err
 	}
 	return done(w)
+}
+
+/* ---------- pools, prices and settings ---------- */
+
+func (s *Server) savePool(w http.ResponseWriter, r *http.Request, v *Viewer) error {
+	var in struct {
+		Name  *string
+		Plan  *string
+		Units float64
+		Into  int64 // merge into this pool
+		Apart int64 // this pool and that one are independent
+	}
+	if err := decode(r, &in); err != nil {
+		return err
+	}
+	ctx, id := r.Context(), pathID(r)
+	if in.Into != 0 {
+		if err := s.mergePools(ctx, id, in.Into); err != nil {
+			return err
+		}
+		return done(w)
+	}
+	err := s.tx(ctx, func(tx *sql.Tx) error {
+		if in.Apart != 0 {
+			return must(tx.Exec(`INSERT OR REPLACE INTO pool_pairs VALUES(?,?)`, min(id, in.Apart), max(id, in.Apart)))
+		}
+		if in.Name != nil {
+			name, err := cleanName(*in.Name)
+			if err != nil {
+				return err
+			}
+			if err := must(tx.Exec(`UPDATE pools SET name=? WHERE id=?`, name, id)); err != nil {
+				return err
+			}
+		}
+		if in.Plan != nil {
+			if _, known := planUnits[*in.Plan]; !known && *in.Plan != "custom" {
+				return bad("未知的套餐")
+			}
+			if *in.Plan == "custom" && !(in.Units > 0 && in.Units <= 10000) {
+				return bad("自定义份数需要大于 0")
+			}
+			return must(tx.Exec(`UPDATE pools SET plan=?,units=? WHERE id=?`, *in.Plan, in.Units, id))
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return done(w)
+}
+
+type settings struct {
+	Base     map[string]float64  `json:"pro_base"`
+	Timezone string              `json:"timezone"` // empty while following the server
+	Zone     string              `json:"server_zone"`
+	Feed     string              `json:"price_feed"`
+	State    feedState           `json:"price_feed_state"`
+	Buckets  []*gauge            `json:"buckets"`
+	Estimate map[string]estimate `json:"estimates"`
+	Public   string              `json:"public_url"`
+	Poll     bool                `json:"quota_poll"` // clients run agy for the quota by themselves
+}
+
+func (s *Server) getSettings(w http.ResponseWriter, r *http.Request, v *Viewer) error {
+	ctx := r.Context()
+	out := settings{Zone: s.now().In(time.Local).Format("UTC-07:00"), Public: s.base(r), Poll: true}
+	var err error
+	if out.Estimate, err = s.estimates(ctx); err != nil {
+		return err
+	}
+	if out.Base, err = s.proBase(ctx); err != nil {
+		return err
+	}
+	if err := errors.Join(setting(ctx, s.db, "timezone", &out.Timezone), setting(ctx, s.db, "price_feed", &out.Feed), setting(ctx, s.db, "price_feed_state", &out.State), setting(ctx, s.db, "quota_poll", &out.Poll)); err != nil {
+		return err
+	}
+	known := map[string]string{"gemini-5h": "5h", "gemini-weekly": "weekly", "3p-5h": "5h", "3p-weekly": "weekly"}
+	rows, err := s.db.QueryContext(ctx, `SELECT bucket,win FROM buckets`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var b, win string
+		if err := rows.Scan(&b, &win); err != nil {
+			return err
+		}
+		if win != "" {
+			known[b] = win
+		}
+	}
+	for b, win := range known {
+		f, _, _ := strings.Cut(b, "-")
+		out.Buckets = append(out.Buckets, &gauge{Bucket: b, Family: f, Window: win})
+	}
+	sort.Slice(out.Buckets, func(i, j int) bool { return gaugeOrder(out.Buckets[i]) < gaugeOrder(out.Buckets[j]) })
+	return reply(w, out)
+}
+
+func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request, v *Viewer) error {
+	var in struct {
+		Base     map[string]float64 `json:"pro_base"`
+		Timezone *string            `json:"timezone"`
+		Feed     *string            `json:"price_feed"`
+		Poll     *bool              `json:"quota_poll"`
+		Factor   map[string]float64 `json:"quota_factor"` // merged; 1 removes an entry
+	}
+	if err := decode(r, &in); err != nil {
+		return err
+	}
+	ctx := r.Context()
+	if len(in.Factor) > 0 {
+		all, err := s.factors(ctx)
+		if err != nil {
+			return err
+		}
+		for m, x := range in.Factor {
+			if !(x >= 0 && x <= 1000) || m == "" || len(m) > 80 {
+				return bad("倍数需要在 0 到 1000 之间")
+			}
+			if all[m] = x; x == 1 {
+				delete(all, m)
+			}
+		}
+		if err := putSetting(ctx, s.db, "quota_factor", all); err != nil {
+			return err
+		}
+	}
+	if in.Poll != nil {
+		if err := putSetting(ctx, s.db, "quota_poll", *in.Poll); err != nil {
+			return err
+		}
+	}
+	if in.Base != nil {
+		for k, x := range in.Base {
+			if !(x >= 0 && x <= 1e6) || len(k) > 60 {
+				return bad("基准用量需要是不小于 0 的金额")
+			}
+			if x == 0 {
+				delete(in.Base, k)
+			}
+		}
+		if err := putSetting(ctx, s.db, "pro_base", in.Base); err != nil {
+			return err
+		}
+	}
+	if in.Timezone != nil {
+		if _, err := time.LoadLocation(*in.Timezone); err != nil || *in.Timezone == "" {
+			return bad("未知的时区，例如 Asia/Shanghai")
+		}
+		if err := putSetting(ctx, s.db, "timezone", *in.Timezone); err != nil {
+			return err
+		}
+	}
+	if in.Feed != nil {
+		f := strings.TrimSpace(*in.Feed)
+		if u, err := url.Parse(f); f != "" && (err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http")) {
+			return bad("价格来源需要是一个网址")
+		}
+		if err := putSetting(ctx, s.db, "price_feed", f); err != nil {
+			return err
+		}
+	}
+	return done(w)
+}
+
+type priceView struct {
+	Model  string    `json:"model"`
+	Name   string    `json:"name"`
+	Family string    `json:"family"`
+	Used   bool      `json:"used"`
+	Factor float64   `json:"factor"`        // how many times the price a call takes from the quota
+	Now    *price    `json:"now"`           // nil when unknown
+	Rows   []price   `json:"rows"`          // everything on record, including future changes
+	IDs    []*idView `json:"ids,omitempty"` // under which it was recorded, if not just its own
+}
+
+// idView sums up everything that was recorded under one id.
+type idView struct {
+	Key    string `json:"key"`
+	Name   string `json:"name,omitempty"`
+	Calls  int64  `json:"calls"`
+	Tokens int64  `json:"tokens"`
+	Last   int64  `json:"last"`
+}
+
+// idViews lists the ids on record by the model they are counted as.
+func (s *Server) idViews(ctx context.Context) (map[string][]*idView, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT m.model,m.name,coalesce(u.calls,0),coalesce(u.tokens,0),coalesce(u.last,0) FROM models m
+		LEFT JOIN (SELECT model,sum(calls) calls,sum(input+cache_read+cache_write+output) tokens,max(t) last FROM usage GROUP BY model) u ON u.model=m.model
+		WHERE m.model<>'unknown' ORDER BY 4 DESC,1`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string][]*idView{}
+	for rows.Next() {
+		x := new(idView)
+		if err := rows.Scan(&x.Key, &x.Name, &x.Calls, &x.Tokens, &x.Last); err != nil {
+			return nil, err
+		}
+		x.Name = label(x.Key, x.Name)
+		m := s.mainModel(x.Key)
+		out[m] = append(out[m], x)
+	}
+	return out, rows.Err()
+}
+
+// listPrices shows the models in use first, then the ones with a built-in price.
+func (s *Server) listPrices(w http.ResponseWriter, r *http.Request, v *Viewer) error {
+	names, err := s.names(r.Context(), "model")
+	if err != nil {
+		return err
+	}
+	ids, err := s.idViews(r.Context())
+	if err != nil {
+		return err
+	}
+	factor, err := s.factors(r.Context())
+	if err != nil {
+		return err
+	}
+	now := s.now().Unix()
+	s.prices.RLock()
+	all := map[string][]price{}
+	for m, ps := range s.prices.rows {
+		all[m] = slices.Clone(ps)
+	}
+	s.prices.RUnlock()
+	out := []*priceView{}
+	covered := map[string]bool{}
+	add := func(model, name string, used bool) {
+		p := &priceView{Model: model, Name: name, Family: family(model), Used: used, Factor: 1, Rows: []price{}}
+		if f, ok := factor[model]; ok {
+			p.Factor = f
+		}
+		for _, a := range aliases(model) {
+			if !covered[a] {
+				p.Rows = append(p.Rows, all[a]...)
+				covered[a] = true
+			}
+		}
+		if x, ok := s.prices.at(model, now, 0); ok {
+			p.Now = &x
+		}
+		out = append(out, p)
+	}
+	for m, list := range ids {
+		n := names[m]
+		if n == "" {
+			n = pretty(m)
+		}
+		add(m, n, true)
+		if len(list) > 1 || list[0].Key != m {
+			out[len(out)-1].IDs = list
+		}
+	}
+	for m := range all {
+		if !covered[m] {
+			add(m, pretty(m), false)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if a.Used != b.Used {
+			return a.Used
+		}
+		if a.Family != b.Family {
+			return a.Family > b.Family
+		}
+		return a.Model < b.Model
+	})
+	return reply(w, out)
 }
 
 // savePrice sets the custom price of a model from a date on, or removes all of them.

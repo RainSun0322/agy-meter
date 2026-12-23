@@ -3,8 +3,19 @@ package server
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"maps"
+	"net/http"
+	"sort"
+	"strconv"
 	"strings"
+	"time"
 )
+
+// Plans and what they are worth, with one Google AI Pro plan as the unit. Google
+// states that Ultra has 5 or 20 times the Antigravity limits of Pro. There is no
+// official ratio for the free plan, so it is shown but not added up.
+var planUnits = map[string]float64{"pro": 1, "ultra5": 5, "ultra20": 20, "free": 0, "": 0}
 
 func guessPlan(text string) string {
 	t := strings.ToLower(text)
@@ -21,6 +32,417 @@ func guessPlan(text string) string {
 		return "pro"
 	}
 	return ""
+}
+
+func windowLength(name string) time.Duration {
+	switch name {
+	case "weekly", "7d":
+		return 7 * 24 * time.Hour
+	case "daily":
+		return 24 * time.Hour
+	}
+	d, _ := time.ParseDuration(name)
+	return d
+}
+
+type gauge struct {
+	Bucket    string  `json:"bucket"`
+	Family    string  `json:"family"`
+	Window    string  `json:"window"`
+	Remaining float64 `json:"remaining"`
+	ResetAt   int64   `json:"reset_at"` // 0 while the window has not started
+	At        int64   `json:"at"`
+	Device    string  `json:"device,omitempty"`
+	// Assumed is set when the reset time has passed without a new reading.
+	Assumed bool `json:"assumed,omitempty"`
+	// From is when the running window began. Members and OtherUSD cover the time since then.
+	From int64 `json:"from,omitempty"`
+
+	CapacityUSD float64  `json:"capacity_usd,omitempty"`
+	Members     []member `json:"members,omitempty"`
+	OtherUSD    float64  `json:"other_usd"` // used, but by nobody listed in Members
+
+	account, device int64
+}
+
+type member struct {
+	Account int64   `json:"account"`
+	Name    string  `json:"name"`
+	USD     float64 `json:"usd"`
+	Share   float64 `json:"share,omitempty"` // of the pool's capacity, when known
+}
+
+type pool struct {
+	ID       int64         `json:"id"`
+	Name     string        `json:"name"`
+	Plan     string        `json:"plan"`
+	Units    float64       `json:"units"`
+	Shared   bool          `json:"shared"`
+	Gauges   []*gauge      `json:"gauges"`
+	Accounts []poolAccount `json:"accounts,omitempty"`
+	SameAs   int64         `json:"same_as,omitempty"` // seems to be the same quota as this pool
+	Odd      []poolAccount `json:"odd,omitempty"`     // members whose readings do not fit the others
+
+	members int
+	raw     map[int64]map[string]*gauge // by account, as reported
+}
+
+// poolAccount is deliberately small: the full account names its owner and devices,
+// which the viewer may not be allowed to see.
+type poolAccount struct {
+	ID      int64  `json:"id"`
+	Name    string `json:"name"`
+	Devices int    `json:"devices,omitempty"`
+}
+
+func (p *pool) gauge(bucket string) *gauge {
+	for _, g := range p.Gauges {
+		if g.Bucket == bucket {
+			return g
+		}
+	}
+	return nil
+}
+
+// sameQuota compares the gauges of two accounts: 1 when they show one shared quota,
+// -1 when they cannot, 0 when there is not enough to tell. Windows start at the first
+// use, so equal reset times in two windows do not happen by chance.
+func sameQuota(a, b map[string]*gauge, now int64) int {
+	equal, exact := 0, false
+	for id, x := range a {
+		y := b[id]
+		if y == nil || x.ResetAt == 0 || y.ResetAt == 0 || x.ResetAt <= now || y.ResetAt <= now {
+			continue // a window that is over or has not started says nothing
+		}
+		if abs(x.ResetAt-y.ResetAt) > 120 {
+			return -1
+		}
+		equal++
+		exact = exact || abs64(x.Remaining-y.Remaining) < 1e-6
+	}
+	if equal >= 2 || (equal == 1 && exact) {
+		return 1
+	}
+	return 0
+}
+
+func abs(x int64) int64 { return max(x, -x) }
+
+func abs64(x float64) float64 { return max(x, -x) }
+
+// loadPools returns all pools with their current gauges, whoever may see them.
+func (s *Server) loadPools(ctx context.Context) ([]*pool, error) {
+	now := s.now().Unix()
+	rows, err := s.db.QueryContext(ctx, `SELECT p.id,p.name,p.plan,p.units,(SELECT count(*) FROM accounts WHERE pool_id=p.id) FROM pools p ORDER BY p.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var all []*pool
+	index := map[int64]*pool{}
+	for rows.Next() {
+		p := &pool{raw: map[int64]map[string]*gauge{}}
+		if err := rows.Scan(&p.ID, &p.Name, &p.Plan, &p.Units, &p.members); err != nil {
+			return nil, err
+		}
+		if p.Plan != "custom" {
+			p.Units = planUnits[p.Plan]
+		}
+		if p.members > 0 {
+			p.Shared = p.members > 1
+			all, index[p.ID] = append(all, p), p
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows, err = s.db.QueryContext(ctx, `SELECT a.pool_id,q.account_id,q.bucket,coalesce(b.win,''),q.remaining,q.reset_at,q.at,coalesce(d.name,''),coalesce(d.id,0)
+		FROM quota q JOIN accounts a ON a.id=q.account_id LEFT JOIN buckets b ON b.bucket=q.bucket LEFT JOIN devices d ON d.id=q.device_id ORDER BY q.at`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		g := new(gauge)
+		if err := rows.Scan(&id, &g.account, &g.Bucket, &g.Window, &g.Remaining, &g.ResetAt, &g.At, &g.Device, &g.device); err != nil {
+			return nil, err
+		}
+		p := index[id]
+		if p == nil {
+			continue
+		}
+		g.Family, _, _ = strings.Cut(g.Bucket, "-")
+		if g.Window == "" {
+			_, g.Window, _ = strings.Cut(g.Bucket, "-")
+		}
+		if p.raw[g.account] == nil {
+			p.raw[g.account] = map[string]*gauge{}
+		}
+		p.raw[g.account][g.Bucket] = g
+		// All members read the same gauge, so the latest reading is the pool's: readings
+		// are never added up. They arrive in order of time.
+		shown := *g
+		if g.ResetAt > 0 && g.ResetAt <= now {
+			shown.Remaining, shown.ResetAt, shown.Assumed = 1, 0, true
+		}
+		if old := p.gauge(g.Bucket); old != nil {
+			*old = shown
+		} else {
+			p.Gauges = append(p.Gauges, &shown)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, p := range all {
+		sort.Slice(p.Gauges, func(i, j int) bool { return gaugeOrder(p.Gauges[i]) < gaugeOrder(p.Gauges[j]) })
+	}
+	return all, s.compare(ctx, all, now)
+}
+
+func gaugeOrder(g *gauge) string {
+	f := map[string]string{"gemini": "0", "3p": "1"}[g.Family]
+	if f == "" {
+		f = "2" + g.Family
+	}
+	return f + strconv.FormatInt(int64(windowLength(g.Window)/time.Hour)+10000, 10) + g.Bucket
+}
+
+// compare marks pools that seem to be one quota, and members that do not belong.
+func (s *Server) compare(ctx context.Context, all []*pool, now int64) error {
+	rows, err := s.db.QueryContext(ctx, `SELECT a,b FROM pool_pairs`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	apart := map[[2]int64]bool{} // pairs an administrator called independent
+	for rows.Next() {
+		var a, b int64
+		if err := rows.Scan(&a, &b); err != nil {
+			return err
+		}
+		apart[[2]int64{a, b}] = true
+	}
+	latest := func(p *pool) map[string]*gauge {
+		m := map[string]*gauge{}
+		for _, g := range p.Gauges {
+			m[g.Bucket] = g
+		}
+		return m
+	}
+	for i, p := range all {
+		for _, q := range all[:i] {
+			if q.SameAs == 0 && !apart[[2]int64{q.ID, p.ID}] && sameQuota(latest(p), latest(q), now) > 0 {
+				p.SameAs = q.ID
+				break
+			}
+		}
+		if !p.Shared {
+			continue
+		}
+		for id, m := range p.raw {
+			votes := 0
+			for other, n := range p.raw {
+				if other != id {
+					votes += sameQuota(m, n, now)
+				}
+			}
+			if votes < 0 && len(p.raw) > 1 {
+				p.Odd = append(p.Odd, poolAccount{ID: id})
+			}
+		}
+		sort.Slice(p.Odd, func(i, j int) bool { return p.Odd[i].ID < p.Odd[j].ID })
+	}
+	return rows.Err()
+}
+
+type total struct {
+	Bucket  string  `json:"bucket"`
+	Family  string  `json:"family"`
+	Window  string  `json:"window"`
+	Have    float64 `json:"have"` // in Pro units
+	Units   float64 `json:"units"`
+	HaveUSD float64 `json:"have_usd,omitempty"`
+	USD     float64 `json:"usd,omitempty"`
+}
+
+type poolView struct {
+	Totals  []*total           `json:"totals"`
+	Counted int                `json:"counted"`           // pools in the totals
+	NoPlan  int                `json:"no_plan,omitempty"` // left out because their plan is unknown
+	Free    int                `json:"free,omitempty"`    // left out because there is no official ratio
+	Pending int                `json:"pending,omitempty"` // left out until confirmed
+	Base    map[string]float64 `json:"base"`              // US dollars of one Pro plan, by bucket
+	Pools   []*pool            `json:"pools"`
+}
+
+// poolsFor builds what one viewer may see. Accounts outside their view are neither
+// named nor counted; their usage only shows up as "other".
+func (s *Server) poolsFor(ctx context.Context, v *Viewer) (*poolView, error) {
+	all, err := s.loadPools(ctx)
+	if err != nil {
+		return nil, err
+	}
+	accts, err := s.accounts(ctx, v)
+	if err != nil {
+		return nil, err
+	}
+	out := &poolView{Base: map[string]float64{}, Pools: []*pool{}, Totals: []*total{}}
+	if out.Base, err = s.proBase(ctx); err != nil {
+		return nil, err
+	}
+	factor, err := s.factors(ctx)
+	if err != nil {
+		return nil, err
+	}
+	devices, err := s.visibleDevices(ctx, v)
+	if err != nil {
+		return nil, err
+	}
+	mine := map[int64][]*account{}
+	names := map[int64]string{}
+	for _, a := range accts {
+		mine[a.Pool] = append(mine[a.Pool], a)
+		names[a.ID] = a.Name
+	}
+	visible := map[int64]bool{}
+	totals := map[string]*total{}
+	for _, p := range all {
+		if visible[p.ID] = len(mine[p.ID]) > 0; !visible[p.ID] {
+			continue
+		}
+		if v.Usage {
+			if err := s.shares(ctx, v, p, out.Base, factor, mine[p.ID]); err != nil {
+				return nil, err
+			}
+		}
+		if !visible[p.SameAs] || !v.Admin {
+			p.SameAs = 0 // only administrators can act on it
+		}
+		odd := p.Odd
+		p.Odd = nil
+		for _, x := range odd {
+			if v.Admin && names[x.ID] != "" {
+				p.Odd = append(p.Odd, poolAccount{ID: x.ID, Name: names[x.ID]})
+			}
+		}
+		if v.Accounts {
+			for _, a := range mine[p.ID] {
+				x := poolAccount{ID: a.ID, Name: a.Name}
+				if v.Devices {
+					x.Devices = len(a.Device)
+				}
+				p.Accounts = append(p.Accounts, x)
+			}
+		}
+		for _, g := range p.Gauges {
+			if !v.Devices || !devices[g.device] { // it may be another member's
+				g.Device = ""
+			}
+		}
+		out.Pools = append(out.Pools, p)
+		switch {
+		case p.SameAs != 0:
+			out.Pending++
+			continue
+		case p.Plan == "free":
+			out.Free++
+			continue
+		case p.Units <= 0:
+			out.NoPlan++
+			continue
+		}
+		out.Counted++
+		for _, g := range p.Gauges {
+			t := totals[g.Bucket]
+			if t == nil {
+				t = &total{Bucket: g.Bucket, Family: g.Family, Window: g.Window}
+				totals[g.Bucket] = t
+				out.Totals = append(out.Totals, t)
+			}
+			t.Units += p.Units
+			t.Have += p.Units * g.Remaining
+			t.USD += p.Units * out.Base[g.Bucket]
+			t.HaveUSD += p.Units * out.Base[g.Bucket] * g.Remaining
+		}
+	}
+	sort.Slice(out.Totals, func(i, j int) bool {
+		a, b := out.Totals[i], out.Totals[j]
+		return gaugeOrder(&gauge{Family: a.Family, Window: a.Window, Bucket: a.Bucket}) < gaugeOrder(&gauge{Family: b.Family, Window: b.Window, Bucket: b.Bucket})
+	})
+	return out, nil
+}
+
+// defaultBase is what one Pro plan is worth until an administrator says otherwise.
+var defaultBase = map[string]float64{"gemini-weekly": 120}
+
+func (s *Server) proBase(ctx context.Context) (map[string]float64, error) {
+	var base map[string]float64
+	if err := setting(ctx, s.db, "pro_base", &base); err != nil {
+		return nil, err
+	}
+	if base == nil { // never saved; an empty map means that nothing is wanted
+		base = maps.Clone(defaultBase)
+	}
+	return base, nil
+}
+
+// factors says for some models how many times its price a call takes from the quota.
+func (s *Server) factors(ctx context.Context) (map[string]float64, error) {
+	f := map[string]float64{}
+	return f, setting(ctx, s.db, "quota_factor", &f)
+}
+
+// shares works out who used how much of each running window. agy deducts quota in
+// proportion to the cost of the tokens, so usage is compared in US dollars.
+func (s *Server) shares(ctx context.Context, v *Viewer, p *pool, base, factor map[string]float64, mine []*account) error {
+	everyone := &Viewer{Admin: true} // mine already is what the viewer may see
+	ids := make([]int64, 0, len(mine))
+	for _, a := range mine {
+		ids = append(ids, a.ID)
+	}
+	for _, g := range p.Gauges {
+		length := windowLength(g.Window)
+		if length == 0 {
+			continue
+		}
+		g.CapacityUSD = base[g.Bucket] * p.Units
+		used := g.CapacityUSD * (1 - g.Remaining)
+		if g.ResetAt == 0 {
+			continue
+		}
+		g.From = g.ResetAt - int64(length/time.Second)
+		cells, err := s.cells(ctx, everyone, g.From-g.From%slot, s.now().Unix()+slot, "account_id", ids)
+		if err != nil {
+			return err
+		}
+		usd := map[int64]float64{}
+		sum := 0.0
+		for _, c := range cells {
+			if family(c.model) == g.Family && c.priced {
+				x := c.rate.cost(c.tokens)
+				if f, ok := factor[c.model]; ok {
+					x *= f
+				}
+				usd[c.key] += x
+				sum += x
+			}
+		}
+		g.OtherUSD = max(0, used-sum)
+		if !v.Accounts {
+			continue
+		}
+		for _, a := range mine {
+			m := member{Account: a.ID, Name: a.Name, USD: usd[a.ID]}
+			if g.CapacityUSD > 0 {
+				m.Share = m.USD / g.CapacityUSD
+			}
+			g.Members = append(g.Members, m)
+		}
+		sort.SliceStable(g.Members, func(i, j int) bool { return g.Members[i].USD > g.Members[j].USD })
+	}
+	return nil
 }
 
 func (s *Server) visibleDevices(ctx context.Context, v *Viewer) (map[int64]bool, error) {
@@ -41,8 +463,103 @@ func (s *Server) visibleDevices(ctx context.Context, v *Viewer) (map[int64]bool,
 	return out, rows.Err()
 }
 
+func (s *Server) pools(w http.ResponseWriter, r *http.Request, v *Viewer) error {
+	if !v.Quota {
+		return errForbidden
+	}
+	out, err := s.poolsFor(r.Context(), v)
+	if err != nil {
+		return err
+	}
+	return reply(w, out)
+}
+
+type estimate struct {
+	Bucket string  `json:"bucket"`
+	USD    float64 `json:"usd"`
+	Pool   string  `json:"pool"`
+	Used   float64 `json:"used"`  // share of the window that is gone
+	Spent  float64 `json:"spent"` // US dollars counted in it
+}
+
+// estimates suggests the worth of one Pro plan from what was spent against how far
+// the gauge moved. Usage on devices that do not report makes the result too low, so
+// the highest one is the best guess.
+func (s *Server) estimates(ctx context.Context) (map[string]estimate, error) {
+	v := &Viewer{Admin: true, Usage: true, Quota: true, Accounts: true}
+	all, err := s.loadPools(ctx)
+	if err != nil {
+		return nil, err
+	}
+	factor, err := s.factors(ctx)
+	if err != nil {
+		return nil, err
+	}
+	accts, err := s.accounts(ctx, v)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]estimate{}
+	for _, p := range all {
+		var mine []*account
+		for _, a := range accts {
+			if a.Pool == p.ID {
+				mine = append(mine, a)
+			}
+		}
+		if p.Units <= 0 || p.SameAs != 0 || len(mine) == 0 {
+			continue
+		}
+		if err := s.shares(ctx, v, p, nil, factor, mine); err != nil {
+			return nil, err
+		}
+		for _, g := range p.Gauges {
+			e := estimate{Bucket: g.Bucket, Pool: p.Name, Used: 1 - g.Remaining}
+			for _, m := range g.Members {
+				e.Spent += m.USD
+			}
+			if e.Used < .05 || e.Spent == 0 { // too little to divide by
+				continue
+			}
+			if e.USD = e.Spent / e.Used / p.Units; e.USD > out[g.Bucket].USD {
+				out[g.Bucket] = e
+			}
+		}
+	}
+	return out, nil
+}
+
 // removeEmptyPools drops pools that lost their last account.
 func removeEmptyPools(q *sql.Tx) error {
 	_, err := q.Exec(`DELETE FROM pools WHERE id NOT IN (SELECT pool_id FROM accounts)`)
 	return err
+}
+
+// mergePools moves every account of one pool into another.
+func (s *Server) mergePools(ctx context.Context, from, into int64) error {
+	if from == into {
+		return bad("不能合并到自己")
+	}
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		var plan string
+		var units float64
+		err := tx.QueryRow(`SELECT plan,units FROM pools WHERE id=?`, from).Scan(&plan, &units)
+		if errors.Is(err, sql.ErrNoRows) {
+			return errMissing
+		}
+		if err != nil {
+			return err
+		}
+		res, err := tx.Exec(`UPDATE accounts SET pool_id=? WHERE pool_id=? AND EXISTS(SELECT 1 FROM pools WHERE id=?)`, into, from, into)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return errMissing
+		}
+		if _, err := tx.Exec(`UPDATE pools SET plan=?,units=? WHERE id=? AND plan=''`, plan, units, into); err != nil {
+			return err
+		}
+		return removeEmptyPools(tx)
+	})
 }

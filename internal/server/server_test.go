@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -17,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"agy-meter/internal/agycli"
 	"agy-meter/internal/api"
 )
 
@@ -168,6 +170,82 @@ func (w *world) call(n int, acct, model string, in, out int64) api.Call {
 	return api.Call{ID: id(n), TS: w.now.Unix() - 60, Acct: a, Model: model, Label: model, Input: in, Output: out}
 }
 
+func (w *world) gauges(name string, at time.Time, g5, gw, c5, cw float64) (out []api.Reading) {
+	for i, b := range []string{"gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly"} {
+		win, reset := "5h", w.now.Add(2*time.Hour)
+		if i%2 == 1 {
+			win, reset = "weekly", w.now.Add(78*time.Hour)
+		}
+		r := api.Reading{Acct: key(name), Bucket: b, Window: win, Remaining: []float64{g5, gw, c5, cw}[i], ResetAt: reset.Unix() + int64(len(name)*1000), At: at.Unix()}
+		if r.Remaining == 1 {
+			r.ResetAt = 0
+		}
+		out = append(out, r)
+	}
+	return
+}
+
+func (w *world) pools(b *browser, query string) (v poolView) {
+	w.t.Helper()
+	b.ok("GET", "/api/pools"+query, "", &v)
+	return
+}
+
+func (v poolView) find(t *testing.T, name string) *pool {
+	t.Helper()
+	for _, p := range v.Pools {
+		if p.Name == name {
+			return p
+		}
+	}
+	t.Fatalf("no pool %q", name)
+	return nil
+}
+
+func (v poolView) total(bucket string) string {
+	for _, t := range v.Totals {
+		if t.Bucket == bucket {
+			return fmt.Sprintf("%.2f/%g", t.Have, t.Units)
+		}
+	}
+	return "none"
+}
+
+func near(a, b float64) bool { return abs64(a-b) < 1e-6 }
+
+/* ---------- counting ---------- */
+
+func TestEveryCallCountsOnce(t *testing.T) {
+	w := newWorld(t)
+	a, b := w.device(0, "pc"), w.device(0, "laptop")
+	rep := api.Report{Accounts: []api.Account{acct("main", true)}, Usage: []api.Call{w.call(1, "main", "gemini-4-neon", 1000, 10), w.call(2, "main", "gemini-4-neon-high", 2000, 20)}}
+	for range 3 {
+		if code, _ := a.send(rep); code != 200 {
+			t.Fatal(code)
+		}
+	}
+	b.send(rep) // the same conversations copied to a second device
+	var u struct {
+		Total sum
+		Rows  []usageRow
+	}
+	w.admn.ok("GET", "/api/usage?by=device", "", &u)
+	if u.Total.Calls != 2 || u.Total.Input != 3000 || len(u.Rows) != 1 || u.Rows[0].Name != "pc" {
+		t.Errorf("%+v", u)
+	}
+	w.admn.ok("GET", "/api/usage?by=model", "", &u)
+	if len(u.Rows) != 1 || u.Rows[0].Key != "gemini-4-neon" || !near(u.Rows[0].USD, (3000*3+30*15)/1e6) {
+		t.Errorf("effort levels must be one model with a price: %+v", u.Rows)
+	}
+	// Someone else's data is a different matter, even with equal ids.
+	_, bob := w.sub("bob", "")
+	w.device(bob, "vps").send(rep)
+	w.admn.ok("GET", "/api/usage?by=group", "", &u)
+	if u.Total.Calls != 4 {
+		t.Errorf("owners must be independent: %+v", u.Total)
+	}
+}
+
 func TestIngestRejectsBadData(t *testing.T) {
 	w := newWorld(t)
 	d := w.device(0, "pc")
@@ -194,6 +272,405 @@ func TestIngestRejectsBadData(t *testing.T) {
 	}
 }
 
+func TestDailyUsesLocalDaysAndPriceDates(t *testing.T) {
+	w := newWorld(t)
+	w.now = time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	d := w.device(0, "pc")
+	before, after := w.call(1, "", "gemini-3.8-flash", 1e6, 0), w.call(2, "", "gemini-3.8-flash", 1e6, 0)
+	before.TS, after.TS = newYear2027-600, newYear2027+600 // 07:50 and 08:10 in Shanghai
+	late := w.call(3, "", "gemini-3.8-flash", 1e6, 0)
+	late.TS = time.Date(2026, 12, 31, 15, 59, 0, 0, time.UTC).Unix() // 23:59 the day before
+	d.send(api.Report{Usage: []api.Call{before, after, late}})
+	var u struct {
+		Total sum
+		Daily []dayRow
+	}
+	w.admn.ok("GET", "/api/usage?days=2", "", &u)
+	if !near(u.Total.USD, .75+1.5+.75) {
+		t.Errorf("a price change must not touch earlier usage: %v", u.Total.USD)
+	}
+	n := len(u.Daily)
+	if n != 7 || u.Daily[n-1].Day != "2027-01-01" || u.Daily[n-1].Tokens["gemini-3-8-flash"] != 2e6 || u.Daily[n-2].Tokens["gemini-3-8-flash"] != 1e6 {
+		t.Errorf("%+v", u.Daily)
+	}
+	w.admn.ok("GET", "/api/usage?days=1", "", &u)
+	if u.Total.Calls != 2 {
+		t.Errorf("today: %+v", u.Total)
+	}
+}
+
+/* ---------- quota ---------- */
+
+// plan sets the plan of the pool with this name.
+func (w *world) plan(name, plan string) {
+	w.t.Helper()
+	p := w.pools(w.admn, "").find(w.t, name)
+	w.admn.ok("PUT", fmt.Sprintf("/api/admin/pools/%d", p.ID), `{"plan":"`+plan+`"}`, nil)
+}
+
+func TestQuotaIsNotAddedUpWithinAFamily(t *testing.T) {
+	w := newWorld(t)
+	// The example from the design: a family on Ultra 5x, a spare Pro, a sub-user's Pro.
+	pc, mac, ws, nas := w.device(0, "pc"), w.device(0, "mac"), w.device(0, "ws"), w.device(0, "nas")
+	old := w.now.Add(-time.Hour)
+	pc.send(api.Report{Accounts: []api.Account{acct("main", true)}, Quota: w.gauges("main", old, .9, .5, .9, .3)})
+	mac.send(api.Report{Accounts: []api.Account{acct("main", true)}, Quota: w.gauges("main", w.now, .62, .41, .88, .19)})
+	pc.send(api.Report{Accounts: []api.Account{acct("main", true)}, Quota: w.gauges("main", old, .9, .5, .9, .3)}) // late delivery
+	fam := w.gauges("main", w.now.Add(-time.Minute), .62, .41, .88, .19)
+	for i := range fam {
+		fam[i].Acct = key("kids")
+	}
+	ws.send(api.Report{Accounts: []api.Account{acct("kids", true)}, Quota: fam})
+	nas.send(api.Report{Accounts: []api.Account{acct("spare", true)}, Quota: w.gauges("spare", w.now, 1, .74, 1, .96)})
+	w.plan("m***n@gmail.com", "ultra5")
+	w.plan("s***e@gmail.com", "pro")
+
+	v := w.pools(w.admn, "")
+	if v.total("gemini-weekly") != "2.79/6" || v.Pending != 1 || v.Counted != 2 {
+		t.Errorf("before confirming: %s pending=%d counted=%d", v.total("gemini-weekly"), v.Pending, v.Counted)
+	}
+	kids, main := v.find(t, "k***s@gmail.com"), v.find(t, "m***n@gmail.com")
+	if kids.SameAs != main.ID || main.SameAs != 0 || main.gauge("gemini-weekly").Device != "mac" {
+		t.Errorf("shared quota not recognised: %+v %+v", kids, main.gauge("gemini-weekly"))
+	}
+	if v.find(t, "s***e@gmail.com").SameAs != 0 {
+		t.Error("an independent account was called shared")
+	}
+	w.admn.ok("PUT", fmt.Sprintf("/api/admin/pools/%d", kids.ID), fmt.Sprintf(`{"into":%d}`, main.ID), nil)
+	v = w.pools(w.admn, "")
+	if v.total("gemini-weekly") != "2.79/6" || v.total("3p-weekly") != "1.91/6" || v.Pending != 0 || len(v.Pools) != 2 || !v.find(t, "m***n@gmail.com").Shared {
+		t.Errorf("after merging: %s %+v", v.total("gemini-weekly"), v)
+	}
+	// A member that shows something else is pointed out.
+	ws.send(api.Report{Accounts: []api.Account{acct("kids", true)}, Quota: w.gauges("kids1", w.now, .5, .5, .5, .5)[:0]})
+	odd := w.gauges("kids", w.now, .3, .3, .3, .3)
+	for i := range odd {
+		odd[i].ResetAt += 9000
+	}
+	ws.send(api.Report{Accounts: []api.Account{acct("kids", true)}, Quota: odd})
+	if p := w.pools(w.admn, "").find(t, "m***n@gmail.com"); len(p.Odd) != 2 {
+		t.Errorf("odd %v", p.Odd)
+	}
+}
+
+func TestIndependentVerdictSticks(t *testing.T) {
+	w := newWorld(t)
+	a, b := w.device(0, "a"), w.device(0, "b")
+	g := w.gauges("one", w.now, .5, .5, .5, .5)
+	a.send(api.Report{Accounts: []api.Account{acct("one", true)}, Quota: g})
+	for i := range g {
+		g[i].Acct = key("two")
+	}
+	b.send(api.Report{Accounts: []api.Account{acct("two", true)}, Quota: g})
+	w.plan("o***e@gmail.com", "pro")
+	w.plan("t***o@gmail.com", "pro")
+	v := w.pools(w.admn, "")
+	if v.total("gemini-5h") != "0.50/1" {
+		t.Error(v.total("gemini-5h"))
+	}
+	two := v.find(t, "t***o@gmail.com")
+	w.admn.ok("PUT", fmt.Sprintf("/api/admin/pools/%d", two.ID), fmt.Sprintf(`{"apart":%d}`, two.SameAs), nil)
+	if v = w.pools(w.admn, ""); v.total("gemini-5h") != "1.00/2" || v.Pending != 0 {
+		t.Error(v.total("gemini-5h"), v.Pending)
+	}
+}
+
+func TestResetAndClockSkew(t *testing.T) {
+	w := newWorld(t)
+	d := w.device(0, "pc")
+	d.send(api.Report{Accounts: []api.Account{acct("main", true)}, Quota: w.gauges("main", w.now, .2, .4, 1, 1)})
+	w.plan("m***n@gmail.com", "pro")
+	w.now = w.now.Add(4 * time.Hour)
+	g := w.pools(w.admn, "").Pools[0].gauge("gemini-5h")
+	if !g.Assumed || g.Remaining != 1 {
+		t.Errorf("a window that is over counts as full, but marked: %+v", g)
+	}
+	if g = w.pools(w.admn, "").Pools[0].gauge("gemini-weekly"); g.Assumed || g.Remaining != .4 {
+		t.Errorf("%+v", g)
+	}
+	// This device's clock runs a day ahead; its reading must not beat later ones.
+	fast := w.device(0, "fast")
+	ahead := w.now.Add(24 * time.Hour)
+	_, r := fast.send(api.Report{SentAt: ahead.Unix(), Accounts: []api.Account{acct("main", true)}, Quota: []api.Reading{{Acct: key("main"), Bucket: "gemini-weekly", Window: "weekly", Remaining: .35, ResetAt: w.now.Add(50 * time.Hour).Unix(), At: ahead.Unix()}}})
+	if r.QuotaAt[key("main")] != ahead.Unix() {
+		t.Error("ages must be given in the device's own time")
+	}
+	w.now = w.now.Add(time.Minute)
+	d.send(api.Report{Accounts: []api.Account{acct("main", true)}, Quota: []api.Reading{{Acct: key("main"), Bucket: "gemini-weekly", Window: "weekly", Remaining: .3, ResetAt: w.now.Add(50 * time.Hour).Unix(), At: w.now.Unix()}}})
+	if g := w.pools(w.admn, "").Pools[0].gauge("gemini-weekly"); g.Remaining != .3 {
+		t.Errorf("%+v", g)
+	}
+}
+
+func TestShareOfEachFamilyMember(t *testing.T) {
+	w := newWorld(t)
+	b, err := os.ReadFile("../agycli/testdata/usage_family.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	real, err := agycli.ParseUsage(b, w.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, c := w.device(0, "a"), w.device(0, "c")
+	for i, d := range []*dev{a, c} {
+		name := []string{"dad", "mum"}[i]
+		q := append([]api.Reading(nil), real...)
+		for j := range q {
+			q[j].Acct = key(name)
+		}
+		u := w.call(10+i, name, "gemini-4-neon", int64(i+1)*1e6, 0)   // $3 and $6
+		o := w.call(20+i, name, "claude-opus-5-5", 0, int64(i+1)*1e5) // $2 and $4
+		old := w.call(30+i, name, "gemini-4-neon", 5e6, 0)
+		old.TS = w.now.Add(-6 * 24 * time.Hour).Unix() // before this week's window
+		d.send(api.Report{Accounts: []api.Account{acct(name, true)}, Usage: []api.Call{u, o, old}, Quota: q})
+	}
+	v := w.pools(w.admn, "")
+	mum, dad := v.find(t, "m***m@gmail.com"), v.find(t, "d***d@gmail.com")
+	if mum.SameAs != dad.ID {
+		t.Fatal("two members with the real family readings were not recognised")
+	}
+	w.admn.ok("PUT", fmt.Sprintf("/api/admin/pools/%d", mum.ID), fmt.Sprintf(`{"into":%d}`, dad.ID), nil)
+	w.plan("d***d@gmail.com", "pro")
+
+	if g := w.pools(w.admn, "").Pools[0].gauge("gemini-weekly"); g.CapacityUSD != 120 || !near(g.Members[0].Share, .05) {
+		t.Errorf("the default baseline: %+v", g)
+	}
+	w.admn.ok("PUT", "/api/admin/settings", `{"pro_base":{}}`, nil)
+	p := w.pools(w.admn, "").Pools[0]
+	g := p.gauge("gemini-weekly")
+	if g.CapacityUSD != 0 || len(g.Members) != 2 || g.Members[0].Name != "m***m@gmail.com" || !near(g.Members[0].USD, 6) || !near(g.Members[1].USD, 3) || g.Members[0].Share != 0 {
+		t.Errorf("without a baseline there are dollars but no shares: %+v", g)
+	}
+	// 41.0% of the week is gone and $9 were counted, so a Pro week is worth about $21.94.
+	var st settings
+	w.admn.ok("GET", "/api/admin/settings", "", &st)
+	if e := st.Estimate["gemini-weekly"]; !near(e.USD, 9/(1-0.5897426009178162)) || e.Pool != "d***d@gmail.com" {
+		t.Errorf("estimate %+v", e)
+	}
+	w.admn.ok("PUT", "/api/admin/settings", `{"pro_base":{"gemini-weekly":30,"3p-weekly":200,"gemini-5h":0}}`, nil)
+	v = w.pools(w.admn, "")
+	g = v.Pools[0].gauge("gemini-weekly")
+	if !near(g.CapacityUSD, 30) || !near(g.Members[0].Share, .2) || !near(g.Members[1].Share, .1) || !near(g.OtherUSD, 30*(1-0.5897426009178162)-9) {
+		t.Errorf("%+v", g)
+	}
+	if c := v.Pools[0].gauge("3p-weekly"); !near(c.Members[0].USD, 4) || !near(c.Members[0].Share, .02) {
+		t.Errorf("%+v", c)
+	}
+	if tot := v.Totals[1]; tot.Bucket != "gemini-weekly" || !near(tot.USD, 30) || !near(tot.HaveUSD, 30*0.5897426009178162) {
+		t.Errorf("%+v", tot)
+	}
+	// On Ultra 20x the same dollars are a twentieth of the share.
+	w.plan("d***d@gmail.com", "ultra20")
+	if g = w.pools(w.admn, "").Pools[0].gauge("gemini-weekly"); !near(g.Members[0].Share, .01) {
+		t.Errorf("%+v", g.Members)
+	}
+}
+
+/* ---------- prices ---------- */
+
+// What an account used of a quota is counted in the window that quota is in right now, for
+// each window and each group of models separately.
+func TestUsageIsCountedInTheRunningWindow(t *testing.T) {
+	w := newWorld(t)
+	d := w.device(0, "pc")
+	start := w.now
+	reading := func(bucket, window string, left float64, reset time.Time) api.Reading {
+		return api.Reading{Acct: key("main"), Bucket: bucket, Window: window, Remaining: left, ResetAt: reset.Unix(), At: w.now.Unix()}
+	}
+	n := 0
+	// Prices per million input tokens: Neon $3, Opus $4.
+	use := func(model string, millions int64, at time.Time) api.Call {
+		n++
+		c := w.call(n, "main", model, millions*1e6, 0)
+		c.TS = at.Unix()
+		return c
+	}
+	want := func(when, bucket string, usd float64) {
+		t.Helper()
+		g := w.pools(w.admn, "").Pools[0].gauge(bucket)
+		got := -1.0 // nothing is shown
+		if len(g.Members) == 1 {
+			got = g.Members[0].USD
+			if length := g.ResetAt - g.From; length != int64(windowLength(g.Window)/time.Second) {
+				t.Errorf("%s, %s: the window is %d s long", when, bucket, length)
+			}
+		}
+		if !near(got, usd) {
+			t.Errorf("%s, %s: $%g, want $%g", when, bucket, got, usd)
+		}
+	}
+
+	// The five hours began three hours ago, the week four days ago.
+	fiveHours, week := start.Add(2*time.Hour), start.Add(3*24*time.Hour)
+	d.send(api.Report{Accounts: []api.Account{acct("main", true)},
+		Quota: []api.Reading{reading("gemini-5h", "5h", .5, fiveHours), reading("gemini-weekly", "weekly", .5, week), reading("3p-5h", "5h", .5, start.Add(4*time.Hour)), reading("3p-weekly", "weekly", .5, week)},
+		Usage: []api.Call{
+			use("gemini-4-neon", 1, start.Add(-time.Hour)),                     // $3 in both windows
+			use("gemini-4-neon", 2, start.Add(-3*time.Hour-10*time.Minute)),    // $6 before the five hours
+			use("gemini-4-neon", 4, start.Add(-4*24*time.Hour-10*time.Minute)), // $12 before the week
+			use("claude-opus-5-5", 1, start.Add(-30*time.Minute)),              // $4 in both windows of the other group
+			use("claude-opus-5-5", 2, start.Add(-90*time.Minute)),              // $8 before its five hours, which began later
+		}})
+	want("running", "gemini-5h", 3)
+	want("running", "gemini-weekly", 9)
+	want("running", "3p-5h", 4)
+	want("running", "3p-weekly", 12)
+
+	// The five hours are over. Until agy tells when the next ones began, nothing is claimed.
+	w.now = start.Add(3 * time.Hour)
+	d.send(api.Report{Usage: []api.Call{use("gemini-4-neon", 8, w.now)}, Accounts: []api.Account{acct("main", true)}}) // $24
+	want("over", "gemini-5h", -1)
+	want("over", "gemini-weekly", 33)
+
+	d.send(api.Report{Accounts: []api.Account{acct("main", true)}, Quota: []api.Reading{reading("gemini-5h", "5h", .9, w.now.Add(5*time.Hour))}})
+	want("next window", "gemini-5h", 24)
+	want("next window", "gemini-weekly", 33)
+}
+
+// The ids are those a real device reported.
+func TestOneModelWithSeveralIds(t *testing.T) {
+	w := newWorld(t)
+	d := w.device(0, "pc")
+	n := 0
+	send := func(id, label string, millions int64) {
+		n++
+		c := w.call(n, "main", id, millions*1e6, 0)
+		c.Label = label
+		d.send(api.Report{Accounts: []api.Account{acct("main", true)}, Usage: []api.Call{c}})
+	}
+	send("gemini-neon", "Gemini Neon (High)", 1) // before anything else of that name is known
+	send("gemini-4-neon", "Gemini 4 Neon (High)", 4)
+	send("gemini-4-neon-c", "Gemini 4 Neon (Medium)", 2)
+	send("gemini-4-hydrogen-tiered", "Gemini Hydrogen", 1)
+	send("gemini-3-8-flash-tiered", "", 1)
+	send("gemini-4-helium", "Gemini Helium (High)", 1)
+	send("gemini-3-8-flash-lite", "", 1)                      // another model, without a price
+	send("claude-opus-5-5-fast", "Claude Opus 5.5 (Fast)", 1) // costs more than Opus, so its price is not known
+
+	type row struct {
+		Key, Name string
+		Calls     int64
+		Input     int64
+		USD       float64
+		Unpriced  int64
+		Parts     []row
+	}
+	usage := func() (out map[string]row, daily map[string]int64) {
+		var u struct {
+			Rows  []row
+			Daily []dayRow
+		}
+		w.admn.ok("GET", "/api/usage", "", &u)
+		out, daily = map[string]row{}, map[string]int64{}
+		for _, r := range u.Rows {
+			if out[r.Name].Key != "" {
+				t.Errorf("%q is listed twice", r.Name)
+			}
+			out[r.Name] = r
+		}
+		for _, d := range u.Daily {
+			for m, x := range d.Tokens {
+				daily[m] += x
+			}
+		}
+		return
+	}
+	rows, daily := usage()
+	neon := rows["Gemini 4 Neon"]
+	if neon.Key != "gemini-4-neon" || neon.Calls != 3 || neon.Input != 7e6 || !near(neon.USD, 21) || neon.Unpriced != 0 || daily["gemini-4-neon"] != 7e6 {
+		t.Errorf("%+v %v", neon, daily)
+	}
+	var parts []string
+	for _, p := range neon.Parts {
+		parts = append(parts, fmt.Sprintf("%s=%s/%d/$%g", p.Key, p.Name, p.Input/1e6, p.USD))
+	}
+	if got := strings.Join(parts, " "); got != "gemini-4-neon=/4/$12 gemini-4-neon-c=Gemini 4 Neon/2/$6 gemini-neon=/1/$3" {
+		t.Error("details:", got)
+	}
+	for name, key := range map[string]string{"Gemini 4 Hydrogen": "gemini-4-hydrogen", "Gemini 3.8 Flash": "gemini-3-8-flash"} {
+		if r := rows[name]; r.Key != key || r.USD == 0 || len(r.Parts) != 1 {
+			t.Errorf("%s: %+v", name, r)
+		}
+	}
+	if r := rows["Gemini Helium"]; r.Key != "gemini-4-helium" || r.USD == 0 || r.Parts != nil {
+		t.Errorf("an id of its own needs no details: %+v", r)
+	}
+	for _, name := range []string{"Gemini 3.8 Flash Lite", "Claude Opus 5.5 (Fast)"} {
+		if r := rows[name]; r.Calls != 1 || r.Unpriced == 0 {
+			t.Errorf("%s was taken for something else: %+v", name, r)
+		}
+	}
+	var raw string
+	w.s.db.QueryRow(`SELECT group_concat(DISTINCT model) FROM usage WHERE model LIKE '%neon%'`).Scan(&raw)
+	if strings.Count(raw, ",") != 2 {
+		t.Error("the recorded ids are gone:", raw)
+	}
+
+	// The next generation does not take over what was used of this one.
+	if err := w.s.applyFeed(context.Background(), "x", map[string]tiered{"gemini-5-neon": {0: {9, 1, 9, 90}}}); err != nil {
+		t.Fatal(err)
+	}
+	send("gemini-5-neon", "Gemini 5 Neon", 1)
+	send("gemini-neon", "Gemini Neon (High)", 1)
+	rows, _ = usage()
+	if rows["Gemini 5 Neon"].Calls != 1 || !near(rows["Gemini 5 Neon"].USD, 9) || rows["Gemini 4 Neon"].Calls != 4 {
+		t.Errorf("%+v", rows)
+	}
+
+	var ps []priceView
+	w.admn.ok("GET", "/api/admin/prices", "", &ps)
+	ids := map[string]string{}
+	for _, p := range ps {
+		for _, x := range p.IDs {
+			ids[p.Model] += fmt.Sprintf("%s=%s/%d/%d/%v ", x.Key, x.Name, x.Tokens/1e6, x.Calls, x.Last > w.now.Unix()-3600)
+		}
+		if p.Model == "gemini-4-neon" && (!p.Used || p.Now.Input != 3) || p.Model == "gemini-4-neon-c" {
+			t.Errorf("%+v", p)
+		}
+	}
+	if want := map[string]string{
+		"gemini-4-neon":     "gemini-4-neon=/4/1/true gemini-4-neon-c=Gemini 4 Neon/2/1/true gemini-neon=/2/2/true ",
+		"gemini-4-hydrogen": "gemini-4-hydrogen-tiered=Gemini Hydrogen/1/1/true ",
+		"gemini-3-8-flash":  "gemini-3-8-flash-tiered=/1/1/true ",
+	}; !maps.Equal(ids, want) {
+		t.Errorf("ids in the price list: %q", ids)
+	}
+}
+
+func TestQuotaFactor(t *testing.T) {
+	w := newWorld(t)
+	d := w.device(0, "pc")
+	q := []api.Reading{{Acct: key("main"), Bucket: "gemini-weekly", Window: "weekly", Remaining: .5, ResetAt: w.now.Add(50 * time.Hour).Unix(), At: w.now.Unix()}}
+	d.send(api.Report{Accounts: []api.Account{acct("main", true)}, Quota: q, Usage: []api.Call{w.call(1, "main", "gemini-4-neon", 1e6, 0), w.call(2, "main", "gemini-4-carbon", 1e6, 0)}}) // $3 and $4
+	w.plan("m***n@gmail.com", "pro")
+	gauge := func() *gauge { return w.pools(w.admn, "").Pools[0].gauge("gemini-weekly") }
+	if g := gauge(); !near(g.Members[0].USD, 7) || !near(g.Members[0].Share, 7./120) {
+		t.Errorf("%+v", g)
+	}
+	w.admn.ok("PUT", "/api/admin/settings", `{"quota_factor":{"gemini-4-carbon":2.5}}`, nil)
+	w.admn.ok("PUT", "/api/admin/settings", `{"quota_factor":{"gemini-4-neon":0.5}}`, nil) // one at a time
+	if g := gauge(); !near(g.Members[0].USD, 11.5) || !near(g.Members[0].Share, 11.5/120) || !near(g.OtherUSD, 60-11.5) {
+		t.Errorf("%+v", g)
+	}
+	var st settings
+	w.admn.ok("GET", "/api/admin/settings", "", &st)
+	if e := st.Estimate["gemini-weekly"]; !near(e.USD, 23) || st.Base["gemini-weekly"] != 120 {
+		t.Errorf("%+v %v", e, st.Base)
+	}
+	var u struct{ Total sum }
+	if w.admn.ok("GET", "/api/usage", "", &u); !near(u.Total.USD, 7) {
+		t.Errorf("the cost at API prices must not change: %g", u.Total.USD)
+	}
+	w.admn.ok("PUT", "/api/admin/settings", `{"quota_factor":{"gemini-4-carbon":1,"gemini-4-neon":1}}`, nil)
+	if g := gauge(); !near(g.Members[0].USD, 7) {
+		t.Errorf("%+v", g)
+	}
+	if code, _ := w.admn.do("PUT", "/api/admin/settings", `{"quota_factor":{"x":-1}}`); code != 400 {
+		t.Error("a negative factor was accepted")
+	}
+}
+
 func TestCanonicalNames(t *testing.T) {
 	for _, c := range [][4]string{
 		{"gemini-4-neon", "Gemini 4 Neon (High)", "gemini-4-neon", "Gemini 4 Neon"},
@@ -213,6 +690,75 @@ func TestCanonicalNames(t *testing.T) {
 		if k, n := canonical(c[0], c[1]); k != c[2] || n != c[3] {
 			t.Errorf("canonical(%q, %q) = %q, %q", c[0], c[1], k, n)
 		}
+	}
+}
+
+func TestPriceLayers(t *testing.T) {
+	w := newWorld(t)
+	ctx, now := context.Background(), w.now.Unix()
+	at := func(m string, t int64, tier int) string {
+		p, ok := w.s.prices.at(m, t, tier)
+		return fmt.Sprint(ok, p.Source, p.Input)
+	}
+	check := func(what, got, want string) {
+		t.Helper()
+		if got != want {
+			t.Errorf("%s: %s, want %s", what, got, want)
+		}
+	}
+	check("agy's spelling", at("gemini-4-helium", now, 0), "truebuiltin1.5")
+	check("announced increase, before", at("gemini-3-8-flash", newYear2027-1, 0), "truebuiltin0.75")
+	check("announced increase, after", at("gemini-3-8-flash", newYear2027, 0), "truebuiltin1.5")
+	check("long prompt", at("gemini-3-1-pro", now, tierOf(200_001)), "truebuiltin4")
+	check("short prompt", at("gemini-3-1-pro", now, tierOf(200_000)), "truebuiltin2")
+	check("unknown", at("gemini-5-boron", now, 0), "false0")
+
+	list := func(neon, flash, boron float64) map[string]tiered {
+		return map[string]tiered{"gemini-4-neon": {0: {neon, .15, neon, 15}}, "gemini-3-8-flash": {0: {flash, .1, flash, 7}}, "gemini-5-boron": {0: {boron, 1, boron, 50}}, "unused": {0: {1, 1, 1, 1}}}
+	}
+	if err := w.s.applyFeed(ctx, "x", list(3, 1.5, 10)); err != nil { // says 1.5 although 0.75 still applies
+		t.Fatal(err)
+	}
+	check("the first look at a list must not override a known price", at("gemini-3-8-flash", now, 0), "truebuiltin0.75")
+
+	// A model released after this program: its price is already in the stored list.
+	d := w.device(0, "pc")
+	d.send(api.Report{Usage: []api.Call{w.call(1, "", "gemini-5-boron-high", 1e6, 0)}})
+	check("new model", at("gemini-5-boron", now-1e6, 0), "trueauto10")
+	d.send(api.Report{Usage: []api.Call{w.call(2, "", "gemini-6-carbyne", 1e6, 0)}})
+	select {
+	case <-w.s.wakeCh:
+	default:
+		t.Error("a model without any price must trigger an update")
+	}
+	var u struct {
+		Total    sum
+		Unpriced []string
+	}
+	w.admn.ok("GET", "/api/usage", "", &u)
+	if !near(u.Total.USD, 10) || u.Total.Unpriced != 1e6 || len(u.Unpriced) != 1 {
+		t.Errorf("unpriced usage must be visible: %+v", u)
+	}
+
+	w.now = w.now.Add(time.Hour)
+	later := w.now.Unix()
+	if err := w.s.applyFeed(ctx, "x", list(2, 1.5, 10)); err != nil {
+		t.Fatal(err)
+	}
+	check("a change in the list applies from now on", at("gemini-4-neon", later, 0), "trueauto2")
+	check("and leaves history alone", at("gemini-4-neon", later-1, 0), "truebuiltin3")
+	if err := w.s.applyFeed(ctx, "other", list(3, .75, 11)); err != nil {
+		t.Fatal(err)
+	}
+	check("another list is no change", at("gemini-4-neon", later, 0), "trueauto2")
+
+	w.admn.ok("PUT", "/api/admin/prices", `{"model":"gemini-4-neon","input":7,"cache_read":1,"cache_write":7,"output":9}`, nil)
+	check("custom wins", at("gemini-4-neon", later, 0), "truecustom7")
+	check("for all history", at("gemini-4-neon", 0, 3), "truecustom7")
+	w.admn.ok("PUT", "/api/admin/prices", `{"model":"gemini-4-neon","remove":true}`, nil)
+	check("custom removed", at("gemini-4-neon", later, 0), "trueauto2")
+	if code, _ := w.admn.do("PUT", "/api/admin/prices", `{"model":"x","input":-1}`); code != 400 {
+		t.Error("negative price accepted")
 	}
 }
 
@@ -259,6 +805,136 @@ func TestParseFeeds(t *testing.T) {
 				t.Errorf("%s over %d: built in %+v, lists %+v / %+v", p.Model, p.Over, p.rate, lists[0][p.Model], lists[1][p.Model])
 			}
 		}
+	}
+}
+
+/* ---------- people ---------- */
+
+func TestPermissions(t *testing.T) {
+	w := newWorld(t)
+	w.admn.ok("POST", "/api/admin/groups", `{"name":"工作室"}`, nil)
+	var me struct{ Groups []group }
+	w.admn.ok("GET", "/api/me", "", &me)
+	mine, studio := me.Groups[0].ID, me.Groups[1].ID
+	bob, bobID := w.sub("bob", fmt.Sprintf(`,"group":%d`, studio))
+	_, amyID := w.sub("amy", fmt.Sprintf(`,"group":%d`, studio))
+
+	// Each device has its own account and a distinctive number of tokens. Bob's
+	// account shares its quota with the administrator's.
+	owners := map[string]int64{"adminbox": 0, "bobbox": bobID, "amybox": amyID}
+	shared := w.gauges("shared", w.now, .5, .5, .5, .5)
+	for i, n := range []string{"adminbox", "bobbox", "amybox"} {
+		q := append([]api.Reading(nil), shared...)
+		if n == "amybox" {
+			q = w.gauges("amys", w.now, .7, .7, .7, .7)
+		}
+		for j := range q {
+			q[j].Acct = key(n + "acct")
+		}
+		a := acct(n+"acct", true)
+		a.Email = n + "***@gmail.com"
+		w.device(owners[n], n).send(api.Report{Accounts: []api.Account{a}, Usage: []api.Call{w.call(i, n+"acct", "gemini-4-neon", []int64{111111, 222222, 444444}[i], 0)}, Quota: q})
+	}
+	v := w.pools(w.admn, "")
+	w.admn.ok("PUT", fmt.Sprintf("/api/admin/pools/%d", v.find(t, "bobbox***@gmail.com").ID), fmt.Sprintf(`{"into":%d}`, v.find(t, "adminbox***@gmail.com").ID), nil)
+	w.admn.ok("PUT", fmt.Sprintf("/api/admin/pools/%d", v.find(t, "adminbox***@gmail.com").ID), `{"name":"shared pool"}`, nil)
+
+	reads := []string{"/api/me", "/api/usage", "/api/usage?by=app", "/api/usage?by=account", "/api/usage?by=pool", "/api/usage?by=device", "/api/usage?by=group", "/api/pools", "/api/devices", "/api/accounts"}
+	scopes := []struct {
+		json string
+		want map[string]bool
+	}{
+		{`"scope":"own"`, map[string]bool{"bob": true}},
+		{`"scope":"group"`, map[string]bool{"bob": true, "amy": true}},
+		{fmt.Sprintf(`"scope":"groups","scope_groups":[%d]`, mine), map[string]bool{"admin": true}},
+		{`"scope":"groups","scope_groups":[]`, map[string]bool{}},
+		{`"scope":"all"`, map[string]bool{"admin": true, "bob": true, "amy": true}},
+	}
+	tokens := map[string]int64{"admin": 111111, "bob": 222222, "amy": 444444}
+	n := 0
+	for _, sc := range scopes {
+		for bits := range 16 {
+			usage, quota, accounts, devices := bits&1 > 0, bits&2 > 0, bits&4 > 0, bits&8 > 0
+			w.admn.ok("PUT", fmt.Sprintf("/api/admin/users/%d", bobID), fmt.Sprintf(`{%s,"see_usage":%t,"see_quota":%t,"see_accounts":%t,"see_devices":%t}`, sc.json, usage, quota, accounts, devices), nil)
+			for _, as := range []bool{false, true} { // in person, and previewed by the administrator
+				for _, path := range reads {
+					b, q := bob, path
+					if as {
+						sep := "?"
+						if strings.Contains(q, "?") {
+							sep = "&"
+						}
+						b, q = w.admn, fmt.Sprintf("%s%sas=%d", path, sep, bobID)
+					}
+					code, text := b.do("GET", q, "")
+					n++
+					allowed := map[string]bool{"/api/me": true, "/api/usage": usage, "/api/usage?by=app": usage, "/api/usage?by=account": usage && accounts, "/api/usage?by=pool": usage && accounts && quota,
+						"/api/usage?by=device": usage && devices, "/api/usage?by=group": false, "/api/pools": quota, "/api/devices": devices, "/api/accounts": accounts}[path]
+					where := fmt.Sprintf("%s %s bits=%04b preview=%t", path, sc.json, bits, as)
+					if (code == 200) != allowed || (code != 200 && code != 403) {
+						t.Fatalf("%s: status %d", where, code)
+					}
+					if !allowed {
+						continue
+					}
+					for who := range tokens {
+						if !sc.want[who] && (strings.Contains(text, who+"box") || strings.Contains(text, fmt.Sprint(tokens[who]))) {
+							t.Fatalf("%s leaks %s: %s", where, who, text)
+						}
+						if !devices && strings.Contains(text, who+`box"`) {
+							t.Fatalf("%s names a device: %s", where, text)
+						}
+						if !accounts && strings.Contains(text, who+"box***") && path != "/api/pools" {
+							t.Fatalf("%s names an account: %s", where, text)
+						}
+					}
+					if path == "/api/usage" {
+						var u struct{ Total sum }
+						json.Unmarshal([]byte(text), &u)
+						want := int64(0)
+						for who := range sc.want {
+							want += tokens[who]
+						}
+						if u.Total.Input != want {
+							t.Fatalf("%s: total %d, want %d", where, u.Total.Input, want)
+						}
+					}
+					if path == "/api/pools" {
+						var p poolView
+						json.Unmarshal([]byte(text), &p)
+						for _, x := range p.Pools {
+							if (!accounts && len(x.Accounts) > 0) || x.SameAs != 0 || len(x.Odd) > 0 {
+								t.Fatalf("%s: %+v", where, x)
+							}
+							for _, g := range x.Gauges {
+								if (!usage || !accounts) && len(g.Members) > 0 || !usage && g.CapacityUSD != 0 {
+									t.Fatalf("%s: %+v", where, g)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	t.Log(n, "combinations")
+
+	// Changing anything is for administrators, apart from one's own webhooks.
+	for _, p := range [][2]string{{"GET", "users"}, {"POST", "users"}, {"PUT", "users/1"}, {"DELETE", "users/1"}, {"POST", "users/1/link"}, {"POST", "users/1/deploy"}, {"POST", "deploy"},
+		{"POST", "groups"}, {"PUT", "groups/1"}, {"DELETE", "groups/1"}, {"PUT", "devices/1"}, {"DELETE", "devices/1"}, {"PUT", "accounts/1"}, {"PUT", "pools/1"},
+		{"GET", "settings"}, {"PUT", "settings"}, {"GET", "prices"}, {"PUT", "prices"}, {"POST", "prices/refresh"}} {
+		if code, _ := bob.do(p[0], "/api/admin/"+p[1], "{}"); code != 403 {
+			t.Errorf("%s %s as sub-user: %d", p[0], p[1], code)
+		}
+		if code, _ := w.browser().do(p[0], "/api/admin/"+p[1], "{}"); code != 401 {
+			t.Errorf("%s %s signed out: %d", p[0], p[1], code)
+		}
+	}
+	if code, _ := bob.do("GET", fmt.Sprintf("/api/usage?as=%d", amyID), ""); code != 403 {
+		t.Error("only administrators may preview")
+	}
+	if code, _ := bob.do("PUT", fmt.Sprintf("/api/admin/users/%d", bobID), `{"scope":"all"}`); code != 403 {
+		t.Error("a sub-user changed its own permissions")
 	}
 }
 
@@ -594,6 +1270,27 @@ func TestFallbackAccountOfADevice(t *testing.T) {
 	ide.send(api.Report{Usage: []api.Call{w.call(4, "", "m", 5, 0)}})
 	if d := device(); d.To != 0 || d.Tokens != 5 || usage() != "map[m***n@gmail.com:2 s***e@gmail.com:1 未知账号:1]" {
 		t.Errorf("%+v %s", d, usage())
+	}
+}
+
+func TestQuotaPollingCanBeSwitchedOff(t *testing.T) {
+	w := newWorld(t)
+	d := w.device(0, "pc")
+	report := api.Report{Accounts: []api.Account{acct("main", true)}, Quota: w.gauges("main", w.now.Add(-time.Hour), .5, .5, .5, .5)}
+	if _, r := d.send(report); r.NoPoll || r.QuotaAt[key("main")] != w.now.Add(-time.Hour).Unix() {
+		t.Errorf("%+v", r)
+	}
+	w.admn.ok("PUT", "/api/admin/settings", `{"quota_poll":false}`, nil)
+	if _, r := d.send(report); !r.NoPoll || r.QuotaAt[key("main")] != w.now.Unix() {
+		t.Errorf("an old client has to think the reading is fresh: %+v", r)
+	}
+	var st settings
+	if w.admn.ok("GET", "/api/admin/settings", "", &st); st.Poll {
+		t.Error("the panel does not show it")
+	}
+	w.admn.ok("PUT", "/api/admin/settings", `{"quota_poll":true}`, nil)
+	if _, r := d.send(report); r.NoPoll {
+		t.Errorf("%+v", r)
 	}
 }
 
