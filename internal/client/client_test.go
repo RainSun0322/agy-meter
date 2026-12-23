@@ -3,6 +3,8 @@ package client
 import (
 	"compress/gzip"
 	"context"
+	"crypto/sha512"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"maps"
@@ -11,12 +13,15 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"agy-meter/internal/agycli"
 	"agy-meter/internal/agydb"
 	"agy-meter/internal/agydb/agydbtest"
 	"agy-meter/internal/api"
@@ -358,6 +363,8 @@ func TestMain(m *testing.M) {
 		standIn(dir, os.Args[1:])
 		return
 	}
+	agycli.Releases = "http://127.0.0.1:1" // no test may download the real one
+	spareDiskMB = 0
 	os.Exit(m.Run())
 }
 
@@ -625,6 +632,204 @@ func TestIDEWithoutTheCLI(t *testing.T) {
 	}
 	if strings.Contains(out.String(), "ide@gmail.com") || strings.Contains(out.String(), home) {
 		t.Errorf("private data in the output:\n%s", out.String())
+	}
+}
+
+func TestOldAgy(t *testing.T) {
+	r := newRig(t)
+	r.d.q.Close()
+	usage, _ := filepath.Abs(filepath.Join("..", "agycli", "testdata", "usage_family.json"))
+	signedIn := t.TempDir()
+	t.Setenv("AGY_STANDIN", signedIn)
+	t.Setenv("AGY_STANDIN_USAGE", usage)
+	old := filepath.Join(t.TempDir(), "old-agy")
+	place(t, old)
+	if runtime.GOOS == "windows" {
+		old += ".exe"
+	}
+	cfg := *r.d.cfg
+	cfg.Agy = old
+	db := agydbtest.Create(t, filepath.Join(r.dir, "a.db"))
+	defer db.Close()
+	db.Turn(time.Now(), "m", "M", agydbtest.Usage{ID: "1", Input: 1})
+
+	r.start(&cfg)
+	r.run(3)
+	if s := ReadState(); s.Problem != "" || len(s.Accounts) != 1 || s.Accounts[0].Note != "" {
+		t.Errorf("nobody is signed in, which is no problem: %+v", s)
+	}
+	r.d.q.Close()
+
+	os.WriteFile(filepath.Join(signedIn, "own"), []byte("alice@gmail.com"), 0o600)
+	r.start(&cfg)
+	r.run(1)
+	r.download()
+	if s := ReadState(); !strings.Contains(s.Problem, "终端") || !strings.Contains(s.Problem, "1.5.24 太旧") || !strings.Contains(s.Problem, "agy-meter agy") || len(s.Accounts) != 1 || s.Accounts[0].Note == "" {
+		t.Errorf("somebody is, but this agy cannot tell who, and the user has to decide: %+v", s)
+	}
+	r.d.q.Close()
+	cfg.AgyChoice = AgyPrivate
+	r.start(&cfg)
+	r.run(1)
+	r.download()
+	if s := ReadState(); !strings.Contains(s.Problem, "获取新版失败") {
+		t.Errorf("there is no way to get another one: %+v", s)
+	}
+	r.d.q.Close()
+
+	home, _ := os.UserHomeDir()
+	place(t, filepath.Join(home, ".gemini", "bin", "agy")) // the IDE has a newer one
+	r.start(&cfg)
+	r.run(3)
+	if s := ReadState(); s.Problem != "" || len(s.Accounts) != 1 || s.Accounts[0].Email != "a***e@gmail.com" {
+		t.Errorf("the newer agy can: %+v", s)
+	}
+}
+
+// download waits until the client has fetched an agy for itself, or failed to.
+func (r *rig) download() {
+	r.t.Helper()
+	for end := time.Now().Add(20 * time.Second); r.d.spare.busy(); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(end) {
+			r.t.Fatal("the download does not end")
+		}
+	}
+	r.run(8)
+}
+
+// A Windows machine as reported: the App is signed in, which brings no agy, and the one of
+// T3 Code is too old to say who is signed in or to read what the App stores.
+func TestAppWithAnOldAgyOnly(t *testing.T) {
+	r := newRig(t)
+	r.d.q.Close()
+	usage, _ := filepath.Abs(filepath.Join("..", "agycli", "testdata", "usage_family.json"))
+	signedIn := t.TempDir()
+	t.Setenv("AGY_STANDIN", signedIn)
+	t.Setenv("AGY_STANDIN_USAGE", usage)
+	home, _ := os.UserHomeDir()
+
+	id, release := strings.Repeat("5e", 32), strings.Repeat("c4", 32)
+	system, arch, name := runtime.GOOS, runtime.GOARCH, "antigravity"
+	if system == "windows" {
+		system, name = "win32", "agy.exe"
+	}
+	if arch == "amd64" {
+		arch = "x64"
+	}
+	tools := filepath.Join(home, ".t3", "tools", "antigravity-acp", system+"-"+arch)
+	place(t, filepath.Join(tools, "versions", release, name))
+	WriteFile(filepath.Join(tools, "active.json"), []byte(`{"releaseId":"`+release+`"}`), 0o600)
+	WriteFile(filepath.Join(signedIn, "old-t3"), nil, 0o600)
+	WriteFile(filepath.Join(signedIn, "antigravity"), []byte("app@gmail.com"), 0o600)
+	WriteFile(filepath.Join(signedIn, id), []byte("other@gmail.com"), 0o600)
+
+	self, _ := os.Executable()
+	program, _ := os.ReadFile(self)
+	sum := sha512.Sum512(program)
+	var asked atomic.Int32
+	gate := make(chan struct{})
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		if asked.Add(1); q.URL.Path == "/agy" {
+			<-gate
+			w.Write(program)
+			return
+		}
+		json.NewEncoder(w).Encode(agycli.Release{Version: "1.6.3", URL: srv.URL + "/agy", SHA512: hex.EncodeToString(sum[:])})
+	}))
+	defer srv.Close()
+	defer func(old string) { agycli.Releases = old }(agycli.Releases)
+	agycli.Releases = srv.URL
+
+	app := filepath.Join(home, ".gemini", "antigravity", "conversations")
+	t3 := filepath.Join(home, ".t3", "userdata", "providers", "antigravity", id, "antigravity-acp", "conversations")
+	for i, dir := range []string{app, t3} {
+		os.MkdirAll(dir, 0o755)
+		db := agydbtest.Create(t, filepath.Join(dir, "a.db"))
+		defer db.Close()
+		db.Turn(time.Now(), "m", "M", agydbtest.Usage{ID: strconv.Itoa(i), Input: 1})
+		os.Chtimes(filepath.Join(dir, "a.db"), time.Time{}, time.Now().Add(-30*24*time.Hour))
+		os.Chtimes(filepath.Join(dir, "a.db-wal"), time.Time{}, time.Now().Add(-30*24*time.Hour))
+		os.Chtimes(filepath.Join(dir, "a.db-shm"), time.Time{}, time.Now().Add(-30*24*time.Hour))
+	}
+	r.start(r.d.cfg)
+	r.run(3)
+	if asked.Load() != 0 {
+		t.Error("downloaded for an app that nobody uses any more")
+	}
+	r.d.q.Close()
+
+	cfg := *r.d.cfg
+	os.Chtimes(filepath.Join(app, "a.db"), time.Time{}, time.Now())
+	r.start(&cfg)
+	r.run(3)
+	if s := ReadState(); asked.Load() != 0 || !strings.Contains(s.Problem, "agy-meter agy") {
+		t.Errorf("nothing may happen before the user has decided: %+v", s)
+	}
+	if old := OldAgy(context.Background(), &cfg); len(old) != 1 || old[0].Name != "App、IDE" {
+		t.Errorf("%+v", old) // T3 Code was not used for a month
+	}
+	r.d.q.Close()
+	cfg.AgyChoice = AgyPrivate
+	r.start(&cfg)
+	r.run(1)
+	if s := ReadState(); s.Problem != "" || len(s.Accounts) != 2 || !strings.Contains(s.Accounts[0].Note, "正在下载") {
+		t.Errorf("while downloading: %+v", s)
+	}
+	close(gate)
+	r.download()
+	want := []AccountState{{Name: "App、IDE", Email: "a***p@gmail.com"}, {Name: "T3 Code", Email: "o***r@gmail.com"}}
+	if s := ReadState(); !slices.Equal(s.Accounts, want) || s.Problem != "" {
+		t.Errorf("%+v", s)
+	}
+	n := map[string]int{}
+	for _, rep := range r.srv.reports {
+		for _, q := range rep.Quota {
+			n[q.Acct]++
+		}
+	}
+	if n[r.d.cfg.AccountKey("app@gmail.com")] != 4 || n[r.d.cfg.AccountKey("other@gmail.com")] != 4 {
+		t.Errorf("gauges by account: %v", n)
+	}
+	if asked.Load() != 2 {
+		t.Errorf("%d requests for one download", asked.Load())
+	}
+	if p := spareAgy(); p != filepath.Join(Home(), "agy", "1.6.3", agyName()) {
+		t.Error(p)
+	}
+	r.d.q.Close()
+
+	// The other choice puts the command line version where its own installer would.
+	os.RemoveAll(filepath.Join(Home(), "agy"))
+	t.Setenv("LOCALAPPDATA", filepath.Join(home, "local"))
+	cfg.AgyChoice = AgyUpdate
+	r.start(&cfg)
+	r.run(1)
+	r.download()
+	if s := ReadState(); !slices.Equal(s.Accounts, want) || s.Problem != "" || !exists(agycli.Place()) || spareAgy() != "" {
+		t.Errorf("%+v", s)
+	}
+	r.d.q.Close()
+
+	// A copy that nobody needs any more goes again.
+	place(t, filepath.Join(Home(), "agy", "1.6.3", "agy"))
+	r.start(&cfg)
+	r.run(3)
+	r.now = r.now.Add(2 * time.Minute)
+	r.run(1)
+	if spareAgy() != "" {
+		t.Error("the client's own copy was kept although the machine has a newer agy")
+	}
+	r.d.q.Close()
+
+	// Signed in without a keyring, the App stores what agy never looks at.
+	os.Remove(filepath.Join(signedIn, "antigravity"))
+	WriteFile(filepath.Join(home, ".gemini", "jetski-standalone-oauth-token"), nil, 0o600)
+	r.now = r.now.Add(time.Hour)
+	r.start(r.d.cfg)
+	r.run(3)
+	if s := ReadState(); !strings.Contains(s.Problem, "App、IDE里登录的账号：应用把登录存在单独的文件里") {
+		t.Errorf("%+v", s)
 	}
 }
 

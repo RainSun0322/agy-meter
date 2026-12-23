@@ -59,6 +59,8 @@ type Daemon struct {
 	kickMod    time.Time
 	agyVersion string
 
+	spare *spare
+
 	readings map[string]api.Reading // last one queued, by account and bucket
 	quotaAt  map[string]int64       // as known by the server
 	polling  bool
@@ -79,7 +81,7 @@ type pollResult struct {
 func newDaemon(cfg *Config, q *Queue, out io.Writer) (*Daemon, error) {
 	d := &Daemon{cfg: cfg, q: q, rd: agydb.NewReader(), log: log.New(out, "", log.LstdFlags), files: map[string]*watched{},
 		dirs: map[string]time.Time{}, problems: map[string]string{}, readings: map[string]api.Reading{}, quotaAt: map[string]int64{},
-		pollDone: make(chan pollResult, 1), syncDone: make(chan syncResult, 1), up: uploader{cfg: cfg}}
+		pollDone: make(chan pollResult, 1), syncDone: make(chan syncResult, 1), up: uploader{cfg: cfg}, spare: newSpare()}
 	stamps, err := q.stamps()
 	if err != nil {
 		return nil, err
@@ -149,6 +151,7 @@ func openLog() (*os.File, error) {
 func (d *Daemon) step(ctx context.Context, now time.Time) {
 	session, kicked := d.takeKick()
 	d.takeStatus(now)
+	d.takeSpare(now)
 	for i, h := range d.homes {
 		if h.asked.IsZero() || (i == 0 && session && now.Sub(h.asked) > accountEvery) {
 			d.checkAccount(ctx, now, h)
@@ -439,8 +442,8 @@ func sendAll(ctx context.Context, q *Queue, cfg *Config, base api.Report) (r syn
 
 func (d *Daemon) problem() string {
 	for _, h := range d.homes {
-		if h.note != "" && d.uses(h) {
-			return "无法识别" + h.name + "里登录的账号：" + h.note
+		if h.note != "" && d.uses(h) && !(h.stale && d.spare.busy()) {
+			return "无法识别" + h.name + "里登录的账号：" + d.noteOf(h)
 		}
 	}
 	for _, p := range d.problems {

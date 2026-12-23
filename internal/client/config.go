@@ -35,6 +35,8 @@ type Config struct {
 	Agy    string   `json:"agy,omitempty"`     // path of agy when it is not found by itself
 	Roots  []string `json:"roots,omitempty"`   // extra directories with conversation databases
 	T3Home string   `json:"t3_home,omitempty"` // of T3 Code, when it is not ~/.t3
+	// AgyChoice is what the user wants done when every agy on this machine is too old.
+	AgyChoice string `json:"agy_choice,omitempty"`
 	// StatusLine is the command the user had configured before; it keeps running.
 	StatusLine string `json:"status_line,omitempty"`
 }

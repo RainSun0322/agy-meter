@@ -46,7 +46,7 @@ func Doctor(ctx context.Context, w io.Writer) error {
 	if base == "" {
 		base = filepath.Join(user, ".t3")
 	}
-	for _, p := range [][2]string{{"命令行", agycli.Find(cfg.Agy)}, {"IDE 自带", agycli.Bundled()}, {"T3 Code 自带", t3Agy(base)}} {
+	for _, p := range [][2]string{{"命令行", agycli.Find(cfg.Agy)}, {"IDE 自带", agycli.Bundled()}, {"T3 Code 自带", t3Agy(base)}, {"客户端自备", spareAgy()}} {
 		if p[1] == "" {
 			fmt.Fprintf(w, "agy（%s）：没有\n", p[0])
 			continue

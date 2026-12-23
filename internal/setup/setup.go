@@ -188,8 +188,9 @@ func Uninstall(ctx context.Context, out io.Writer) error {
 	return errors.Join(errs...)
 }
 
-// Setup enrolls the device if needed, installs, and waits for the first report.
-func Setup(ctx context.Context, server, code, name string, allowHTTP bool, out io.Writer) error {
+// Setup enrolls the device if needed, installs, and waits for the first report. agy is what
+// to do if every agy on the machine is too old, or "" to ask.
+func Setup(ctx context.Context, server, code, name string, allowHTTP bool, agy string, out io.Writer) error {
 	given := server
 	server, err := client.CheckServer(ctx, given, false)
 	if err != nil && allowHTTP {
@@ -218,7 +219,7 @@ func Setup(ctx context.Context, server, code, name string, allowHTTP bool, out i
 			return fmt.Errorf("注册失败：%w", err)
 		}
 		if cfg != nil {
-			next.Agy, next.Roots, next.T3Home, next.StatusLine = cfg.Agy, cfg.Roots, cfg.T3Home, cfg.StatusLine
+			next.Agy, next.Roots, next.T3Home, next.AgyChoice, next.StatusLine = cfg.Agy, cfg.Roots, cfg.T3Home, cfg.AgyChoice, cfg.StatusLine
 			if !bytes.Equal(next.Salt, cfg.Salt) { // another server or owner
 				stop(ctx)
 				if err := client.ForgetHistory(); err != nil {
@@ -255,6 +256,9 @@ func Setup(ctx context.Context, server, code, name string, allowHTTP bool, out i
 			break
 		}
 		time.Sleep(500 * time.Millisecond)
+	}
+	if err := Agy(ctx, agy, agy == "" && cfg.AgyChoice != client.AgyLater, out); err != nil {
+		fmt.Fprintln(out, "提示：", err)
 	}
 	fmt.Fprintf(out, `
 会上报：每次模型调用的时间、模型、token 数和所在的应用，账号的剩余额度，脱敏后的邮箱，设备名和系统。
@@ -308,7 +312,7 @@ func Update(ctx context.Context, out io.Writer) error {
 		return err
 	}
 	fmt.Fprintf(out, "已更新到 %s 并重新启动。\n", m.Version)
-	return nil
+	return Agy(ctx, "", true, out)
 }
 
 func run(ctx context.Context, name string, args ...string) error {

@@ -26,6 +26,7 @@ const usage = `用法：agy-meter <命令>
   status                 查看运行状态
   scan [--json]          显示将会上报的内容，不发送
   doctor                 检查能否识别账号和额度，排查问题时使用
+  agy [--use <方式>]     本机的 agy 太旧时，选择处理方式：update、private 或 later
   update                 更新到服务端提供的版本
   uninstall              卸载并还原所有改动
   version                显示版本
@@ -54,8 +55,9 @@ func dispatch(ctx context.Context, cmd string, args []string) error {
 		code := fs.String("token", "", "部署码")
 		name := fs.String("name", "", "设备名，默认使用主机名")
 		allowHTTP := fs.Bool("allow-http", false, "允许用明文 HTTP 连接公网地址，只用于临时测试")
+		agy := fs.String("agy", os.Getenv("AGY_METER_AGY"), "本机的 agy 太旧时的处理方式：update、private 或 later，默认会询问")
 		fs.Parse(args)
-		return setup.Setup(ctx, *server, *code, *name, *allowHTTP, os.Stdout)
+		return setup.Setup(ctx, *server, *code, *name, *allowHTTP, *agy, os.Stdout)
 	case "run":
 		wait := fs.Bool("wait", false, "等待已在运行的实例退出")
 		fs.Parse(args)
@@ -79,6 +81,10 @@ func dispatch(ctx context.Context, cmd string, args []string) error {
 		return status()
 	case "doctor":
 		return client.Doctor(ctx, os.Stdout)
+	case "agy":
+		use := fs.String("use", "", "update：更新本机的 agy；private：单独下载一份用于查询；later：暂不处理")
+		fs.Parse(args)
+		return setup.Agy(ctx, *use, false, os.Stdout)
 	case "scan":
 		asJSON := fs.Bool("json", false, "输出完整的上报内容")
 		fs.Bool("dry-run", true, "总是只显示")

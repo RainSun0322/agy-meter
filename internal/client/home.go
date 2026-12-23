@@ -36,10 +36,12 @@ type home struct {
 	apiKey   bool
 	note     string // why the account is unknown, if agy could not tell
 	out      string // why nobody is signed in, if agy said so
+	stale    bool   // only a newer agy could tell
 }
 
 // asker puts questions about one data directory to whatever agy there is on this machine.
-// The CLI does not have to be installed: the IDE and T3 Code bring their own.
+// The CLI does not have to be installed: the IDE and T3 Code bring their own, and where all
+// of them are too old, the client gets one (see spare).
 type asker struct {
 	owner    func() string   // the program that writes the directory, or ""
 	programs func() []string // the owner's comes first
@@ -157,7 +159,7 @@ func findHomes(cfg *Config, log string) []*home {
 	cli, t3 := func() string { return agycli.Find(cfg.Agy) }, func() string { return t3Agy(base) }
 	ask := func(order ...func() string) *asker {
 		return &asker{log: log, owner: order[0], programs: func() (out []string) {
-			for _, f := range order {
+			for _, f := range append(order, spareAgy) {
 				if p := f(); p != "" && !slices.Contains(out, p) {
 					out = append(out, p)
 				}
@@ -291,6 +293,10 @@ func (d *Daemon) checkAccount(ctx context.Context, now time.Time, h *home) {
 	}
 	email, err := h.account(quick)
 	d.changed = true
+	h.stale = h.needsNewer(err)
+	if h.stale && h.inUse(now) {
+		d.spare.get(ctx, now, d.cfg, d.log)
+	}
 	if errors.As(err, new(agycli.TooOld)) {
 		if l, _ := d.q.lastLogin(h.id); l.key != "" {
 			return // the status line has told
@@ -308,6 +314,24 @@ func (d *Daemon) checkAccount(ctx context.Context, now time.Time, h *home) {
 		h.out = out.Reason
 	}
 	d.signedIn(now, h, email, "")
+}
+
+// needsNewer reports whether only another agy could answer.
+func (h *home) needsNewer(err error) bool {
+	return errors.As(err, new(agycli.TooOld)) || errors.Is(err, errNoAgy) && h.id != ""
+}
+
+// inUse reports whether there was a conversation in the last two weeks.
+func (h *home) inUse(now time.Time) bool {
+	for _, dir := range h.dirs {
+		es, _ := os.ReadDir(dir)
+		for _, e := range es {
+			if i, err := e.Info(); err == nil && now.Sub(i.ModTime()) < 14*24*time.Hour {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (d *Daemon) signedIn(at time.Time, h *home, email, plan string) (key string) {
@@ -348,7 +372,7 @@ type AccountState struct {
 func (d *Daemon) accounts() (out []AccountState) {
 	for _, h := range d.homes {
 		if l, _ := d.q.lastLogin(h.id); l.email != "" || d.uses(h) {
-			out = append(out, AccountState{h.name, l.email, h.note, h.out, h.apiKey})
+			out = append(out, AccountState{h.name, l.email, d.noteOf(h), h.out, h.apiKey})
 		}
 	}
 	return
