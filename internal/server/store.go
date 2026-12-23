@@ -54,10 +54,8 @@ CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS groups(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE COLLATE NOCASE, password TEXT NOT NULL DEFAULT '',
   admin INTEGER NOT NULL DEFAULT 0, group_id INTEGER NOT NULL REFERENCES groups(id),
-  scope TEXT NOT NULL DEFAULT 'own' CHECK(scope IN ('own','group','groups','all')), scope_groups TEXT NOT NULL DEFAULT '[]',
-  see_usage INTEGER NOT NULL DEFAULT 1, see_quota INTEGER NOT NULL DEFAULT 1, see_accounts INTEGER NOT NULL DEFAULT 0, see_devices INTEGER NOT NULL DEFAULT 1,
   can_deploy INTEGER NOT NULL DEFAULT 1, device_limit INTEGER NOT NULL DEFAULT 3, active INTEGER NOT NULL DEFAULT 1,
-  salt BLOB NOT NULL, created_at INTEGER NOT NULL, last_login_at INTEGER NOT NULL DEFAULT 0);
+  salt BLOB NOT NULL, created_at INTEGER NOT NULL, last_login_at INTEGER NOT NULL DEFAULT 0, scopes TEXT NOT NULL DEFAULT '{}');
 CREATE TABLE IF NOT EXISTS sessions(id BLOB PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS links(id BLOB PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS deploy_codes(id BLOB PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at INTEGER NOT NULL);
@@ -108,6 +106,15 @@ var migrations = []string{
 	// Asking for the quota used to be on or off.
 	`INSERT INTO settings SELECT 'pace','{"quota_query":"off","quota_idle":60}' FROM settings WHERE key='quota_poll' AND value='false';
 	DELETE FROM settings WHERE key='quota_poll';`,
+	// Sub-users used to have one scope, and the same rights in all of it.
+	`ALTER TABLE users ADD COLUMN scopes TEXT NOT NULL DEFAULT '{}';
+	UPDATE users SET scopes=(SELECT json_object('own',json(r),'group',json(iif(scope='group' OR here,r,'{}')),'all',json(iif(scope='all',r,'{}')),
+		'groups',json((SELECT json_group_object(value,json(r)) FROM json_each(scope_groups) WHERE scope='groups' AND value<>group_id)))
+		FROM (SELECT json_object('usage',json(iif(see_usage,'true','false')),'quota',json(iif(see_quota,'true','false')),
+			'accounts',json(iif(see_accounts,'true','false')),'devices',json(iif(see_devices,'true','false'))) AS r,
+			scope='groups' AND EXISTS(SELECT 1 FROM json_each(scope_groups) WHERE value=group_id) AS here));
+	ALTER TABLE users DROP COLUMN scope; ALTER TABLE users DROP COLUMN scope_groups; ALTER TABLE users DROP COLUMN see_usage;
+	ALTER TABLE users DROP COLUMN see_quota; ALTER TABLE users DROP COLUMN see_accounts; ALTER TABLE users DROP COLUMN see_devices;`,
 }
 
 func Open(cfg Config) (*Server, error) {

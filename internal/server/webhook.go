@@ -262,11 +262,10 @@ func (n *notifier) check(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			if !v.Active || !v.Quota {
+			if !v.Active || !v.may(rights{Quota: true}) {
 				continue // the permission may have been taken away since
 			}
-			v.Usage = false // the breakdown is not needed here
-			if view, err = n.s.poolsFor(ctx, v); err != nil {
+			if view, err = n.s.poolsFor(ctx, v, false); err != nil {
 				return err
 			}
 			views[h.user] = view
@@ -501,7 +500,7 @@ func (s *Server) listWebhooks(w http.ResponseWriter, r *http.Request, v *Viewer)
 
 // saveWebhook creates or changes one of the caller's own webhooks.
 func (s *Server) saveWebhook(w http.ResponseWriter, r *http.Request, v *Viewer) error {
-	if !v.Quota {
+	if !v.may(rights{Quota: true}) {
 		return errForbidden
 	}
 	ctx := r.Context()

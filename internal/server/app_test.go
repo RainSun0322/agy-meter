@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -75,19 +76,11 @@ func TestUsageByProgram(t *testing.T) {
 	}
 
 	// The split must not tell what somebody may not see.
-	for perms, want := range map[string]string{
-		`"see_accounts":false,"see_devices":false`: "",
-		`"see_accounts":false,"see_devices":true`:  "|pc|=4300 |vps|=600000",
-		`"see_accounts":true,"see_devices":false`:  "", // the account is the same everywhere
-	} {
-		b, _ := w.sub("eve"+fmt.Sprint(len(perms)+len(want)), `,"scope":"all",`+perms)
+	for all, want := range map[string]string{"u": "", "ud": "|pc|=4300 |vps|=600000", "ua": "m***n@gmail.com||=604300"} {
+		b, _ := w.sub("eve"+all, ","+see("all="+all))
 		rows, total := w.usage(b, "by=app")
-		if got := rows["T3 Code"].parts(); perms == `"see_accounts":true,"see_devices":false` {
-			if got != "m***n@gmail.com||=604300" {
-				t.Errorf("%s: %q", perms, got)
-			}
-		} else if got != want || total != 654321 {
-			t.Errorf("%s: %q, want %q", perms, got, want)
+		if got := rows["T3 Code"].parts(); got != want || total != 654321 {
+			t.Errorf("%s: %q, want %q", all, got, want)
 		}
 	}
 }
@@ -163,6 +156,8 @@ func TestDatabaseOfTheFirstVersions(t *testing.T) {
 		t.Fatal(err)
 	}
 	before, _, _ := strings.Cut(schema, "CREATE TABLE IF NOT EXISTS usage(")
+	before = strings.Replace(before, "scopes TEXT NOT NULL DEFAULT '{}'", `scope TEXT NOT NULL DEFAULT 'own' CHECK(scope IN ('own','group','groups','all')), scope_groups TEXT NOT NULL DEFAULT '[]',
+  see_usage INTEGER NOT NULL DEFAULT 1, see_quota INTEGER NOT NULL DEFAULT 1, see_accounts INTEGER NOT NULL DEFAULT 0, see_devices INTEGER NOT NULL DEFAULT 1`, 1)
 	_, after, _ := strings.Cut(schema, "PRIMARY KEY(user_id, id)) WITHOUT ROWID;\n")
 	if _, err := db.Exec(before + `
 CREATE TABLE IF NOT EXISTS usage(t INTEGER NOT NULL, device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE, account_id INTEGER NOT NULL,
@@ -172,7 +167,11 @@ CREATE INDEX IF NOT EXISTS usage_device ON usage(device_id);
 CREATE TABLE IF NOT EXISTS seen(user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, id BLOB NOT NULL, PRIMARY KEY(user_id, id)) WITHOUT ROWID;
 ` + after + `
 INSERT INTO groups(name) VALUES('g');
+INSERT INTO groups(name) VALUES('h');
 INSERT INTO users(username,admin,group_id,salt,created_at) VALUES('boss',1,1,x'00',0);
+INSERT INTO users(username,group_id,salt,created_at,scope,scope_groups,see_usage,see_quota,see_accounts,see_devices) VALUES
+  ('own',1,x'00',0,'own','[]',1,1,0,1), ('group',2,x'00',0,'group','[]',1,1,1,1), ('groups',2,x'00',0,'groups','[1,2]',1,0,0,1),
+  ('other',2,x'00',0,'groups','[1]',0,1,1,0), ('nobody',2,x'00',0,'groups','[]',1,1,1,1), ('all',1,x'00',0,'all','[]',1,0,0,0);
 INSERT INTO devices(user_id,name,os,arch,created_at) VALUES(1,'pc','linux','amd64',0);
 INSERT INTO usage VALUES(300,1,0,'m',0,2,30,4,5,60,7),(600,1,0,'m',0,1,1,1,1,1,1);
 INSERT INTO seen VALUES(1,x'01');
@@ -196,6 +195,18 @@ PRAGMA user_version = 1;`); err != nil {
 		}
 		if p, err := s.pace(context.Background()); err != nil || p != (pace{0, queryOff, 60}) {
 			t.Errorf("quota queries were switched off: %+v %v", p, err)
+		}
+		for id, want := range map[int64]string{2: "own=uqd", 3: "own=uqad group=uqad", 4: "own=ud group=ud 1=ud", 5: "own=qa 1=qa", 6: "own=uqad", 7: "own=u all=u"} {
+			v, err := s.viewer(context.Background(), id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if b, _ := json.Marshal(v.Scopes); `"scopes":`+string(b) != see(want) || v.Limit != 3 || !v.Active {
+				t.Errorf("%s: %s, want %s", v.Name, b, see(want))
+			}
+		}
+		if v, err := s.viewer(context.Background(), 1); err != nil || !v.may(everything) || !v.Admin {
+			t.Errorf("%+v %v", v, err)
 		}
 		s.Close()
 	}

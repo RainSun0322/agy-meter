@@ -132,39 +132,32 @@ func (l *limiter) reset(key string) {
 
 // Viewer is who is looking, and what they may see.
 type Viewer struct {
-	ID       int64   `json:"id"`
-	Name     string  `json:"username"`
-	Admin    bool    `json:"admin"`
-	Group    int64   `json:"group"`
-	Scope    string  `json:"scope"`
-	Groups   []int64 `json:"scope_groups"`
-	Usage    bool    `json:"see_usage"`
-	Quota    bool    `json:"see_quota"`
-	Accounts bool    `json:"see_accounts"`
-	Devices  bool    `json:"see_devices"`
-	Deploy   bool    `json:"can_deploy"`
-	Limit    int     `json:"device_limit"`
-	Active   bool    `json:"active"`
+	ID     int64  `json:"id"`
+	Name   string `json:"username"`
+	Admin  bool   `json:"admin"`
+	Group  int64  `json:"group"`
+	Scopes scopes `json:"scopes"`
+	Deploy bool   `json:"can_deploy"`
+	Limit  int    `json:"device_limit"`
+	Active bool   `json:"active"`
 
-	filter  int64 // group chosen by an administrator, 0 for all
+	group   int64 // the only one to look at now, or 0; for administrators
+	user    int64 // likewise
 	preview bool  // an administrator looking at the panel as this user
 }
 
-const viewerCols = `id,username,admin,group_id,scope,scope_groups,see_usage,see_quota,see_accounts,see_devices,can_deploy,device_limit,active`
+const viewerCols = `id,username,admin,group_id,scopes,can_deploy,device_limit,active`
 
 func scanViewer(row interface{ Scan(...any) error }, extra ...any) (*Viewer, error) {
-	v, groups := new(Viewer), ""
-	err := row.Scan(append([]any{&v.ID, &v.Name, &v.Admin, &v.Group, &v.Scope, &groups, &v.Usage, &v.Quota, &v.Accounts, &v.Devices, &v.Deploy, &v.Limit, &v.Active}, extra...)...)
-	if err != nil {
-		return nil, err
-	}
-	if err := json.Unmarshal([]byte(groups), &v.Groups); err != nil {
+	v, text := new(Viewer), ""
+	if err := row.Scan(append([]any{&v.ID, &v.Name, &v.Admin, &v.Group, &text, &v.Deploy, &v.Limit, &v.Active}, extra...)...); err != nil {
 		return nil, err
 	}
 	if v.Admin {
-		v.Scope, v.Usage, v.Quota, v.Accounts, v.Devices, v.Deploy, v.Active = "all", true, true, true, true, true, true
+		v.Scopes, v.Deploy, v.Active = scopes{All: everything}, true, true
+		return v, nil
 	}
-	return v, nil
+	return v, json.Unmarshal([]byte(text), &v.Scopes)
 }
 
 func (s *Server) viewer(ctx context.Context, id int64) (*Viewer, error) {
@@ -173,28 +166,6 @@ func (s *Server) viewer(ctx context.Context, id int64) (*Viewer, error) {
 		return nil, errMissing
 	}
 	return v, err
-}
-
-// visible is the only place that decides which data someone gets. Every query over
-// devices d joined with their owners o must include it.
-func (v *Viewer) visible() (cond string, args []any) {
-	const group = `coalesce(d.group_id, o.group_id)`
-	switch {
-	case v.Admin && v.filter != 0:
-		return group + `=?`, []any{v.filter}
-	case v.Admin || v.Scope == "all":
-		return `1=1`, nil
-	case v.Scope == "own":
-		return `d.user_id=?`, []any{v.ID}
-	case v.Scope == "group":
-		return group + `=?`, []any{v.Group}
-	case v.Scope == "groups" && len(v.Groups) > 0:
-		for _, g := range v.Groups {
-			args = append(args, g)
-		}
-		return group + ` IN (` + marks(len(args)) + `)`, args
-	}
-	return `1=0`, nil
 }
 
 // session resolves the cookie to a user.

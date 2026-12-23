@@ -176,7 +176,7 @@ func TestSubUserWebhooks(t *testing.T) {
 	if got := events(in.take()); got != "quota_low:gemini-weekly:50" {
 		t.Error(got)
 	}
-	w.admn.ok("PUT", fmt.Sprintf("/api/admin/users/%d", bobID), `{"see_quota":false}`, nil)
+	w.admn.ok("PUT", fmt.Sprintf("/api/admin/users/%d", bobID), "{"+see("own=uad")+"}", nil)
 	w.now = w.now.Add(time.Minute)
 	w.week(his, "bobs", .1, reset)
 	if got := in.take(); len(got) != 0 {

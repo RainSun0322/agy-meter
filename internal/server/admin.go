@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -124,7 +125,7 @@ func (s *Server) listUsers(w http.ResponseWriter, r *http.Request, _ *Viewer) er
 // saveUser creates a sub-user or changes its group and permissions.
 func (s *Server) saveUser(w http.ResponseWriter, r *http.Request, v *Viewer) error {
 	ctx, id := r.Context(), pathID(r)
-	u := &Viewer{Group: v.Group, Scope: "own", Usage: true, Quota: true, Devices: true, Deploy: true, Limit: 3, Active: true}
+	u := &Viewer{Group: v.Group, Scopes: scopes{Own: everything}, Deploy: true, Limit: 3, Active: true}
 	if id != 0 {
 		var err error
 		if u, err = s.viewer(ctx, id); err != nil {
@@ -141,24 +142,25 @@ func (s *Server) saveUser(w http.ResponseWriter, r *http.Request, v *Viewer) err
 	if u.Name, err = cleanName(u.Name); err != nil {
 		return err
 	}
-	if !slices.Contains([]string{"own", "group", "groups", "all"}, u.Scope) {
-		return bad("数据范围无效")
-	}
 	if u.Limit < 0 || u.Limit > 1000 {
 		return bad("设备数上限需要在 0 到 1000 之间")
 	}
-	if u.Groups == nil {
-		u.Groups = []int64{}
+	known, err := s.groups(ctx)
+	if err != nil {
+		return err
 	}
-	groups, _ := json.Marshal(u.Groups)
+	maps.DeleteFunc(u.Scopes.Groups, func(id int64, r rights) bool { // the own group has rights of its own
+		return r == rights{} || id == u.Group || !slices.ContainsFunc(known, func(g group) bool { return g.ID == id })
+	})
+	scopes, _ := json.Marshal(u.Scopes)
 	err = s.tx(ctx, func(tx *sql.Tx) error {
 		if id == 0 {
 			if id, err = s.addUser(ctx, tx, u.Name, u.Group, false); err != nil {
 				return err
 			}
 		}
-		if err := must(tx.Exec(`UPDATE users SET username=?,group_id=?,scope=?,scope_groups=?,see_usage=?,see_quota=?,see_accounts=?,see_devices=?,can_deploy=?,device_limit=?,active=? WHERE id=? AND admin=0`,
-			u.Name, u.Group, u.Scope, string(groups), u.Usage, u.Quota, u.Accounts, u.Devices, u.Deploy, u.Limit, u.Active, id)); err != nil {
+		if err := must(tx.Exec(`UPDATE users SET username=?,group_id=?,scopes=?,can_deploy=?,device_limit=?,active=? WHERE id=? AND admin=0`,
+			u.Name, u.Group, string(scopes), u.Deploy, u.Limit, u.Active, id)); err != nil {
 			return err
 		}
 		if !u.Active {
@@ -276,31 +278,23 @@ type choice struct {
 }
 
 func (s *Server) devices(w http.ResponseWriter, r *http.Request, v *Viewer) error {
-	if !v.Devices {
+	if !v.may(rights{Devices: true}) {
 		return errForbidden
 	}
 	ctx, now := r.Context(), s.now().Unix()
-	cond, args := v.visible()
+	g, err := s.sight(ctx, v)
+	if err != nil {
+		return err
+	}
 	rows, err := s.db.QueryContext(ctx, `SELECT d.id,d.name,d.os,d.arch,d.version,d.agy,o.username,coalesce(d.group_id,o.group_id),d.group_id IS NOT NULL,d.seen_at,d.token IS NOT NULL,d.pending,d.problem,
 		coalesce((SELECT group_concat(account_id) FROM device_accounts WHERE device_id=d.id AND current=1),''),
 		coalesce((SELECT sum(input+cache_read+cache_write+output) FROM usage WHERE device_id=d.id AND account_id=0),0),coalesce(d.unknown_to,0)
-		FROM devices d JOIN users o ON o.id=d.user_id WHERE `+cond+` ORDER BY d.token IS NULL,d.id`, args...)
+		FROM devices d JOIN users o ON o.id=d.user_id ORDER BY d.token IS NULL,d.id`)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	names := map[int64]string{}
-	owned := map[string][]choice{}
-	if v.Accounts {
-		as, err := s.accounts(ctx, v)
-		if err != nil {
-			return err
-		}
-		for _, a := range as {
-			names[a.ID] = a.Name
-			owned[a.Owner] = append(owned[a.Owner], choice{a.ID, a.Name})
-		}
-	}
+	several := len(g.users(rights{Devices: true})) > 1
 	out := []*deviceView{}
 	for rows.Next() {
 		d := new(deviceView)
@@ -308,20 +302,29 @@ func (s *Server) devices(w http.ResponseWriter, r *http.Request, v *Viewer) erro
 		if err := rows.Scan(&d.ID, &d.Name, &d.OS, &d.Arch, &d.Version, &d.Agy, &d.Owner, &d.Group, &d.OwnGroup, &d.Seen, &d.Active, &d.Pending, &d.Problem, &current, &d.Unknown, &d.Fallback); err != nil {
 			return err
 		}
+		if !g.device(d.ID, rights{Devices: true}) {
+			continue
+		}
 		d.Online = d.Active && now-d.Seen < offline
 		d.Outdated = d.Active && d.Version != "" && d.Version != api.Version
 		var signedIn []string
 		for _, id := range strings.Split(current, ",") {
-			n, _ := strconv.ParseInt(id, 10, 64)
-			if names[n] != "" {
-				signedIn = append(signedIn, names[n])
+			if n, _ := strconv.ParseInt(id, 10, 64); g.accounts[n] != nil && g.cell(n, d.ID, rights{Devices: true, Accounts: true}) {
+				signedIn = append(signedIn, g.accountName(n))
 			}
 		}
 		d.Account = strings.Join(signedIn, "、")
 		if v.Admin {
-			d.Accounts = owned[d.Owner]
+			for _, a := range g.sorted {
+				if a.user == g.devices[d.ID].user {
+					d.Accounts = append(d.Accounts, choice{a.ID, a.Name})
+				}
+			}
 		} else {
-			d.Owner, d.Group, d.OwnGroup, d.Unknown, d.Fallback = "", 0, false, 0, 0
+			d.Group, d.OwnGroup, d.Unknown, d.Fallback = 0, false, 0, 0
+			if !several {
+				d.Owner = ""
+			}
 		}
 		out = append(out, d)
 	}
@@ -332,14 +335,14 @@ func (s *Server) devices(w http.ResponseWriter, r *http.Request, v *Viewer) erro
 }
 
 func (s *Server) accountList(w http.ResponseWriter, r *http.Request, v *Viewer) error {
-	if !v.Accounts {
+	if !v.may(rights{Accounts: true}) {
 		return errForbidden
 	}
-	as, err := s.accounts(r.Context(), v)
+	g, err := s.sight(r.Context(), v)
 	if err != nil {
 		return err
 	}
-	pools, err := s.names(r.Context(), "pool")
+	pools, err := s.poolNames(r.Context(), g)
 	if err != nil {
 		return err
 	}
@@ -348,14 +351,20 @@ func (s *Server) accountList(w http.ResponseWriter, r *http.Request, v *Viewer) 
 		PoolName string `json:"pool_name"`
 	}
 	out := []row{}
-	for _, a := range as {
-		if !v.Devices {
-			a.Device = nil
+	several := v.Admin || len(g.users(rights{Accounts: true})) > 1
+	for _, a := range g.sorted {
+		if !g.account(a.ID, rights{Accounts: true}) {
+			continue
 		}
-		if !v.Admin {
+		for _, d := range a.on {
+			if g.cell(a.ID, d, rights{Accounts: true, Devices: true}) {
+				a.Device = append(a.Device, g.devices[d].name)
+			}
+		}
+		if !several {
 			a.Owner = ""
 		}
-		out = append(out, row{a, pools[strconv.FormatInt(a.Pool, 10)]})
+		out = append(out, row{a, pools[a.Pool]})
 	}
 	return reply(w, out)
 }
@@ -729,7 +738,7 @@ func (s *Server) idViews(ctx context.Context) (map[string][]*idView, error) {
 
 // listPrices shows the models in use first, then the ones with a built-in price.
 func (s *Server) listPrices(w http.ResponseWriter, r *http.Request, v *Viewer) error {
-	names, err := s.names(r.Context(), "model")
+	names, err := s.modelNames(r.Context())
 	if err != nil {
 		return err
 	}

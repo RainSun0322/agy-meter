@@ -90,8 +90,11 @@ export function seg(items, value, set, label) {
   return box;
 }
 
+// An option is [value, name], or [title, options] for a group of them.
 export const select = (options, value, set, label) => el('select', { 'aria-label': label, onchange: ev => set?.(ev.target.value, ev) },
-  options.map(([v, name]) => el('option', { value: v, selected: String(v) === String(value) }, name)));
+  options.map(function option([v, name]) {
+    return Array.isArray(name) ? el('optgroup', { label: v }, name.map(option)) : el('option', { value: v, selected: String(v) === String(value) }, name);
+  }));
 
 // A column is [title, cell, class]. Columns that do not apply are false.
 export function table(rows, columns) {

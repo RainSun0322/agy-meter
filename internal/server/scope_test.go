@@ -1,0 +1,620 @@
+package server
+
+import (
+	"encoding/json"
+	"fmt"
+	"maps"
+	"math/rand/v2"
+	"slices"
+	"strings"
+	"testing"
+
+	"agy-meter/internal/api"
+)
+
+// see writes the rights of a sub-user as they are sent to the server. "own=uqad 3=u" allows
+// usage, quota, accounts and devices on the own devices, and usage in group 3.
+func see(text string) string {
+	x := scopes{Groups: map[int64]rights{}}
+	for _, f := range strings.Fields(text) {
+		part, letters, _ := strings.Cut(f, "=")
+		r := rights{strings.Contains(letters, "u"), strings.Contains(letters, "q"), strings.Contains(letters, "a"), strings.Contains(letters, "d")}
+		switch part {
+		case "own":
+			x.Own = r
+		case "family":
+			x.Family = r
+		case "group":
+			x.Group = r
+		case "all":
+			x.All = r
+		default:
+			var id int64
+			fmt.Sscan(part, &id)
+			x.Groups[id] = r
+		}
+	}
+	b, _ := json.Marshal(x)
+	return `"scopes":` + string(b)
+}
+
+// spot is what one account did on one device, or "" for an account that is not known.
+type spot struct {
+	user, group, device, account, pool string
+	tokens                             int64
+}
+
+// town has four users in three groups, some of whom share a quota with each other.
+type town struct {
+	*world
+	users, groups map[string]int64
+	bob           *browser
+	spots         []spot
+	pool          map[string]string // name of the pool, by account
+}
+
+func newTown(t *testing.T) *town {
+	w := newWorld(t)
+	x := &town{world: w, users: map[string]int64{"boss": 0}, groups: map[string]int64{}, pool: map[string]string{}}
+	w.admn.ok("POST", "/api/admin/groups", `{"name":"studio"}`, nil)
+	w.admn.ok("POST", "/api/admin/groups", `{"name":"lab"}`, nil)
+	var me struct {
+		User   choice
+		Groups []group
+	}
+	w.admn.ok("GET", "/api/me", "", &me)
+	x.groups = map[string]int64{"home": me.Groups[0].ID, "studio": me.Groups[1].ID, "lab": me.Groups[2].ID}
+	x.bob, x.users["bob"] = w.sub("bob", fmt.Sprintf(`,"group":%d`, x.groups["studio"]))
+	_, x.users["amy"] = w.sub("amy", fmt.Sprintf(`,"group":%d`, x.groups["studio"]))
+	_, x.users["cat"] = w.sub("cat", fmt.Sprintf(`,"group":%d`, x.groups["lab"]))
+	for i, s := range []spot{
+		{"boss", "home", "bossbox", "a1", "ab", 0}, {"boss", "home", "bossbox", "a2", "", 0}, {"boss", "studio", "bossnas", "a1", "ab", 0},
+		{"bob", "studio", "bobbox", "b1", "ab", 0}, {"bob", "studio", "bobbox", "b2", "be", 0}, {"bob", "lab", "bobvps", "b2", "be", 0}, {"bob", "lab", "bobvps", "b3", "", 0},
+		{"amy", "studio", "amybox", "c1", "ab", 0}, {"amy", "studio", "amybox", "c2", "ce", 0}, {"amy", "studio", "amybox", "c3", "", 0}, {"amy", "studio", "amybox", "", "", 0}, {"amy", "lab", "amypad", "c1", "ab", 0},
+		{"cat", "lab", "catbox", "e1", "ce", 0}, {"cat", "lab", "catbox", "e2", "be", 0},
+	} {
+		s.tokens = 1000 << i
+		x.spots = append(x.spots, s)
+	}
+	email := func(account string) string { return account + "***@gmail.com" }
+	devs := map[string]*dev{}
+	for i, s := range x.spots {
+		if devs[s.device] == nil {
+			devs[s.device] = w.device(x.users[s.user], s.device)
+		}
+		rep := api.Report{Usage: []api.Call{w.call(100+i, s.account, "gemini-4-neon", s.tokens, 0)}}
+		for _, o := range x.spots { // everybody is signed in to all their accounts at once
+			if o.device == s.device && o.account != "" {
+				rep.Accounts = append(rep.Accounts, api.Account{Key: key(o.account), Email: email(o.account), Current: true})
+			}
+		}
+		if s.account != "" {
+			share := s.pool
+			if share == "" {
+				share = s.account
+			}
+			for _, q := range w.gauges("x", w.now, .5, .5, .5, .5) {
+				q.Acct = key(s.account)
+				q.ResetAt += int64(slices.Index([]string{"ab", "be", "ce", "a2", "b3", "c3"}, share)) * 600
+				rep.Quota = append(rep.Quota, q)
+			}
+		}
+		if code, _ := devs[s.device].send(rep); code != 200 {
+			t.Fatal(code)
+		}
+	}
+	var ds []deviceView
+	w.admn.ok("GET", "/api/devices", "", &ds)
+	for _, d := range ds {
+		for _, s := range x.spots {
+			if s.device == d.Name {
+				w.admn.ok("PUT", fmt.Sprintf("/api/admin/devices/%d", d.ID), fmt.Sprintf(`{"group":%d}`, x.groups[s.group]), nil)
+				break
+			}
+		}
+	}
+	first := map[string]int64{}
+	for _, p := range w.pools(w.admn, "").Pools {
+		account, _, _ := strings.Cut(p.Name, "***")
+		i := slices.IndexFunc(x.spots, func(s spot) bool { return s.account == account })
+		if share := x.spots[i].pool; share != "" && first[share] != 0 {
+			w.admn.ok("PUT", fmt.Sprintf("/api/admin/pools/%d", p.ID), fmt.Sprintf(`{"into":%d}`, first[share]), nil)
+		} else if share != "" {
+			first[share] = p.ID
+		}
+	}
+	w.admn.ok("PUT", fmt.Sprintf("/api/admin/pools/%d", first["be"]), `{"name":"flat"}`, nil) // the others keep the name of their first account
+	for _, s := range x.spots {
+		x.pool[s.account] = map[string]string{"ab": email("a1"), "be": "flat", "ce": email("c2"), "": email(s.account)}[s.pool]
+	}
+	w.admn.ok("PUT", "/api/admin/settings", `{"pro_base":{"gemini-weekly":100}}`, nil)
+	return x
+}
+
+// oracle says what bob may see, straight from the description of the scopes.
+type oracle struct {
+	*town
+	s    scopes
+	only string // the one user he wants to look at, or ""
+}
+
+func (o oracle) may(s spot, want rights) bool {
+	if o.only != "" && o.only != s.user {
+		return false
+	}
+	shared := s.user != "bob" && s.account != "" && slices.ContainsFunc(o.spots, func(m spot) bool { return m.user == "bob" && o.pool[m.account] == o.pool[s.account] })
+	for _, part := range []struct {
+		applies bool
+		rights
+	}{
+		{true, o.s.All}, {s.user == "bob", o.s.Own}, {shared, o.s.Family}, {s.group == "studio", o.s.Group},
+		{s.group == "home", o.s.Groups[o.groups["home"]]}, {s.group == "lab", o.s.Groups[o.groups["lab"]]},
+	} {
+		if part.applies && part.with(o.s.All).covers(want) {
+			return true
+		}
+	}
+	return false
+}
+
+// anywhere reports whether some part has these rights, even if there is nothing in it.
+func (o oracle) anywhere(want rights, beyondOwn bool) bool {
+	parts := []rights{o.s.All, o.s.Family, o.s.Group, o.s.Groups[o.groups["home"]], o.s.Groups[o.groups["lab"]]}
+	if !beyondOwn {
+		parts = append(parts, o.s.Own)
+	}
+	return slices.ContainsFunc(parts, func(r rights) bool { return r.with(o.s.All).covers(want) })
+}
+
+// poolName is that of the pool, unless it is the name of an account he may not know.
+func (o oracle) poolName(account string) string {
+	name := o.pool[account]
+	known := func(a string) bool {
+		o.only = ""
+		return slices.ContainsFunc(o.spots, func(s spot) bool { return s.account == a && o.may(s, rights{Accounts: true}) })
+	}
+	owner, _, isEmail := strings.Cut(name, "***")
+	if !isEmail || known(owner) {
+		return name
+	}
+	for _, a := range []string{"a1", "a2", "b1", "b2", "b3", "c1", "c2", "c3", "e1", "e2"} {
+		if o.pool[a] == name && known(a) {
+			return a + "***@gmail.com"
+		}
+	}
+	return "额度池"
+}
+
+var short = map[string]rights{"u": {Usage: true}, "q": {Quota: true}, "a": {Accounts: true}, "d": {Devices: true},
+	"ua": {Usage: true, Accounts: true}, "ud": {Usage: true, Devices: true}, "uq": {Usage: true, Quota: true}, "ad": {Accounts: true, Devices: true},
+	"qa": {Quota: true, Accounts: true}, "uqa": {Usage: true, Quota: true, Accounts: true}}
+
+func mail(account string) string {
+	if account == "" {
+		return "未知账号"
+	}
+	return account + "***@gmail.com"
+}
+
+// check asks for every page and compares it with what the oracle expects.
+func (o oracle) check(t *testing.T, b *browser, query, where string) {
+	t.Helper()
+	get := func(path string, allowed bool, out any) (text string, ok bool) {
+		sep := "?"
+		if strings.Contains(path, "?") {
+			sep = "&"
+		}
+		code, text := b.do("GET", path+sep+query, "")
+		if (code == 200) != allowed || code != 200 && code != 403 {
+			t.Fatalf("%s: %s: status %d, allowed: %v", where, path, code, allowed)
+		}
+		if allowed {
+			if err := json.Unmarshal([]byte(text), out); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return text, allowed
+	}
+	// No name may show up in an answer that is not expected there.
+	quiet := func(path, text string, expected map[string]bool) {
+		t.Helper()
+		for _, s := range o.spots {
+			for _, name := range []string{s.device, mail(s.account), s.user} {
+				if !expected[name] && strings.Contains(text, `"`+name+`"`) {
+					t.Fatalf("%s: %s gives away %q: %s", where, path, name, text)
+				}
+			}
+		}
+	}
+
+	wants := map[string]string{"model": "u", "app": "u", "account": "ua", "pool": "uqa", "device": "ud", "user": "u"}
+	for by, want := range wants {
+		var u struct {
+			Total sum
+			Rows  []usageRow
+			Daily []dayRow
+		}
+		path := "/api/usage?by=" + by
+		text, ok := get(path, o.anywhere(short[want], by == "user"), &u)
+		if !ok {
+			continue
+		}
+		expected, names, total, users := map[string]int64{}, map[string]bool{}, int64(0), map[string]bool{}
+		for _, s := range o.spots {
+			if !o.may(s, short["u"]) {
+				continue
+			}
+			row := s.user
+			if by == "model" {
+				row = "Gemini 4 Neon"
+			} else if by == "app" {
+				row = "未区分"
+			} else if o.may(s, short[want]) {
+				row = map[string]string{"account": mail(s.account), "pool": o.poolName(s.account), "device": s.device, "user": s.user}[by]
+				if by == "pool" && s.account == "" {
+					row = "未知账号"
+				}
+			}
+			expected[row] += s.tokens
+			total += s.tokens
+			users[s.user] = true
+			names[row] = true
+			if by != "model" { // details
+				names[s.device] = names[s.device] || o.may(s, short["ud"])
+				names[mail(s.account)] = names[mail(s.account)] || o.may(s, short["ua"])
+			}
+		}
+		if len(users) > 1 && by != "model" {
+			for name := range users {
+				names[name] = true
+			}
+		}
+		got := map[string]int64{}
+		for _, r := range u.Rows {
+			if _, twice := got[r.Name]; twice {
+				t.Errorf("%s: %s: two rows for %s", where, path, r.Name)
+			}
+			got[r.Name] = r.Input
+			parts := int64(0)
+			for _, p := range r.Parts {
+				parts += p.Input
+			}
+			if len(r.Parts) > 0 && parts != r.Input {
+				t.Errorf("%s: %s: the parts of %s are %d of %d", where, path, r.Name, parts, r.Input)
+			}
+		}
+		if by == "pool" { // several unnamed pools differ by their number
+			for name, n := range got {
+				if strings.HasPrefix(name, "额度池 ") {
+					delete(got, name)
+					got["额度池"] += n
+				}
+			}
+		}
+		if !maps.Equal(got, expected) || u.Total.Input != total {
+			t.Fatalf("%s: %s: %v (total %d), want %v (total %d)", where, path, got, u.Total.Input, expected, total)
+		}
+		days := int64(0)
+		for _, d := range u.Daily {
+			days += d.Tokens["gemini-4-neon"]
+		}
+		if days != total {
+			t.Fatalf("%s: %s: %d in the chart, %d in all", where, path, days, total)
+		}
+		quiet(path, text, names)
+	}
+
+	var ds []deviceView
+	if text, ok := get("/api/devices", o.anywhere(short["d"], false), &ds); ok {
+		expected, names, users := map[string]string{}, map[string]bool{}, map[string]bool{}
+		for _, s := range o.spots {
+			if o.may(s, short["d"]) {
+				expected[s.device] += ""
+				names[s.device], users[s.user] = true, true
+			}
+		}
+		for _, s := range o.spots { // in order of the accounts
+			if names[s.device] && s.account != "" && o.may(s, short["ad"]) {
+				if expected[s.device] != "" {
+					expected[s.device] += "、"
+				}
+				expected[s.device] += mail(s.account)
+			}
+		}
+		if len(users) > 1 {
+			maps.Copy(names, users)
+		}
+		got := map[string]string{}
+		for _, d := range ds {
+			got[d.Name] = d.Account
+		}
+		if !maps.Equal(got, expected) {
+			t.Fatalf("%s: devices %v, want %v", where, got, expected)
+		}
+		for account := range strings.SplitSeq(strings.Join(slices.Collect(maps.Values(expected)), "、"), "、") {
+			names[account] = true
+		}
+		quiet("/api/devices", text, names)
+	}
+
+	var as []struct {
+		Name     string
+		Devices  []string
+		PoolName string `json:"pool_name"`
+	}
+	if text, ok := get("/api/accounts", o.anywhere(short["a"], false), &as); ok {
+		expected, names, users := map[string][]string{}, map[string]bool{}, map[string]bool{}
+		for _, s := range o.spots {
+			if s.account == "" || !o.may(s, short["a"]) {
+				continue
+			}
+			name := mail(s.account)
+			names[name], names[o.poolName(s.account)], users[s.user] = true, true, true
+			if expected[name] == nil {
+				expected[name] = []string{}
+			}
+			if o.may(s, short["ad"]) {
+				expected[name] = append(expected[name], s.device)
+				names[s.device] = true
+			}
+		}
+		if len(users) > 1 {
+			maps.Copy(names, users)
+		}
+		if len(as) != len(expected) {
+			t.Fatalf("%s: accounts %v, want %v", where, as, expected)
+		}
+		for _, a := range as {
+			short, _, _ := strings.Cut(a.Name, "***")
+			if !slices.Equal(a.Devices, expected[a.Name]) || a.PoolName != o.poolName(short) {
+				t.Fatalf("%s: account %+v, want %v in %s", where, a, expected[a.Name], o.poolName(short))
+			}
+		}
+		quiet("/api/accounts", text, names)
+	}
+
+	var v poolView
+	if text, ok := get("/api/pools", o.anywhere(short["q"], false), &v); ok {
+		everyone := o
+		everyone.only = ""
+		expected, names := map[string]map[string]int64{}, map[string]bool{}
+		for _, s := range o.spots {
+			if s.account != "" && o.may(s, short["q"]) {
+				expected[o.pool[s.account]] = map[string]int64{}
+				names[o.poolName(s.account)] = true
+			}
+		}
+		for _, s := range o.spots {
+			members := expected[o.pool[s.account]]
+			if members == nil {
+				continue
+			}
+			names[s.device] = names[s.device] || everyone.may(s, short["d"])
+			names[mail(s.account)] = names[mail(s.account)] || everyone.may(s, short["qa"])
+			if everyone.may(s, short["uqa"]) {
+				members[mail(s.account)] += s.tokens
+			} else if everyone.may(s, short["uq"]) {
+				members[s.user] += s.tokens
+				names[s.user] = true
+			}
+		}
+		if len(v.Pools) != len(expected) {
+			t.Fatalf("%s: %d pools, want %v: %s", where, len(v.Pools), expected, text)
+		}
+		for _, p := range v.Pools {
+			g := p.gauge("gemini-weekly")
+			got := map[string]int64{}
+			for _, m := range g.Members {
+				got[m.Name] += int64(m.USD*1e6/3 + .5)
+			}
+			match := slices.ContainsFunc(slices.Collect(maps.Keys(expected)), func(pool string) bool {
+				i := slices.IndexFunc(o.spots, func(s spot) bool { return s.account != "" && o.pool[s.account] == pool })
+				name := everyone.poolName(o.spots[i].account)
+				return (p.Name == name || name == "额度池" && strings.HasPrefix(p.Name, "额度池 ")) && maps.Equal(got, expected[pool])
+			})
+			if !match || p.SameAs != 0 || len(p.Odd) > 0 || len(got) == 0 && (g.CapacityUSD != 0 || g.OtherUSD != 0) {
+				t.Fatalf("%s: pool %s with %v, want one of %v", where, p.Name, got, expected)
+			}
+		}
+		quiet("/api/pools", text, names)
+	}
+
+	var me struct {
+		Can   rights
+		Dims  []string
+		Users []choice
+	}
+	if text, ok := get("/api/me", true, &me); ok {
+		users := map[string]bool{}
+		for _, s := range o.spots {
+			users[s.user] = users[s.user] || o.may(s, short["u"]) || o.may(s, short["q"]) || o.may(s, short["a"]) || o.may(s, short["d"])
+		}
+		want := rights{o.anywhere(short["u"], false), o.anywhere(short["q"], false), o.anywhere(short["a"], false), o.anywhere(short["d"], false)}
+		for _, u := range me.Users {
+			if !users[u.Name] {
+				t.Fatalf("%s: may look at %s: %s", where, u.Name, text)
+			}
+			delete(users, u.Name)
+		}
+		maps.DeleteFunc(users, func(_ string, seen bool) bool { return !seen })
+		if me.Can != want || len(users) > 0 {
+			t.Fatalf("%s: %s, missing %v", where, text, users)
+		}
+	}
+}
+
+func TestScopes(t *testing.T) {
+	x := newTown(t)
+	bob := x.users["bob"]
+	r := rand.New(rand.NewPCG(1, 2))
+	letters := func(n int) (out string) {
+		for i, l := range "uqad" {
+			if n>>i&1 > 0 {
+				out += string(l)
+			}
+		}
+		return
+	}
+	texts := []string{"", "own=uqad family=uq", "own=uqad family=uq group=u", fmt.Sprintf("own=uqad family=uq %d=uad", x.groups["lab"]), "all=uqad", "own=uqad all=u"}
+	for n := range 16 { // each part alone, with everything that can be ticked
+		for _, part := range []string{"own", "family", "group", fmt.Sprint(x.groups["lab"]), "all"} {
+			texts = append(texts, part+"="+letters(n))
+		}
+	}
+	rounds := 150
+	if testing.Short() {
+		rounds = 20
+	}
+	for range rounds {
+		text := ""
+		for _, part := range []string{"own", "family", "group", fmt.Sprint(x.groups["home"]), fmt.Sprint(x.groups["lab"]), "all"} {
+			if n := r.IntN(16); r.IntN(3) > 0 && (part != "all" || r.IntN(3) == 0) {
+				text += " " + part + "=" + letters(n)
+			}
+		}
+		texts = append(texts, text)
+	}
+	for i, text := range texts {
+		x.admn.ok("PUT", fmt.Sprintf("/api/admin/users/%d", bob), "{"+see(text)+"}", nil)
+		o := oracle{town: x}
+		json.Unmarshal([]byte("{"+see(text)+"}"), &struct {
+			Scopes *scopes `json:"scopes"`
+		}{&o.s})
+		o.check(t, x.bob, "", text)
+		if i%3 == 0 {
+			o.check(t, x.admn, fmt.Sprintf("as=%d", bob), text+" (preview)")
+		}
+		if i%3 == 1 {
+			o.only = []string{"bob", "amy", "cat", "boss"}[i/3%4]
+			user := x.users[o.only]
+			if o.only == "boss" {
+				user = 1
+			}
+			o.check(t, x.bob, fmt.Sprintf("user=%d", user), text+" (only "+o.only+")")
+		}
+	}
+	t.Log(len(texts), "sets of rights")
+}
+
+// The example this was made for: everything about the own devices, the family in sums, and one
+// group in detail but without its quota.
+func TestScopesOfAFamilyMember(t *testing.T) {
+	x := newTown(t)
+	x.admn.ok("PUT", fmt.Sprintf("/api/admin/users/%d", x.users["bob"]), "{"+see(fmt.Sprintf("own=uqad family=uq %d=uad", x.groups["home"]))+"}", nil)
+	rows, _ := x.usage(x.bob, "by=account")
+	names := slices.Sorted(maps.Keys(rows))
+	// Amy uses three accounts, of which only one shares a quota with him. The same goes for Cat.
+	if fmt.Sprint(names) != "[a1***@gmail.com a2***@gmail.com amy b1***@gmail.com b2***@gmail.com b3***@gmail.com boss cat]" ||
+		rows["amy"].Input != x.of("amybox", "c1")+x.of("amypad", "c1") || rows["cat"].Input != x.of("catbox", "e2") {
+		t.Errorf("%v %+v", names, rows)
+	}
+	if rows["boss"].Input != x.of("bossnas", "a1") || rows["a1***@gmail.com"].Input != x.of("bossbox", "a1") {
+		t.Errorf("the group shows its accounts, the family does not: %+v", rows)
+	}
+	if got := rows["amy"].parts(); got != "||未区分="+fmt.Sprint(rows["amy"].Input) && got != "" {
+		t.Error("devices of the family:", got)
+	}
+	rows, _ = x.usage(x.bob, "by=user")
+	if len(rows) != 4 || rows["boss"].Input != x.of("bossbox", "a1")+x.of("bossbox", "a2")+x.of("bossnas", "a1") {
+		t.Errorf("%+v", rows)
+	}
+	v := x.world.pools(x.bob, "")
+	members := map[string]string{}
+	for _, p := range v.Pools {
+		var out []string
+		for _, m := range p.gauge("gemini-weekly").Members {
+			out = append(out, m.Name)
+		}
+		slices.Sort(out)
+		members[p.Name] = strings.Join(out, " ")
+	}
+	if len(members) != 3 || members["a1***@gmail.com"] != "amy b1***@gmail.com boss" || members["flat"] != "b2***@gmail.com cat" || members["b3***@gmail.com"] != "b3***@gmail.com" {
+		t.Errorf("%v", members)
+	}
+	var ds []deviceView
+	x.bob.ok("GET", "/api/devices", "", &ds)
+	if len(ds) != 3 || ds[0].Name != "bossbox" || ds[0].Owner != "boss" {
+		t.Errorf("%+v", ds)
+	}
+}
+
+func (x *town) of(device, account string) int64 {
+	return x.spots[slices.IndexFunc(x.spots, func(s spot) bool { return s.device == device && s.account == account })].tokens
+}
+
+// Devices and accounts can appear while an answer is being put together.
+func TestNewDeviceDuringARequest(t *testing.T) {
+	x := newTown(t)
+	ctx := t.Context()
+	g, err := x.s.sight(ctx, &Viewer{Admin: true, Scopes: scopes{All: everything}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	late, now := x.device(0, "late"), x.now.Unix()
+	late.send(api.Report{Accounts: []api.Account{acct("new", true)}, Usage: []api.Call{x.call(999, "new", "gemini-4-neon", 5, 0)}})
+	for _, by := range x.admn.dims(t) {
+		key, names, err := x.s.rowsBy(ctx, g, by)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cells, err := x.s.cells(ctx, g, rights{Usage: true}, now-86400, now+300, byWho, nil)
+		if err != nil || len(cells) != len(x.spots) {
+			t.Errorf("%s: %d cells, %v", by, len(cells), err)
+		}
+		for _, c := range cells {
+			if k := key(c); names[k] == "" {
+				t.Errorf("%s: no name for %s", by, k)
+			}
+			g.parts(by)(c)
+		}
+	}
+	if g.accountName(12345) != "未知账号" {
+		t.Error(g.accountName(12345))
+	}
+}
+
+func (b *browser) dims(t *testing.T) []string {
+	var me struct{ Dims []string }
+	if b.ok("GET", "/api/me", "", &me); len(me.Dims) != 7 {
+		t.Error(me.Dims)
+	}
+	return me.Dims
+}
+
+// Rights for a group end with the group, and those for the own group move with the user.
+func TestScopesAndGroups(t *testing.T) {
+	x := newTown(t)
+	path := fmt.Sprintf("/api/admin/users/%d", x.users["bob"])
+	stored := func() scopes {
+		var us []struct {
+			Username string
+			Scopes   scopes
+		}
+		x.admn.ok("GET", "/api/admin/users", "", &us)
+		return us[slices.IndexFunc(us, func(u struct {
+			Username string
+			Scopes   scopes
+		}) bool {
+			return u.Username == "bob"
+		})].Scopes
+	}
+	if s := stored(); s.Own != everything || s.Family != (rights{}) || s.Group != (rights{}) || s.All != (rights{}) {
+		t.Errorf("a new sub-user sees everything about the own devices and nothing else: %+v", s)
+	}
+	x.admn.ok("PUT", path, "{"+see(fmt.Sprintf("group=u %d=ud %d=uq 99=uqad", x.groups["home"], x.groups["lab"]))+"}", nil)
+	if s := stored(); len(s.Groups) != 2 || s.Groups[x.groups["lab"]] != (rights{Usage: true, Quota: true}) {
+		t.Errorf("%+v", s)
+	}
+	x.admn.ok("PUT", path, `{"device_limit":7}`, nil)
+	if s := stored(); len(s.Groups) != 2 || !s.Group.Usage {
+		t.Errorf("changed although it was not sent: %+v", s)
+	}
+	x.admn.ok("PUT", path, fmt.Sprintf(`{"group":%d}`, x.groups["lab"]), nil)
+	if s := stored(); len(s.Groups) != 1 || s.Groups[x.groups["home"]] != (rights{Usage: true, Devices: true}) || s.Group != (rights{Usage: true}) {
+		t.Errorf("the own group has a line of its own: %+v", s)
+	}
+	x.admn.ok("PUT", path, `{"scopes":{"family":{"usage":true}}}`, nil)
+	if s := stored(); len(s.Groups) != 0 || s.Group != (rights{}) || s.Own != (rights{}) || s.Family != (rights{Usage: true}) {
+		t.Errorf("rights that were not sent are still there: %+v", s)
+	}
+}

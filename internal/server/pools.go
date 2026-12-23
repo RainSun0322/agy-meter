@@ -1,11 +1,13 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
 	"maps"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -65,11 +67,12 @@ type gauge struct {
 	account, device int64
 }
 
+// member is an account, or a user where the accounts may not be named.
 type member struct {
-	Account int64   `json:"account"`
-	Name    string  `json:"name"`
-	USD     float64 `json:"usd"`
-	Share   float64 `json:"share,omitempty"` // of the pool's capacity, when known
+	Key   string  `json:"key"`
+	Name  string  `json:"name"`
+	USD   float64 `json:"usd"`
+	Share float64 `json:"share,omitempty"` // of the pool's capacity, when known
 }
 
 type pool struct {
@@ -90,9 +93,8 @@ type pool struct {
 // poolAccount is deliberately small: the full account names its owner and devices,
 // which the viewer may not be allowed to see.
 type poolAccount struct {
-	ID      int64  `json:"id"`
-	Name    string `json:"name"`
-	Devices int    `json:"devices,omitempty"`
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
 }
 
 func (p *pool) gauge(bucket string) *gauge {
@@ -277,17 +279,19 @@ type poolView struct {
 	Pools   []*pool            `json:"pools"`
 }
 
-// poolsFor builds what one viewer may see. Accounts outside their view are neither
-// named nor counted; their usage only shows up as "other".
-func (s *Server) poolsFor(ctx context.Context, v *Viewer) (*poolView, error) {
+// poolsFor builds what one viewer may see, with who used how much if breakdown is set.
+// Accounts outside their view are neither named nor counted; what they used only shows up as
+// "other".
+func (s *Server) poolsFor(ctx context.Context, v *Viewer, breakdown bool) (*poolView, error) {
 	all, err := s.loadPools(ctx)
 	if err != nil {
 		return nil, err
 	}
-	accts, err := s.accounts(ctx, v)
+	chosen, err := s.sight(ctx, v)
 	if err != nil {
 		return nil, err
 	}
+	g := chosen.whole() // narrowing the view picks pools, but does not hide who else uses them
 	out := &poolView{Base: map[string]float64{}, Pools: []*pool{}, Totals: []*total{}}
 	if out.Base, err = s.proBase(ctx); err != nil {
 		return nil, err
@@ -296,24 +300,24 @@ func (s *Server) poolsFor(ctx context.Context, v *Viewer) (*poolView, error) {
 	if err != nil {
 		return nil, err
 	}
-	devices, err := s.visibleDevices(ctx, v)
+	names, err := s.poolNames(ctx, g)
 	if err != nil {
 		return nil, err
 	}
-	mine := map[int64][]*account{}
-	names := map[int64]string{}
-	for _, a := range accts {
-		mine[a.Pool] = append(mine[a.Pool], a)
-		names[a.ID] = a.Name
-	}
+	members := map[int64][]*account{}
 	visible := map[int64]bool{}
+	for _, a := range g.sorted {
+		members[a.Pool] = append(members[a.Pool], a)
+		visible[a.Pool] = visible[a.Pool] || chosen.account(a.ID, rights{Quota: true})
+	}
 	totals := map[string]*total{}
 	for _, p := range all {
-		if visible[p.ID] = len(mine[p.ID]) > 0; !visible[p.ID] {
+		if !visible[p.ID] {
 			continue
 		}
-		if v.Usage {
-			if err := s.shares(ctx, v, p, out.Base, factor, mine[p.ID]); err != nil {
+		p.Name = names[p.ID]
+		if breakdown {
+			if err := s.shares(ctx, g, p, out.Base, factor, members[p.ID]); err != nil {
 				return nil, err
 			}
 		}
@@ -323,22 +327,18 @@ func (s *Server) poolsFor(ctx context.Context, v *Viewer) (*poolView, error) {
 		odd := p.Odd
 		p.Odd = nil
 		for _, x := range odd {
-			if v.Admin && names[x.ID] != "" {
-				p.Odd = append(p.Odd, poolAccount{ID: x.ID, Name: names[x.ID]})
+			if a := g.accounts[x.ID]; v.Admin && a != nil && chosen.account(a.ID, rights{Accounts: true}) {
+				p.Odd = append(p.Odd, poolAccount{a.ID, a.Name})
 			}
 		}
-		if v.Accounts {
-			for _, a := range mine[p.ID] {
-				x := poolAccount{ID: a.ID, Name: a.Name}
-				if v.Devices {
-					x.Devices = len(a.Device)
-				}
-				p.Accounts = append(p.Accounts, x)
+		for _, a := range members[p.ID] {
+			if g.account(a.ID, rights{Quota: true, Accounts: true}) {
+				p.Accounts = append(p.Accounts, poolAccount{a.ID, a.Name})
 			}
 		}
-		for _, g := range p.Gauges {
-			if !v.Devices || !devices[g.device] { // it may be another member's
-				g.Device = ""
+		for _, x := range p.Gauges {
+			if !g.device(x.device, rights{Devices: true}) { // it may be another member's
+				x.Device = ""
 			}
 		}
 		out.Pools = append(out.Pools, p)
@@ -354,17 +354,17 @@ func (s *Server) poolsFor(ctx context.Context, v *Viewer) (*poolView, error) {
 			continue
 		}
 		out.Counted++
-		for _, g := range p.Gauges {
-			t := totals[g.Bucket]
+		for _, x := range p.Gauges {
+			t := totals[x.Bucket]
 			if t == nil {
-				t = &total{Bucket: g.Bucket, Family: g.Family, Window: g.Window}
-				totals[g.Bucket] = t
+				t = &total{Bucket: x.Bucket, Family: x.Family, Window: x.Window}
+				totals[x.Bucket] = t
 				out.Totals = append(out.Totals, t)
 			}
 			t.Units += p.Units
-			t.Have += p.Units * g.Remaining
-			t.USD += p.Units * out.Base[g.Bucket]
-			t.HaveUSD += p.Units * out.Base[g.Bucket] * g.Remaining
+			t.Have += p.Units * x.Remaining
+			t.USD += p.Units * out.Base[x.Bucket]
+			t.HaveUSD += p.Units * out.Base[x.Bucket] * x.Remaining
 		}
 	}
 	sort.Slice(out.Totals, func(i, j int) bool {
@@ -395,79 +395,78 @@ func (s *Server) factors(ctx context.Context) (map[string]float64, error) {
 }
 
 // shares works out who used how much of each running window. agy deducts quota in
-// proportion to the cost of the tokens, so usage is compared in US dollars.
-func (s *Server) shares(ctx context.Context, v *Viewer, p *pool, base, factor map[string]float64, mine []*account) error {
-	everyone := &Viewer{Admin: true} // mine already is what the viewer may see
-	ids := make([]int64, 0, len(mine))
-	for _, a := range mine {
-		ids = append(ids, a.ID)
+// proportion to the cost of the tokens, so usage is compared in US dollars. It takes both to
+// see somebody here: the right to see their usage, and that to see their quota.
+func (s *Server) shares(ctx context.Context, g *sight, p *pool, base, factor map[string]float64, accounts []*account) error {
+	seen, named := rights{Usage: true, Quota: true}, rights{Usage: true, Quota: true, Accounts: true}
+	var ids []int64
+	who := func(account, device int64) (key, name string) {
+		if g.cell(account, device, named) {
+			return strconv.FormatInt(account, 10), g.accountName(account)
+		}
+		return g.userKey(device), g.devices[device].owner
 	}
-	for _, g := range p.Gauges {
-		length := windowLength(g.Window)
+	present := map[string]string{} // everyone who may be seen, even if they used nothing
+	for _, a := range accounts {
+		for _, device := range a.on {
+			if g.cell(a.ID, device, seen) {
+				k, name := who(a.ID, device)
+				present[k] = name
+				ids = append(ids, a.ID)
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	for _, x := range p.Gauges {
+		length := windowLength(x.Window)
 		if length == 0 {
 			continue
 		}
-		g.CapacityUSD = base[g.Bucket] * p.Units
-		used := g.CapacityUSD * (1 - g.Remaining)
-		if g.ResetAt == 0 {
+		x.CapacityUSD = base[x.Bucket] * p.Units
+		used := x.CapacityUSD * (1 - x.Remaining)
+		if x.ResetAt == 0 {
 			continue
 		}
-		g.From = g.ResetAt - int64(length/time.Second)
-		cells, err := s.cells(ctx, everyone, g.From-g.From%slot, s.now().Unix()+slot, "account_id", ids)
+		x.From = x.ResetAt - int64(length/time.Second)
+		cells, err := s.cells(ctx, g, seen, x.From-x.From%slot, s.now().Unix()+slot, byWho, ids)
 		if err != nil {
 			return err
 		}
-		usd := map[int64]float64{}
+		spent := map[string]float64{}
 		sum := 0.0
 		for _, c := range cells {
-			if family(c.model) == g.Family && c.priced {
-				x := c.rate.cost(c.tokens)
+			if family(c.model) == x.Family && c.priced {
+				usd := c.rate.cost(c.tokens)
 				if f, ok := factor[c.model]; ok {
-					x *= f
+					usd *= f
 				}
-				usd[c.key] += x
-				sum += x
+				k, _ := who(c.who[0], c.who[1])
+				spent[k] += usd
+				sum += usd
 			}
 		}
-		g.OtherUSD = max(0, used-sum)
-		if !v.Accounts {
-			continue
-		}
-		for _, a := range mine {
-			m := member{Account: a.ID, Name: a.Name, USD: usd[a.ID]}
-			if g.CapacityUSD > 0 {
-				m.Share = m.USD / g.CapacityUSD
+		x.OtherUSD = max(0, used-sum)
+		for k, name := range present {
+			m := member{Key: k, Name: name, USD: spent[k]}
+			if x.CapacityUSD > 0 {
+				m.Share = m.USD / x.CapacityUSD
 			}
-			g.Members = append(g.Members, m)
+			x.Members = append(x.Members, m)
 		}
-		sort.SliceStable(g.Members, func(i, j int) bool { return g.Members[i].USD > g.Members[j].USD })
+		slices.SortFunc(x.Members, func(a, b member) int {
+			return cmp.Or(cmp.Compare(b.USD, a.USD), cmp.Compare(a.Name, b.Name), cmp.Compare(a.Key, b.Key))
+		})
 	}
 	return nil
 }
 
-func (s *Server) visibleDevices(ctx context.Context, v *Viewer) (map[int64]bool, error) {
-	cond, args := v.visible()
-	rows, err := s.db.QueryContext(ctx, `SELECT d.id FROM devices d JOIN users o ON o.id=d.user_id WHERE `+cond, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := map[int64]bool{}
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		out[id] = true
-	}
-	return out, rows.Err()
-}
-
 func (s *Server) pools(w http.ResponseWriter, r *http.Request, v *Viewer) error {
-	if !v.Quota {
+	if !v.may(rights{Quota: true}) {
 		return errForbidden
 	}
-	out, err := s.poolsFor(r.Context(), v)
+	out, err := s.poolsFor(r.Context(), v, true)
 	if err != nil {
 		return err
 	}
@@ -486,7 +485,6 @@ type estimate struct {
 // the gauge moved. Usage on devices that do not report makes the result too low, so
 // the highest one is the best guess.
 func (s *Server) estimates(ctx context.Context) (map[string]estimate, error) {
-	v := &Viewer{Admin: true, Usage: true, Quota: true, Accounts: true}
 	all, err := s.loadPools(ctx)
 	if err != nil {
 		return nil, err
@@ -495,34 +493,34 @@ func (s *Server) estimates(ctx context.Context) (map[string]estimate, error) {
 	if err != nil {
 		return nil, err
 	}
-	accts, err := s.accounts(ctx, v)
+	g, err := s.sight(ctx, &Viewer{Admin: true, Scopes: scopes{All: everything}})
 	if err != nil {
 		return nil, err
 	}
 	out := map[string]estimate{}
 	for _, p := range all {
-		var mine []*account
-		for _, a := range accts {
+		var members []*account
+		for _, a := range g.sorted {
 			if a.Pool == p.ID {
-				mine = append(mine, a)
+				members = append(members, a)
 			}
 		}
-		if p.Units <= 0 || p.SameAs != 0 || len(mine) == 0 {
+		if p.Units <= 0 || p.SameAs != 0 || len(members) == 0 {
 			continue
 		}
-		if err := s.shares(ctx, v, p, nil, factor, mine); err != nil {
+		if err := s.shares(ctx, g, p, nil, factor, members); err != nil {
 			return nil, err
 		}
-		for _, g := range p.Gauges {
-			e := estimate{Bucket: g.Bucket, Pool: p.Name, Used: 1 - g.Remaining}
-			for _, m := range g.Members {
+		for _, x := range p.Gauges {
+			e := estimate{Bucket: x.Bucket, Pool: p.Name, Used: 1 - x.Remaining}
+			for _, m := range x.Members {
 				e.Spent += m.USD
 			}
 			if e.Used < .05 || e.Spent == 0 { // too little to divide by
 				continue
 			}
-			if e.USD = e.Spent / e.Used / p.Units; e.USD > out[g.Bucket].USD {
-				out[g.Bucket] = e
+			if e.USD = e.Spent / e.Used / p.Units; e.USD > out[x.Bucket].USD {
+				out[x.Bucket] = e
 			}
 		}
 	}

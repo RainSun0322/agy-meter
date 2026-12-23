@@ -7,16 +7,17 @@ import { daily, paint, slots } from './charts.js';
 const FAMILY = { gemini: 'Gemini', '3p': 'Claude/GPT' };
 const WINDOW = { '5h': '5 小时', daily: '每日', weekly: '每周' };
 const PLANS = { '': '未设置', free: '免费', pro: 'AI Pro', ultra5: 'AI Ultra 5x', ultra20: 'AI Ultra 20x', custom: '自定义' };
-const DIMS = { model: '模型', account: '账号', pool: '额度池', device: '设备', app: '应用', group: '分组' };
+const DIMS = { model: '模型', account: '账号', pool: '额度池', device: '设备', app: '应用', user: '用户', group: '分组' };
 const bucketName = (b, gap = ' ') => (FAMILY[b.family] || b.family) + gap + (WINDOW[b.window] || b.window);
 
 /* ---------- state ---------- */
-// "as" is the sub-user an administrator is looking through, "group" the filter in the
-// header. get applies both, so it is only for the pages that show the filter. Without days,
-// usage is shown for the dates from "from" to "to"; "seen" holds the dates shown last.
-const S = { me: null, as: null, days: 7, from: '', to: '', seen: {}, group: 0, by: 'model', user: 0, code: null, os: 'unix', auto: true };
+// "as" is what a sub-user is told about themselves, while an administrator looks through their
+// eyes. "only" is the filter in the header: a group like g3, or a user like u5. get applies
+// both, so it is only for the pages that show the filter. Without days, usage is shown for the
+// dates from "from" to "to"; "seen" is the usage shown last.
+const S = { me: null, as: null, only: '', days: 7, from: '', to: '', seen: {}, by: 'model', user: 0, code: null, os: 'unix', auto: true };
 try { S.auto = localStorage.getItem('auto') !== 'off'; } catch { /* private mode */ }
-const can = () => (S.as || S.me).user;
+const self = () => S.as || S.me, can = () => self().can;
 const admin = () => !S.as && S.me.user.admin;
 const groupName = id => S.me.groups.find(g => g.id === id)?.name;
 
@@ -37,7 +38,8 @@ async function api(method, path, body) {
 }
 function get(path, query = {}) {
   const q = new URLSearchParams(query);
-  if (S.as) q.set('as', S.as.user.id); else if (S.group) q.set('group', S.group);
+  if (S.as) q.set('as', S.as.user.id);
+  if (S.only) q.set(S.only[0] === 'g' ? 'group' : 'user', S.only.slice(1));
   return api('GET', `${path}?${q}`);
 }
 
@@ -127,8 +129,8 @@ function kpis(u) {
 }
 
 async function overview() {
-  const p = can(), [v, u] = await Promise.all([p.see_quota && get('/api/pools'), p.see_usage && getUsage()]);
-  if (admin() && !S.group && !v.pools.length && !u.rows.length) {
+  const p = can(), [v, u] = await Promise.all([p.quota && get('/api/pools'), p.usage && getUsage()]);
+  if (admin() && !S.only && !v.pools.length && !u.rows.length) {
     return card(null, null, el('div', { class: 'empty' }, none('没有数据'), button('添加设备', addDevice, 'primary')));
   }
   return [v && remaining(v), u && [controls(), kpis(u), daily(u), breakdown(u)]];
@@ -145,7 +147,7 @@ function breakdown(u) {
   const slot = slots(Object.keys(u.models)), all = u.rows.reduce((a, r) => a + total(r), 0) || 1, most = total(u.rows[0]) || 1;
   const colour = r => u.by === 'model' ? `var(--s${slot(r.key)})` : 'var(--pri)';
   const parts = r => u.by === 'model' ? [ID(r.name)]
-    : [['账号', 'account'], ['设备', 'device'], ['应用', 'app']].filter(([, k]) => r.parts.some(p => p[k])).map(([name, k]) => [name, p => p[k]]);
+    : [['用户', 'user'], ['账号', 'account'], ['设备', 'device'], ['应用', 'app']].filter(([, k]) => r.parts.some(p => p[k])).map(([name, k]) => [name, p => p[k]]);
   return card(null, null, table(u.rows, [
     [DIMS[u.by], r => [
       u.by === 'model' && el('i', { class: 'key', style: `background:${colour(r)}` }),
@@ -172,11 +174,9 @@ let split = null; // the choice of dimensions
 const toCSV = button('导出 CSV', () => csv(S.seen), 'end');
 
 function dimensions() {
-  const p = can(), allowed = {
-    model: true, account: p.see_accounts, pool: p.see_accounts && p.see_quota, device: p.see_devices, app: true, group: p.admin && S.me.groups.length > 1,
-  };
-  const dims = Object.entries(DIMS).filter(([k]) => allowed[k]);
-  if (!allowed[S.by]) S.by = 'model';
+  const { dims: allowed, users, groups = [] } = self(), pointless = [users.length < 2 && 'user', groups.length < 2 && 'group'];
+  const dims = Object.entries(DIMS).filter(([k]) => allowed.includes(k) && !pointless.includes(k));
+  if (!dims.some(([k]) => k === S.by)) S.by = 'model';
   if (split?.names !== String(dims)) split = Object.assign(seg(dims, S.by, k => { S.by = k; draw(); }, '统计维度'), { names: String(dims) });
   split.show(S.by);
   return dims.length > 1 && split;
@@ -197,10 +197,10 @@ function poolRows(p, buckets) {
   const cells = make => buckets.map(b => el('td', { 'data-label': bucketName(b, '\n') }, at(b) ? make(at(b)) : '–'));
   const spent = (g, x) => x > 0 ? [usd(x), g.capacity_usd > 0 && el('span', { class: 'mute' }, ' ', pct(x / g.capacity_usd))] : '–';
   const people = new Map();
-  for (const g of p.gauges) for (const m of g.members || []) people.set(m.account, { ...m, usd: m.usd + (people.get(m.account)?.usd || 0) });
+  for (const g of p.gauges) for (const m of g.members || []) people.set(m.key, { ...m, usd: m.usd + (people.get(m.key)?.usd || 0) });
   const rows = [...people.values()].filter(m => p.shared || m.usd > 0).sort((a, b) => b.usd - a.usd).map(m =>
-    [people.size > 1 || p.shared ? m.name : '已统计', g => g.members ? spent(g, g.members.find(x => x.account === m.account)?.usd) : '–']);
-  if (people.size && p.gauges.some(g => g.other_usd > g.capacity_usd * .005)) rows.push(['未统计', g => spent(g, g.other_usd)]);
+    [people.size > 1 || p.shared ? m.name : '已统计', g => g.members ? spent(g, g.members.find(x => x.key === m.key)?.usd) : '–']);
+  if (people.size && p.gauges.some(g => g.other_usd > g.capacity_usd * .005)) rows.push([admin() ? '未统计' : '其他', g => spent(g, g.other_usd)]);
   const plan = p.plan === 'custom' ? `自定义 ${p.units}x` : p.plan && PLANS[p.plan];
   return el('tbody', {},
     el('tr', {}, el('th', { scope: 'row' }, el('strong', {}, p.name),
@@ -246,16 +246,16 @@ function status(d) {
 }
 
 async function devices() {
-  const p = can(), [ds, as] = await Promise.all([p.see_devices && get('/api/devices'), p.see_accounts && get('/api/accounts')]);
+  const p = can(), [ds, as] = await Promise.all([p.devices && get('/api/devices'), p.accounts && get('/api/accounts')]);
   const size = {};
   for (const a of as || []) size[a.pool] = (size[a.pool] || 0) + 1;
   return [
     ds && card('设备', admin() && button('添加设备', addDevice, 'primary'), ds.length ? table(ds, [
       ['名称', d => [d.name, sub(system(d))]],
       ['状态', d => [status(d), d.pending > 0 && sub(`待上报 ${d.pending}`), d.problem && el('div', { class: 'sm err wrap' }, d.problem)]],
-      p.see_accounts && ['账号', d => [d.account || '–', unknown(d)]],
+      p.accounts && ['账号', d => [d.account || '–', unknown(d)]],
       admin() && S.me.groups.length > 1 && ['分组', d => groupName(d.group), 'mute'],
-      admin() && ['用户', d => d.owner, 'mute'],
+      ds.some(d => d.owner) && ['用户', d => d.owner, 'mute'],
       ['版本', d => d.outdated && d.active ? [d.version, el('div', { class: 'sm' }, link('更新', () => update(d)))] : d.version, 'mute'],
       admin() && ['', d => link('管理', () => editDevice(d)), 'num'],
     ]) : none('没有设备')),
@@ -263,8 +263,8 @@ async function devices() {
       ['名称', a => [a.name, a.alias && sub(a.email)]],
       ['套餐', a => a.plan || '–', 'mute'],
       ['额度池', a => size[a.pool] > 1 || a.pool_name !== a.name ? a.pool_name : '–', 'mute'],
-      p.see_devices && ['设备', a => (a.devices || []).join('、'), 'mute wrap'],
-      admin() && ['用户', a => a.owner, 'mute'],
+      p.devices && ['设备', a => (a.devices || []).join('、') || '–', 'mute wrap'],
+      as.some(a => a.owner) && ['用户', a => a.owner, 'mute'],
       admin() && ['', a => link('编辑', () => editAccount(a)), 'num'],
     ]) : none('没有账号')),
   ];
@@ -325,14 +325,33 @@ async function editAccount(a) {
 }
 
 /* ---------- sub-users ---------- */
-const SCOPES = { own: '自己的设备', group: '所属分组', groups: '指定分组', all: '全部' };
-const RIGHTS = { see_usage: '用量', see_quota: '额度', see_accounts: '账号', see_devices: '设备' };
+const RIGHTS = { usage: '用量', quota: '额度', accounts: '账号', devices: '设备' };
+const EVERYTHING = { usage: true, quota: true, accounts: true, devices: true };
 const PRESETS = {
-  '只看自己': { scope: 'own', see_usage: true, see_quota: true, see_accounts: false, see_devices: true, can_deploy: true },
-  '看整个分组': { scope: 'group', see_usage: true, see_quota: true, see_accounts: true, see_devices: true, can_deploy: true },
-  '只看额度': { scope: 'group', see_usage: false, see_quota: true, see_accounts: false, see_devices: false, can_deploy: false },
-  '仅上报': { scope: 'own', see_usage: false, see_quota: false, see_accounts: false, see_devices: false, can_deploy: true },
+  '只看自己': { own: EVERYTHING },
+  '看家庭组': { own: EVERYTHING, family: { usage: true, quota: true } },
+  '看整个分组': { own: EVERYTHING, group: EVERYTHING },
+  '只看额度': { own: { quota: true }, group: { quota: true } },
+  '仅上报': {},
 };
+
+// One line for each part of the data, with the rights in it. What is allowed for all of the
+// data is allowed for each part.
+function scopes(u, save) {
+  const s = u.scopes, groups = s.groups || {}, others = S.me.groups.filter(g => g.id !== u.group);
+  const rows = [['own', '自己的设备'], ['family', '所在家庭组'], ['group', `所属分组：${groupName(u.group)}`], ...others.map(g => [g.id, `分组：${g.name}`]), ['all', '全部']];
+  const has = k => s[k] || groups[k] || {};
+  const box = ([k, name], right) => {
+    const implied = k !== 'all' && s.all[right];
+    return el('input', {
+      type: 'checkbox', checked: has(k)[right] || implied, disabled: implied, 'aria-label': `${name} ${RIGHTS[right]}`, onchange: ev => {
+        const now = { ...has(k), [right]: ev.target.checked };
+        save({ scopes: typeof k === 'number' ? { ...s, groups: { ...groups, [k]: now } } : { ...s, [k]: now } });
+      },
+    });
+  };
+  return el('div', { class: 'rights' }, table(rows, [['', r => r[1]], ...Object.entries(RIGHTS).map(([right, name]) => [name, r => box(r, right), 'tick'])]));
+}
 
 async function users() {
   const us = (await api('GET', '/api/admin/users')).filter(u => !u.admin), u = us.find(x => x.id === S.user) || us[0];
@@ -350,23 +369,18 @@ function userForm(u) {
   const group = (name, ...kids) => el('fieldset', {}, el('legend', {}, name), kids);
   const preview = async () => {
     try { S.as = await api('GET', `/api/me?as=${u.id}`); } catch (e) { return toast(e.message); }
+    S.only = '';
     location.hash = '#/';
     draw();
   };
   const password = async () => {
     try { show(`${u.username} 的登录链接`, el('div', {}, copyable((await api('POST', path + '/link')).url), sub('72 小时内有效，仅可使用一次')), draw); } catch (e) { toast(e.message); }
   };
-  const chosen = id => u.scope_groups.includes(id), toggle = id => chosen(id) ? u.scope_groups.filter(x => x !== id) : [...u.scope_groups, id];
   const login = u.last_login_at ? `${ago(u.last_login_at)}登录` : u.has_password ? '未登录过' : '未设置密码';
   return el('section', { class: 'card form' },
     el('header', {}, el('h2', {}, u.username), el('span', { class: 'sm mute' }, login), button('预览', preview, 'end')),
     group('分组', select(S.me.groups.map(g => [g.id, g.name]), u.group, v => save({ group: +v }), '分组')),
-    group('数据范围', el('div', { class: 'opts' }, Object.entries(SCOPES).map(([k, name]) =>
-      el('label', { class: 'opt' }, el('input', { type: 'radio', name: 'scope', checked: u.scope === k, onchange: () => save({ scope: k }) }), name))),
-    u.scope === 'groups' && el('div', { class: 'opts more-opts' }, S.me.groups.map(g =>
-      el('label', { class: 'opt' }, el('input', { type: 'checkbox', checked: chosen(g.id), onchange: () => save({ scope_groups: toggle(g.id) }) }), g.name)))),
-    group('可见内容', el('div', { class: 'opts' }, Object.entries(RIGHTS).map(([k, name]) => check(k, name)))),
-    group('权限预设', el('div', { class: 'opts' }, Object.entries(PRESETS).map(([name, v]) => button(name, () => save(v), 'small')))),
+    group('数据范围', scopes(u, save), el('div', { class: 'opts more-opts' }, Object.entries(PRESETS).map(([name, v]) => button(name, () => save({ scopes: v }), 'small')))),
     group('部署', el('div', { class: 'opts' }, check('can_deploy', '允许部署'), u.can_deploy && [
       el('label', { class: 'opt' }, '设备上限', el('input', { type: 'number', min: 0, max: 1000, value: u.device_limit, onchange: ev => save({ device_limit: +ev.target.value }) })),
       el('span', { class: 'mute' }, `已用 ${u.devices}`)]),
@@ -386,7 +400,7 @@ async function addUser() {
 }
 
 function editGroups() {
-  const reload = async () => { S.me = await api('GET', '/api/me'); if (!groupName(S.group)) S.group = 0; };
+  const reload = async () => { S.me = await api('GET', '/api/me'); S.only = ''; };
   const change = g => edit(g ? g.name : '新建分组', [{ name: 'name', label: '名称', value: g?.name, required: true }], async v => {
     await api(g ? 'PUT' : 'POST', '/api/admin/groups' + (g ? `/${g.id}` : ''), v);
     await reload();
@@ -582,12 +596,12 @@ async function choosePassword(token) {
 
 /* ---------- drawing ---------- */
 const PAGES = {
-  over: { name: '总览', show: p => p.see_usage || p.see_quota, draw: overview, live: true, bar: () => controls() },
-  quota: { name: '额度', show: p => p.see_quota, draw: quota, live: true },
-  usage: { name: '用量', show: p => p.see_usage, draw: usage, live: true, bar: () => controls(dimensions()) },
-  devices: { name: '设备与账号', show: p => p.see_devices || p.see_accounts, draw: devices, live: true },
-  users: { name: '子用户', show: p => p.admin, draw: users },
-  push: { name: '推送', show: p => p.see_quota && !S.as, draw: push },
+  over: { name: '总览', show: p => p.usage || p.quota, draw: overview, live: true, bar: () => controls() },
+  quota: { name: '额度', show: p => p.quota, draw: quota, live: true },
+  usage: { name: '用量', show: p => p.usage, draw: usage, live: true, bar: () => controls(dimensions()) },
+  devices: { name: '设备与账号', show: p => p.devices || p.accounts, draw: devices, live: true },
+  users: { name: '子用户', show: () => admin(), draw: users },
+  push: { name: '推送', show: p => p.quota && !S.as, draw: push },
   settings: { name: '设置', show: () => !S.as, draw: preferences },
 };
 const visible = () => Object.entries(PAGES).filter(([, p]) => p.show(can()));
@@ -597,13 +611,14 @@ function current() {
 }
 
 function frame(page) {
-  const groups = admin() && S.me.groups.length > 1 && page?.[1].live;
+  const { users, groups = [] } = self(), choices = [groups.length > 1 && ['分组', groups.map(g => [`g${g.id}`, g.name])], users.length > 1 && ['用户', users.map(u => [`u${u.id}`, u.name])]];
+  if (S.only && !choices.some(c => c && c[1].some(([k]) => k === S.only))) S.only = ''; // it is gone
   $('top').hidden = false;
   const tabs = $('tabs');
   tabs.replaceChildren(...visible().map(([k, p]) => el('a', { href: `#/${k}`, 'aria-current': k === page?.[0] && 'page' }, p.name)));
   tabs.scrollLeft = (tabs.querySelector('[aria-current]')?.offsetLeft || 0) - tabs.offsetLeft - tabs.clientWidth / 2;
   $('who').replaceChildren(...[
-    groups && select([[0, '全部分组'], ...S.me.groups.map(g => [g.id, g.name])], S.group, v => { S.group = +v; draw(); }, '分组'),
+    page?.[1].live && choices.some(Boolean) && select([['', '全部'], ...choices.filter(Boolean)], S.only, v => { S.only = v; draw(); }, '范围'),
     page?.[1].live && el('label', { class: 'opt' }, el('input', { type: 'checkbox', checked: S.auto, onchange: ev => {
       S.auto = ev.target.checked;
       try { localStorage.setItem('auto', S.auto ? 'on' : 'off'); } catch { /* private mode */ }
@@ -611,7 +626,20 @@ function frame(page) {
     page?.[1].live && link('刷新', async ev => { const b = ev.currentTarget; b.disabled = true; if (await draw(true)) toast('已刷新'); b.disabled = false; }),
     el('span', {}, S.me.user.username), link('退出', signOut)].filter(Boolean));
   $('preview').hidden = !S.as;
-  $('preview').replaceChildren(...S.as ? [el('span', {}, `预览：${S.as.user.username}`), button('退出预览', () => { S.as = null; location.hash = '#/users'; draw(); })] : []);
+  $('preview').replaceChildren(...S.as ? [el('span', {}, `预览：${S.as.user.username}`), button('退出预览', () => { S.as = null; S.only = ''; location.hash = '#/users'; draw(); })] : []);
+}
+
+// changed brings in what is new about the user, such as their rights, and reports whether
+// anything is.
+let asked = 0;
+async function changed() {
+  const as = S.as, before = self();
+  if (Date.now() - asked < 5000) return false;
+  asked = Date.now();
+  const now = await api('GET', '/api/me' + (as ? `?as=${as.user.id}` : ''));
+  if (S.as !== as || !S.me || JSON.stringify(now) === JSON.stringify(before)) return false;
+  if (as) S.as = now; else S.me = now;
+  return true;
 }
 
 // draw loads the current page. A quiet one, for the same page, does not dim it meanwhile and
@@ -624,15 +652,19 @@ async function draw(quiet) {
   if (!page) return main.replaceChildren(card(null, null, none('没有可查看的内容')));
   if (!quiet) main.classList.add('stale'); // the previous numbers stay readable while new ones load
   if (!quiet && main.contains(bar)) page[1].bar?.();
+  const news = changed().catch(() => false);
   let kids;
   try { kids = await page[1].draw(); } catch (e) {
     if (e.status === 401) { S.me = S.as = null; return signIn(); }
+    if (e.status === 403 && await news) return mine === turn && draw();
     drawn = Date.now();
     if (quiet) { toast(e.message); return false; }
     kids = [page[1].bar?.(), card(null, null, el('p', { class: 'err' }, e.message))];
   }
+  const again = await news;
   if (mine !== turn) return false;
   if (outdated && !$('dialog').open) return renew();
+  if (again) return draw();
   drawn = Date.now();
   closeDetails();
   const same = main.dataset.page === page[0], y = scrollY, open = same && main.querySelector('details[open]');
@@ -650,8 +682,8 @@ async function draw(quiet) {
 
 // renew loads the page again after an upgrade of the server. What was chosen is kept.
 function renew() {
-  const { days, from, to, group, by, user } = S;
-  try { sessionStorage.setItem('view', JSON.stringify({ days, from, to, group, by, user, as: S.as?.user.id })); } catch { /* private mode */ }
+  const { only, days, from, to, by, user } = S;
+  try { sessionStorage.setItem('view', JSON.stringify({ only, days, from, to, by, user, as: S.as?.user.id })); } catch { /* private mode */ }
   location.reload();
   return false;
 }
@@ -673,7 +705,7 @@ async function resume() {
 async function start() {
   const token = location.hash.match(/^#link=(.+)$/)?.[1];
   if (token) return choosePassword(token);
-  try { S.me = await api('GET', '/api/me'); } catch (e) {
+  try { S.me = await api('GET', '/api/me'); asked = Date.now(); } catch (e) {
     return e.status === 401 ? signIn() : $('main').replaceChildren(card(null, null, el('p', { class: 'err' }, e.message)));
   }
   await resume();

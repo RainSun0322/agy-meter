@@ -812,116 +812,11 @@ func TestParseFeeds(t *testing.T) {
 
 /* ---------- people ---------- */
 
-func TestPermissions(t *testing.T) {
+func TestOnlyAdministratorsChangeThings(t *testing.T) {
 	w := newWorld(t)
-	w.admn.ok("POST", "/api/admin/groups", `{"name":"工作室"}`, nil)
-	var me struct{ Groups []group }
-	w.admn.ok("GET", "/api/me", "", &me)
-	mine, studio := me.Groups[0].ID, me.Groups[1].ID
-	bob, bobID := w.sub("bob", fmt.Sprintf(`,"group":%d`, studio))
-	_, amyID := w.sub("amy", fmt.Sprintf(`,"group":%d`, studio))
-
-	// Each device has its own account and a distinctive number of tokens. Bob's
-	// account shares its quota with the administrator's.
-	owners := map[string]int64{"adminbox": 0, "bobbox": bobID, "amybox": amyID}
-	shared := w.gauges("shared", w.now, .5, .5, .5, .5)
-	for i, n := range []string{"adminbox", "bobbox", "amybox"} {
-		q := append([]api.Reading(nil), shared...)
-		if n == "amybox" {
-			q = w.gauges("amys", w.now, .7, .7, .7, .7)
-		}
-		for j := range q {
-			q[j].Acct = key(n + "acct")
-		}
-		a := acct(n+"acct", true)
-		a.Email = n + "***@gmail.com"
-		w.device(owners[n], n).send(api.Report{Accounts: []api.Account{a}, Usage: []api.Call{w.call(i, n+"acct", "gemini-4-neon", []int64{111111, 222222, 444444}[i], 0)}, Quota: q})
-	}
-	v := w.pools(w.admn, "")
-	w.admn.ok("PUT", fmt.Sprintf("/api/admin/pools/%d", v.find(t, "bobbox***@gmail.com").ID), fmt.Sprintf(`{"into":%d}`, v.find(t, "adminbox***@gmail.com").ID), nil)
-	w.admn.ok("PUT", fmt.Sprintf("/api/admin/pools/%d", v.find(t, "adminbox***@gmail.com").ID), `{"name":"shared pool"}`, nil)
-
-	reads := []string{"/api/me", "/api/usage", "/api/usage?by=app", "/api/usage?by=account", "/api/usage?by=pool", "/api/usage?by=device", "/api/usage?by=group", "/api/pools", "/api/devices", "/api/accounts"}
-	scopes := []struct {
-		json string
-		want map[string]bool
-	}{
-		{`"scope":"own"`, map[string]bool{"bob": true}},
-		{`"scope":"group"`, map[string]bool{"bob": true, "amy": true}},
-		{fmt.Sprintf(`"scope":"groups","scope_groups":[%d]`, mine), map[string]bool{"admin": true}},
-		{`"scope":"groups","scope_groups":[]`, map[string]bool{}},
-		{`"scope":"all"`, map[string]bool{"admin": true, "bob": true, "amy": true}},
-	}
-	tokens := map[string]int64{"admin": 111111, "bob": 222222, "amy": 444444}
-	n := 0
-	for _, sc := range scopes {
-		for bits := range 16 {
-			usage, quota, accounts, devices := bits&1 > 0, bits&2 > 0, bits&4 > 0, bits&8 > 0
-			w.admn.ok("PUT", fmt.Sprintf("/api/admin/users/%d", bobID), fmt.Sprintf(`{%s,"see_usage":%t,"see_quota":%t,"see_accounts":%t,"see_devices":%t}`, sc.json, usage, quota, accounts, devices), nil)
-			for _, as := range []bool{false, true} { // in person, and previewed by the administrator
-				for _, path := range reads {
-					b, q := bob, path
-					if as {
-						sep := "?"
-						if strings.Contains(q, "?") {
-							sep = "&"
-						}
-						b, q = w.admn, fmt.Sprintf("%s%sas=%d", path, sep, bobID)
-					}
-					code, text := b.do("GET", q, "")
-					n++
-					allowed := map[string]bool{"/api/me": true, "/api/usage": usage, "/api/usage?by=app": usage, "/api/usage?by=account": usage && accounts, "/api/usage?by=pool": usage && accounts && quota,
-						"/api/usage?by=device": usage && devices, "/api/usage?by=group": false, "/api/pools": quota, "/api/devices": devices, "/api/accounts": accounts}[path]
-					where := fmt.Sprintf("%s %s bits=%04b preview=%t", path, sc.json, bits, as)
-					if (code == 200) != allowed || (code != 200 && code != 403) {
-						t.Fatalf("%s: status %d", where, code)
-					}
-					if !allowed {
-						continue
-					}
-					for who := range tokens {
-						if !sc.want[who] && (strings.Contains(text, who+"box") || strings.Contains(text, fmt.Sprint(tokens[who]))) {
-							t.Fatalf("%s leaks %s: %s", where, who, text)
-						}
-						if !devices && strings.Contains(text, who+`box"`) {
-							t.Fatalf("%s names a device: %s", where, text)
-						}
-						if !accounts && strings.Contains(text, who+"box***") && path != "/api/pools" {
-							t.Fatalf("%s names an account: %s", where, text)
-						}
-					}
-					if path == "/api/usage" {
-						var u struct{ Total sum }
-						json.Unmarshal([]byte(text), &u)
-						want := int64(0)
-						for who := range sc.want {
-							want += tokens[who]
-						}
-						if u.Total.Input != want {
-							t.Fatalf("%s: total %d, want %d", where, u.Total.Input, want)
-						}
-					}
-					if path == "/api/pools" {
-						var p poolView
-						json.Unmarshal([]byte(text), &p)
-						for _, x := range p.Pools {
-							if (!accounts && len(x.Accounts) > 0) || x.SameAs != 0 || len(x.Odd) > 0 {
-								t.Fatalf("%s: %+v", where, x)
-							}
-							for _, g := range x.Gauges {
-								if (!usage || !accounts) && len(g.Members) > 0 || !usage && g.CapacityUSD != 0 {
-									t.Fatalf("%s: %+v", where, g)
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-	t.Log(n, "combinations")
-
-	// Changing anything is for administrators, apart from one's own webhooks.
+	bob, bobID := w.sub("bob", "")
+	_, amyID := w.sub("amy", "")
+	// The only exception are one's own webhooks.
 	for _, p := range [][2]string{{"GET", "users"}, {"POST", "users"}, {"PUT", "users/1"}, {"DELETE", "users/1"}, {"POST", "users/1/link"}, {"POST", "users/1/deploy"}, {"POST", "deploy"},
 		{"POST", "groups"}, {"PUT", "groups/1"}, {"DELETE", "groups/1"}, {"PUT", "devices/1"}, {"DELETE", "devices/1"}, {"PUT", "accounts/1"}, {"PUT", "pools/1"},
 		{"GET", "settings"}, {"PUT", "settings"}, {"GET", "prices"}, {"PUT", "prices"}, {"POST", "prices/refresh"}} {
@@ -935,7 +830,7 @@ func TestPermissions(t *testing.T) {
 	if code, _ := bob.do("GET", fmt.Sprintf("/api/usage?as=%d", amyID), ""); code != 403 {
 		t.Error("only administrators may preview")
 	}
-	if code, _ := bob.do("PUT", fmt.Sprintf("/api/admin/users/%d", bobID), `{"scope":"all"}`); code != 403 {
+	if code, _ := bob.do("PUT", fmt.Sprintf("/api/admin/users/%d", bobID), "{"+see("all=uqad")+"}"); code != 403 {
 		t.Error("a sub-user changed its own permissions")
 	}
 }
@@ -962,7 +857,7 @@ func TestTwoAccountsSignedInOnOneDevice(t *testing.T) {
 func TestDeviceGroupOverride(t *testing.T) {
 	w := newWorld(t)
 	w.admn.ok("POST", "/api/admin/groups", `{"name":"g2"}`, nil)
-	eve, eveID := w.sub("eve", `,"group":2,"scope":"group"`)
+	eve, _ := w.sub("eve", `,"group":2,`+see("group=uqd"))
 	w.device(0, "shown").send(api.Report{})
 	var ds []deviceView
 	eve.ok("GET", "/api/devices", "", &ds)
@@ -975,7 +870,6 @@ func TestDeviceGroupOverride(t *testing.T) {
 	if len(ds) != 1 || ds[0].Name != "shown" || ds[0].Owner != "" {
 		t.Errorf("%+v", ds)
 	}
-	_ = eveID
 }
 
 func TestDeployCodesAndRevocation(t *testing.T) {

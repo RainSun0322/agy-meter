@@ -104,6 +104,10 @@ th{color:var(--mfg);font-size:12px;font-weight:500}
 tbody tr:last-child>*{border-bottom:0;padding-bottom:0}
 .num{padding:9px 0 9px 20px;text-align:right;font-variant-numeric:tabular-nums}
 .num+:not(.num){padding-left:28px}
+.rights{max-width:480px}
+.tick{width:1%;padding:9px 12px;text-align:center}
+.tick input{vertical-align:middle}
+input:disabled{cursor:default;opacity:.5}
 td.wrap,td .wrap{min-width:180px;white-space:normal}
 .key{display:inline-block;width:10px;height:10px;margin-right:8px;border-radius:3px;vertical-align:-1px}
 .share{height:4px;min-width:120px;margin-top:6px;border-radius:2px;background:var(--mut);overflow:hidden}
@@ -165,7 +169,7 @@ td.wrap,td .wrap{min-width:180px;white-space:normal}
 fieldset{min-width:0;margin:0;border:0;padding:0}
 form,.form{display:grid;align-content:start;gap:16px}
 .form>header{margin-bottom:0}
-.form .opts+.btn,.form .opts+div,.more-opts{margin-top:12px}
+.form .opts+.btn,.form .opts+div,.more-opts{margin-top:14px}
 .split{display:grid;gap:16px}
 @media (min-width:760px){.split{grid-template-columns:220px minmax(0,1fr)}}
 .list{display:grid;gap:4px;margin-bottom:12px}

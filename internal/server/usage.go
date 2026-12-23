@@ -85,10 +85,10 @@ type cell struct {
 // byWho is a key for cells that tells accounts, devices and programs apart, in this order.
 const byWho = "0,account_id,device_id,app"
 
-// cells sums usage in [from, to). The key is a column expression over the usage table,
-// "0" when only models matter. Usage is always split by model and price, so that costs
-// add up exactly. A nil accounts slice means all of them.
-func (s *Server) cells(ctx context.Context, v *Viewer, from, to int64, key string, accounts []int64) ([]cell, error) {
+// cells sums the usage in [from, to) that may be seen with the given rights. The key is a
+// column expression over the usage table, "0" when only models matter. Usage is always split
+// by model and price, so that costs add up exactly. A nil accounts slice means all of them.
+func (s *Server) cells(ctx context.Context, g *sight, want rights, from, to int64, key string, accounts []int64) ([]cell, error) {
 	if key != byWho {
 		key += ",0,0,0"
 	}
@@ -98,18 +98,9 @@ func (s *Server) cells(ctx context.Context, v *Viewer, from, to int64, key strin
 		epoch += "+(t>=?)"
 		args = append(args, b)
 	}
-	q := `SELECT ` + key + `,model,tier,` + epoch + `,sum(calls),sum(input),sum(cache_read),sum(cache_write),sum(output),sum(thinking) FROM usage WHERE t>=? AND t<?`
-	args = append(args, from, to)
-	if !v.Admin || v.filter != 0 {
-		ids, err := s.visibleDevices(ctx, v)
-		if err != nil || len(ids) == 0 {
-			return nil, err
-		}
-		q += ` AND device_id IN (` + marks(len(ids)) + `)`
-		for id := range ids {
-			args = append(args, id)
-		}
-	}
+	cond, more := g.where(want)
+	q := `SELECT ` + key + `,model,tier,` + epoch + `,sum(calls),sum(input),sum(cache_read),sum(cache_write),sum(output),sum(thinking) FROM usage WHERE t>=? AND t<? AND ` + cond
+	args = append(append(args, from, to), more...)
 	if accounts != nil {
 		q += ` AND account_id IN (` + marks(len(accounts)) + `)`
 		for _, id := range accounts {
@@ -128,6 +119,9 @@ func (s *Server) cells(ctx context.Context, v *Viewer, from, to int64, key strin
 		t := &c.tokens
 		if err := rows.Scan(&c.key, &c.who[0], &c.who[1], &c.who[2], &c.id, &tier, &ep, &t.Calls, &t.Input, &t.CacheRead, &t.CacheWrite, &t.Output, &t.Thinking); err != nil {
 			return nil, err
+		}
+		if key == byWho && g.devices[c.who[1]] == nil {
+			continue // the device was added a moment ago; the next answer will have it
 		}
 		c.model = s.mainModel(c.id)
 		var p price
@@ -169,6 +163,7 @@ type usageRow struct {
 	// anything else by account, device and program.
 	Parts []*usageRow `json:"parts,omitempty"`
 
+	User    string `json:"user,omitempty"`
 	Account string `json:"account,omitempty"`
 	Device  string `json:"device,omitempty"`
 	App     string `json:"app,omitempty"`
@@ -180,22 +175,37 @@ type dayRow struct {
 	USD    float64          `json:"usd"`
 }
 
-// allowed names the dimensions someone may split usage by. Hiding accounts or devices
-// must also hide them here, or the totals would give them away one by one.
-func (v *Viewer) allowed(by string) bool {
-	switch by {
-	case "model", "app":
-		return v.Usage
-	case "account":
-		return v.Usage && v.Accounts
-	case "pool":
-		return v.Usage && v.Accounts && v.Quota
-	case "device":
-		return v.Usage && v.Devices
-	case "group":
-		return v.Admin
+// Dimensions that usage can be split by, and what it takes to see the names in them. Usage
+// that may only be seen without those names is summed up by user, so that nothing gives them
+// away one by one.
+var dimensions = []dimension{
+	{"model", rights{Usage: true}},
+	{"account", rights{Usage: true, Accounts: true}},
+	{"pool", rights{Usage: true, Accounts: true, Quota: true}},
+	{"device", rights{Usage: true, Devices: true}},
+	{"app", rights{Usage: true}},
+	{"user", rights{Usage: true}},
+	{"group", rights{Usage: true}},
+}
+
+type dimension struct {
+	by   string
+	want rights
+}
+
+// dims lists the dimensions someone may use.
+func (v *Viewer) dims() []string {
+	out := []string{}
+	for _, d := range dimensions {
+		switch {
+		case !v.may(d.want):
+		case d.by == "group" && !v.Admin:
+		case d.by == "user" && !allow(v.Scopes.others(), d.want):
+		default:
+			out = append(out, d.by)
+		}
 	}
-	return false
+	return out
 }
 
 func (s *Server) usage(w http.ResponseWriter, r *http.Request, v *Viewer) error {
@@ -203,33 +213,35 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request, v *Viewer) error 
 	if by == "" {
 		by = "model"
 	}
-	if !v.allowed(by) {
+	if !slices.Contains(v.dims(), by) {
 		return errForbidden
 	}
 	ctx, loc, now := r.Context(), s.location(r.Context()), s.now()
+	g, err := s.sight(ctx, v)
+	if err != nil {
+		return err
+	}
 	from, to, chart, err := period(r, now.In(loc))
 	if err != nil {
 		return err
 	}
-	keyOf, err := s.keys(ctx, by)
+	keyOf, names, err := s.rowsBy(ctx, g, by)
 	if err != nil {
 		return err
 	}
+	seen := rights{Usage: true}
 	expr, dayOf := dayKey(chart, to)
-	slots, err := s.cells(ctx, v, chart.Unix(), to.Unix(), expr, nil)
+	slots, err := s.cells(ctx, g, seen, chart.Unix(), to.Unix(), expr, nil)
 	if err != nil {
 		return err
 	}
 	cells := slots
 	if by != "model" || chart.Before(from) { // otherwise the chart already has the same calls
-		if cells, err = s.cells(ctx, v, from.Unix(), to.Unix(), map[bool]string{true: "0", false: byWho}[by == "model"], nil); err != nil {
+		if cells, err = s.cells(ctx, g, seen, from.Unix(), to.Unix(), map[bool]string{true: "0", false: byWho}[by == "model"], nil); err != nil {
 			return err
 		}
 	}
-	partOf, err := s.parts(ctx, v, by)
-	if err != nil {
-		return err
-	}
+	partOf := g.parts(by)
 	var total sum
 	rows := map[string]*usageRow{}
 	models := map[string]bool{}
@@ -253,11 +265,7 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request, v *Viewer) error 
 			missing[c.model] = true
 		}
 	}
-	names, err := s.names(ctx, by)
-	if err != nil {
-		return err
-	}
-	modelNames, err := s.names(ctx, "model")
+	modelNames, err := s.modelNames(ctx)
 	if err != nil {
 		return err
 	}
@@ -350,32 +358,30 @@ func period(r *http.Request, now time.Time) (from, to, chart time.Time, err erro
 
 // parts returns how a row is split further. Nothing appears there that the viewer may not
 // see, or that the row already says.
-func (s *Server) parts(ctx context.Context, v *Viewer, by string) (func(cell) usageRow, error) {
-	if by == "model" {
-		return func(c cell) usageRow { return usageRow{Key: c.id} }, nil
-	}
-	accounts, devices := map[string]string{}, map[string]string{}
-	var err error
-	if v.Accounts && by != "account" {
-		if accounts, err = s.names(ctx, "account"); err != nil {
-			return nil, err
-		}
-	}
-	if v.Devices && by != "device" {
-		if devices, err = s.names(ctx, "device"); err != nil {
-			return nil, err
-		}
-	}
+func (g *sight) parts(by string) func(cell) usageRow {
+	mixed := by != "user" && by != "account" && by != "device" && len(g.users(rights{Usage: true})) > 1 // rows with more than one user
 	return func(c cell) usageRow {
-		p := usageRow{Account: accounts[strconv.FormatInt(c.who[0], 10)], Device: devices[strconv.FormatInt(c.who[1], 10)]}
+		if by == "model" {
+			return usageRow{Key: c.id}
+		}
+		p, account, device := usageRow{}, c.who[0], c.who[1]
+		if mixed {
+			p.User = g.devices[device].owner
+		}
+		if by != "account" && g.cell(account, device, rights{Usage: true, Accounts: true}) {
+			p.Account = g.accountName(account)
+		}
+		if by != "device" && g.cell(account, device, rights{Usage: true, Devices: true}) {
+			p.Device = g.devices[device].name
+		}
 		if by != "app" {
 			p.App = appName(c.who[2])
 		}
-		if p.Key = strings.Join([]string{p.Account, p.Device, p.App}, "|"); p.Key == "||" {
+		if p.Key = strings.Join([]string{p.User, p.Account, p.Device, p.App}, "|"); p.Key == "|||" {
 			p.Key = ""
 		}
 		return p
-	}, nil
+	}
 }
 
 func appName(code int64) string {
@@ -385,124 +391,96 @@ func appName(code int64) string {
 	return apps[code].name
 }
 
-// keys returns how the rows of a dimension are identified. Pools and groups are looked
-// up here instead of joining three tables for every row of usage.
-func (s *Server) keys(ctx context.Context, by string) (func(cell) string, error) {
-	q := map[string]string{"pool": `SELECT id,pool_id FROM accounts`, "group": `SELECT d.id,coalesce(d.group_id,o.group_id) FROM devices d JOIN users o ON o.id=d.user_id`}[by]
-	if by == "model" {
-		return func(c cell) string { return c.model }, nil
+func (g *sight) accountName(id int64) string {
+	if a := g.accounts[id]; a != nil {
+		return a.Name
 	}
-	column := map[string]int{"account": 0, "pool": 0, "device": 1, "group": 1, "app": 2}[by]
-	if q == "" {
-		return func(c cell) string { return strconv.FormatInt(c.who[column], 10) }, nil
+	if id == acctByKey {
+		return "Gemini API key"
 	}
-	rows, err := s.db.QueryContext(ctx, q)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	m := map[int64]int64{acctByKey: acctByKey}
-	for rows.Next() {
-		var a, b int64
-		if err := rows.Scan(&a, &b); err != nil {
-			return nil, err
-		}
-		m[a] = b
-	}
-	return func(c cell) string { return strconv.FormatInt(m[c.who[column]], 10) }, rows.Err()
+	return "未知账号"
 }
 
-// names maps the keys of a dimension to what people call them.
-func (s *Server) names(ctx context.Context, by string) (map[string]string, error) {
-	if by == "account" {
-		as, err := s.accounts(ctx, &Viewer{Admin: true})
-		out := map[string]string{"0": "未知账号", "-1": "Gemini API key"}
-		for _, a := range as {
-			out[strconv.FormatInt(a.ID, 10)] = a.Name
-		}
-		return out, err
+// userKey identifies the row of the user that a device belongs to.
+func (g *sight) userKey(device int64) string {
+	return "u" + strconv.FormatInt(g.devices[device].user, 10)
+}
+
+// rowsBy returns how the rows of a dimension are told apart, and what they are called.
+func (s *Server) rowsBy(ctx context.Context, g *sight, by string) (key func(cell) string, names map[string]string, err error) {
+	if by == "model" {
+		names, err = s.modelNames(ctx)
+		return func(c cell) string { return c.model }, names, err
 	}
-	if by == "app" {
-		out := map[string]string{}
-		for i, a := range apps {
-			out[strconv.Itoa(i)] = a.name
-		}
-		return out, nil
+	names = map[string]string{}
+	for _, d := range g.devices {
+		names["u"+strconv.FormatInt(d.user, 10)] = d.owner
 	}
-	q := map[string]string{"model": `SELECT model,name FROM models`, "pool": `SELECT id,name FROM pools`, "device": `SELECT id,name FROM devices`, "group": `SELECT id,name FROM groups`}[by]
-	rows, err := s.db.QueryContext(ctx, q)
+	number := func(id int64, name string) string {
+		k := strconv.FormatInt(id, 10)
+		names[k] = name
+		return k
+	}
+	var id func(account, device, app int64) string
+	switch by {
+	case "account":
+		id = func(account, _, _ int64) string { return number(account, g.accountName(account)) }
+	case "device":
+		id = func(_, device, _ int64) string { return number(device, g.devices[device].name) }
+	case "app":
+		id = func(_, _, app int64) string { return number(app, appName(app)) }
+	case "user":
+		id = func(_, device, _ int64) string { return g.userKey(device) }
+	case "pool":
+		pools, err := s.poolNames(ctx, g)
+		if err != nil {
+			return nil, nil, err
+		}
+		id = func(account, _, _ int64) string {
+			if a := g.accounts[account]; a != nil {
+				return number(a.Pool, pools[a.Pool])
+			}
+			return number(account, g.accountName(account)) // these are below 1, unlike any pool
+		}
+	case "group":
+		groups := map[int64]string{}
+		all, err := s.groups(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, x := range all {
+			groups[x.ID] = x.Name
+		}
+		id = func(_, device, _ int64) string {
+			return number(g.devices[device].group, groups[g.devices[device].group])
+		}
+	}
+	want := dimensions[slices.IndexFunc(dimensions, func(d dimension) bool { return d.by == by })].want
+	return func(c cell) string {
+		account, device, app := c.who[0], c.who[1], c.who[2]
+		if !g.cell(account, device, want) {
+			return g.userKey(device)
+		}
+		return id(account, device, app)
+	}, names, nil
+}
+
+func (s *Server) modelNames(ctx context.Context) (map[string]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT model,name FROM models`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := map[string]string{}
-	if by == "pool" {
-		out["0"], out["-1"] = "未知账号", "Gemini API key"
-	}
 	for rows.Next() {
 		var k, n string
 		if err := rows.Scan(&k, &n); err != nil {
 			return nil, err
 		}
-		if by == "model" && n == k {
+		if n == k {
 			n = pretty(k)
 		}
 		out[k] = n
 	}
 	return out, rows.Err()
-}
-
-type account struct {
-	ID     int64    `json:"id"`
-	Name   string   `json:"name"`
-	Email  string   `json:"email"`
-	Alias  string   `json:"alias"`
-	Plan   string   `json:"plan"`
-	Pool   int64    `json:"pool"`
-	Owner  string   `json:"owner"`
-	Seen   int64    `json:"seen_at"`
-	Device []string `json:"devices"`
-	key    string
-}
-
-// accounts returns the accounts that were signed in on a visible device.
-func (s *Server) accounts(ctx context.Context, v *Viewer) ([]*account, error) {
-	cond, args := v.visible()
-	rows, err := s.db.QueryContext(ctx, `SELECT a.id,a.email,a.alias,a.plan,a.pool_id,a.seen_at,a.key,o.username,d.name FROM accounts a
-	 JOIN device_accounts x ON x.account_id=a.id JOIN devices d ON d.id=x.device_id JOIN users o ON o.id=d.user_id
-	 WHERE `+cond+` ORDER BY a.id,d.id`, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []*account
-	for rows.Next() {
-		a, dev := new(account), ""
-		if err := rows.Scan(&a.ID, &a.Email, &a.Alias, &a.Plan, &a.Pool, &a.Seen, &a.key, &a.Owner, &dev); err != nil {
-			return nil, err
-		}
-		if n := len(out); n == 0 || out[n-1].ID != a.ID {
-			out = append(out, a)
-		}
-		last := out[len(out)-1]
-		last.Device = append(last.Device, dev)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	same := map[string]int{}
-	for _, a := range out {
-		same[a.Email]++
-	}
-	for _, a := range out {
-		switch {
-		case a.Alias != "":
-			a.Name = a.Alias
-		case same[a.Email] > 1: // two addresses may look the same once masked
-			a.Name = a.Email + " #" + a.key[:min(4, len(a.key))]
-		default:
-			a.Name = a.Email
-		}
-	}
-	return out, nil
 }

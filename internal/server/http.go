@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -15,6 +16,7 @@ import (
 	"net/http"
 	"net/netip"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -77,8 +79,9 @@ func (s *Server) wrap(h handler) http.HandlerFunc {
 	}
 }
 
-// view runs a handler for the signed-in user. Administrators can narrow what they
-// see to one group, or look at the panel as a sub-user sees it (read only).
+// view runs a handler for the signed-in user. Everyone can narrow what they see to one user,
+// administrators also to one group. They can look at the panel as a sub-user sees it as well,
+// but not change anything then.
 func (s *Server) view(h viewHandler) http.HandlerFunc {
 	return s.wrap(func(w http.ResponseWriter, r *http.Request) error {
 		w.Header().Set("X-Panel", panelTag())
@@ -96,8 +99,9 @@ func (s *Server) view(h viewHandler) http.HandlerFunc {
 			}
 			v.preview = true
 		} else if v.Admin {
-			v.filter, _ = strconv.ParseInt(r.URL.Query().Get("group"), 10, 64)
+			v.group, _ = strconv.ParseInt(r.URL.Query().Get("group"), 10, 64)
 		}
+		v.user, _ = strconv.ParseInt(r.URL.Query().Get("user"), 10, 64)
 		return h(w, r, v)
 	})
 }
@@ -111,14 +115,23 @@ func (s *Server) admin(h viewHandler) http.HandlerFunc {
 	})
 }
 
+// me tells the panel what to offer.
 func (s *Server) me(w http.ResponseWriter, r *http.Request, v *Viewer) error {
-	out := map[string]any{"user": v, "version": api.Version}
+	g, err := s.sight(r.Context(), v)
+	if err != nil {
+		return err
+	}
+	users := []choice{} // that the pages can be narrowed to
+	for id, name := range g.users(each...) {
+		users = append(users, choice{id, name})
+	}
+	slices.SortFunc(users, func(a, b choice) int { return cmp.Compare(a.ID, b.ID) })
+	out := map[string]any{"version": api.Version, "user": map[string]any{"id": v.ID, "username": v.Name, "admin": v.Admin}, "users": users, "dims": v.dims(),
+		"can": rights{v.may(rights{Usage: true}), v.may(rights{Quota: true}), v.may(rights{Accounts: true}), v.may(rights{Devices: true})}}
 	if v.Admin {
-		gs, err := s.groups(r.Context())
-		if err != nil {
+		if out["groups"], err = s.groups(r.Context()); err != nil {
 			return err
 		}
-		out["groups"] = gs
 	}
 	return reply(w, out)
 }
