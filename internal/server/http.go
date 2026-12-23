@@ -104,16 +104,27 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request, v *Viewer) error {
 
 func (s *Server) Handler() http.Handler {
 	m := http.NewServeMux()
+	// For devices. A public proxy only needs to pass on these.
+	m.HandleFunc("POST /v1/enroll", s.wrap(s.enroll))
+	m.HandleFunc("POST /v1/ingest", s.wrap(s.ingest))
+	m.HandleFunc("POST /v1/leave", s.wrap(s.leave))
+	// For the panel.
 	m.HandleFunc("POST /api/login", s.wrap(s.login))
 	m.HandleFunc("POST /api/logout", s.wrap(s.logout))
 	m.HandleFunc("POST /api/link", s.wrap(s.link))
 	m.HandleFunc("POST /api/password", s.view(s.changePassword))
 	m.HandleFunc("GET /api/me", s.view(s.me))
+	m.HandleFunc("GET /api/usage", s.view(s.usage))
+	m.HandleFunc("GET /api/devices", s.view(s.devices))
+	m.HandleFunc("GET /api/accounts", s.view(s.accountList))
 	for route, h := range map[string]viewHandler{
 		"GET /api/admin/users": s.listUsers, "POST /api/admin/users": s.saveUser, "PUT /api/admin/users/{id}": s.saveUser, "DELETE /api/admin/users/{id}": s.deleteUser,
-		"POST /api/admin/users/{id}/link": s.userLink,
-		"POST /api/admin/groups":          s.saveGroup, "PUT /api/admin/groups/{id}": s.saveGroup, "DELETE /api/admin/groups/{id}": s.deleteGroup,
-		"PUT /api/admin/prices": s.savePrice, "POST /api/admin/prices/refresh": s.refreshNow,
+		"POST /api/admin/users/{id}/link": s.userLink, "POST /api/admin/users/{id}/deploy": s.deployCode, "DELETE /api/admin/users/{id}/deploy": s.revokeCode,
+		"POST /api/admin/deploy": s.deployCode,
+		"POST /api/admin/groups": s.saveGroup, "PUT /api/admin/groups/{id}": s.saveGroup, "DELETE /api/admin/groups/{id}": s.deleteGroup,
+		"PUT /api/admin/devices/{id}": s.saveDevice, "DELETE /api/admin/devices/{id}": s.deleteDevice,
+		"PUT /api/admin/accounts/{id}": s.saveAccount,
+		"PUT /api/admin/prices":        s.savePrice, "POST /api/admin/prices/refresh": s.refreshNow,
 	} {
 		m.HandleFunc(route, s.admin(h))
 	}

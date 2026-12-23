@@ -2,12 +2,158 @@ package server
 
 import (
 	"database/sql"
+	"fmt"
 	"io"
 	"log"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"agy-meter/internal/api"
 )
+
+type split struct {
+	Name, Account, Device, App string
+	Calls, Input               int64
+	Parts                      []split
+}
+
+func (w *world) usage(b *browser, query string) (rows map[string]split, total int64) {
+	w.t.Helper()
+	var u struct {
+		Total sum
+		Rows  []split
+	}
+	b.ok("GET", "/api/usage?"+query, "", &u)
+	rows = map[string]split{}
+	for _, r := range u.Rows {
+		rows[r.Name] = r
+	}
+	return rows, u.Total.Input
+}
+
+func (r split) parts() string {
+	var out []string
+	for _, p := range r.Parts {
+		out = append(out, fmt.Sprintf("%s|%s|%s=%d", p.Account, p.Device, p.App, p.Input))
+	}
+	slices.Sort(out)
+	return strings.Join(out, " ")
+}
+
+// One account on one device, used in different programs.
+func TestUsageByProgram(t *testing.T) {
+	w := newWorld(t)
+	pc, vps := w.device(0, "pc"), w.device(0, "vps")
+	n := 0
+	call := func(app string, in int64) api.Call {
+		n++
+		c := w.call(n, "main", "gemini-4-neon", in, 0)
+		c.App = app
+		return c
+	}
+	pc.send(api.Report{Accounts: []api.Account{acct("main", true)}, Usage: []api.Call{call("cli", 1), call("app", 20), call("t3", 300), call("t3", 4000), call("something new", 50000)}})
+	vps.send(api.Report{Accounts: []api.Account{acct("main", true)}, Usage: []api.Call{call("t3", 600000)}})
+
+	rows, total := w.usage(w.admn, "by=app")
+	if len(rows) != 4 || rows["终端"].Input != 1 || rows["App / IDE"].Input != 20 || rows["T3 Code"].Input != 604300 || rows["未区分"].Input != 50000 || total != 654321 {
+		t.Errorf("%+v %d", rows, total)
+	}
+	if got := rows["T3 Code"].parts(); got != "m***n@gmail.com|pc|=4300 m***n@gmail.com|vps|=600000" {
+		t.Error(got)
+	}
+	rows, _ = w.usage(w.admn, "by=account")
+	if got := rows["m***n@gmail.com"].parts(); got != "|pc|App / IDE=20 |pc|T3 Code=4300 |pc|未区分=50000 |pc|终端=1 |vps|T3 Code=600000" {
+		t.Error(got)
+	}
+	rows, _ = w.usage(w.admn, "by=device")
+	if got := rows["pc"].parts(); got != "m***n@gmail.com||App / IDE=20 m***n@gmail.com||T3 Code=4300 m***n@gmail.com||未区分=50000 m***n@gmail.com||终端=1" {
+		t.Error(got)
+	}
+
+	// The split must not tell what somebody may not see.
+	for perms, want := range map[string]string{
+		`"see_accounts":false,"see_devices":false`: "",
+		`"see_accounts":false,"see_devices":true`:  "|pc|=4300 |vps|=600000",
+		`"see_accounts":true,"see_devices":false`:  "", // the account is the same everywhere
+	} {
+		b, _ := w.sub("eve"+fmt.Sprint(len(perms)+len(want)), `,"scope":"all",`+perms)
+		rows, total := w.usage(b, "by=app")
+		if got := rows["T3 Code"].parts(); perms == `"see_accounts":true,"see_devices":false` {
+			if got != "m***n@gmail.com||=604300" {
+				t.Errorf("%s: %q", perms, got)
+			}
+		} else if got != want || total != 654321 {
+			t.Errorf("%s: %q, want %q", perms, got, want)
+		}
+	}
+}
+
+// Clients up to 0.2.0 did not say which program made a call. After the update they send
+// what is still on the device once more.
+func TestHistoryIsSortedByProgram(t *testing.T) {
+	w := newWorld(t)
+	d, other := w.device(0, "pc"), w.device(0, "copy")
+	var old []api.Call
+	for i := range 6 {
+		c := w.call(i+1, "main", "gemini-4-neon", int64(100+i), 7) // all in one slot
+		if i == 4 {
+			c.Acct = "" // from before the first sign-in
+		}
+		if i == 5 {
+			c.Input = 150_000 // priced differently
+		}
+		old = append(old, c)
+	}
+	d.send(api.Report{Accounts: []api.Account{acct("main", true)}, Usage: old})
+	sum := func(query string) string {
+		rows, total := w.usage(w.admn, query)
+		var out []string
+		for name, r := range rows {
+			out = append(out, fmt.Sprintf("%s:%d/%d", name, r.Calls, r.Input))
+		}
+		slices.Sort(out)
+		return fmt.Sprint(total, out)
+	}
+	if got := sum("by=app"); got != "150510 [未区分:6/150510]" {
+		t.Fatal(got)
+	}
+	var ds []deviceView
+	w.admn.ok("GET", "/api/devices", "", &ds)
+	account := ds[0].Accounts[0].ID
+	w.admn.ok("PUT", fmt.Sprintf("/api/admin/devices/%d", ds[0].ID), fmt.Sprintf(`{"unknown":%d}`, account), nil)
+
+	again := slices.Clone(old)
+	for i := range again {
+		again[i].App = []string{"cli", "t3", "t3", "app", "app", "cli"}[i]
+	}
+	other.send(api.Report{Usage: again[:1]}) // has the same conversation, but did not report it
+	if got := sum("by=app"); got != "150510 [未区分:6/150510]" {
+		t.Error("another device moved it:", got)
+	}
+	want := "150510 [App / IDE:2/207 T3 Code:2/203 终端:2/150100]"
+	w.now = w.now.Add(3 * time.Hour)
+	d.send(api.Report{SentAt: w.now.Unix() - 200, Usage: again}) // its clock now seems to be 200 s slow
+	if got := sum("by=app"); got != want {
+		t.Errorf("%s, want %s", got, want)
+	}
+	for range 2 { // an answer may get lost, so that the same report comes again
+		d.send(api.Report{Usage: again})
+	}
+	if got := sum("by=app"); got != want {
+		t.Error("sending it again changed something:", got)
+	}
+	if got := sum("by=account"); got != "150510 [m***n@gmail.com:6/150510]" {
+		t.Error("the account given by hand is lost:", got)
+	}
+	var rows, zero int
+	w.s.db.QueryRow(`SELECT count(*), sum(calls=0) FROM usage`).Scan(&rows, &zero)
+	if rows != 4 || zero != 0 {
+		t.Errorf("%d rows, %d of them empty", rows, zero)
+	}
+}
 
 func TestDatabaseOfTheFirstVersions(t *testing.T) {
 	dir := t.TempDir()
@@ -47,5 +193,52 @@ PRAGMA user_version = 1;`); err != nil {
 			t.Error(version, rows, input, thinking, app, seen, fk)
 		}
 		s.Close()
+	}
+}
+
+func TestCustomDates(t *testing.T) {
+	w := newWorld(t) // 20:00 in Shanghai
+	d := w.device(0, "pc")
+	at := func(n int, day string, in int64) api.Call {
+		c := w.call(n, "main", "gemini-4-neon", in, 0)
+		x, _ := time.ParseInLocation("2006-01-02 15:04", day, time.FixedZone("", 8*3600))
+		c.TS = x.Unix()
+		return c
+	}
+	d.send(api.Report{Accounts: []api.Account{acct("main", true)}, Usage: []api.Call{
+		at(1, "2024-02-28 23:59", 1), at(2, "2024-02-29 00:01", 20), at(3, "2024-03-01 23:59", 300), at(4, "2024-03-02 00:00", 4000), at(5, "2026-12-23 08:00", 50000)}})
+	var u struct {
+		From, To, First, Today string
+		Total                  sum
+		Daily                  []dayRow
+	}
+	for q, want := range map[string]string{
+		"from=2024-02-29&to=2024-03-01": "2024-02-29 2024-03-01 320 2",
+		"from=2024-02-29&to=2024-02-29": "2024-02-29 2024-02-29 20 1",
+		"from=2024-02-01&to=2026-12-31": "2024-02-01 2026-12-31 54321 1057", // the days to come stay out of the chart
+		"days=1":                        "2026-12-23 2026-12-23 50000 7",
+		"days=30":                       "2026-11-24 2026-12-23 50000 30",
+		"days=0":                        "2026-12-17 2026-12-23 50000 7",
+	} {
+		w.admn.ok("GET", "/api/usage?"+q, "", &u)
+		if got := fmt.Sprint(u.From, " ", u.To, " ", u.Total.Input, " ", len(u.Daily)); got != want {
+			t.Errorf("%s: %s, want %s", q, got, want)
+		}
+		var sum int64
+		for _, d := range u.Daily {
+			sum += d.Tokens["gemini-4-neon"]
+		}
+		if sum != u.Total.Input || u.First != "2024-02-28" || u.Today != "2026-12-23" {
+			t.Errorf("%s: %d in the chart, %+v", q, sum, u)
+		}
+	}
+	for _, q := range []string{"from=2024-03-01&to=2024-02-01", "from=2024-03-01", "from=x&to=y", "from=1999-01-01&to=2026-01-01"} {
+		if code, _ := w.admn.do("GET", "/api/usage?"+q, ""); code != 400 {
+			t.Errorf("%s: %d", q, code)
+		}
+	}
+	eve, _ := w.sub("eve", "") // has no device, so nothing about others may show
+	if eve.ok("GET", "/api/usage", "", &u); u.First != "2026-12-23" || u.Total.Input != 0 {
+		t.Errorf("%+v", u)
 	}
 }
