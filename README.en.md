@@ -1,0 +1,133 @@
+# agy-meter
+
+[中文](README.md) | English
+
+agy-meter answers a simple question: where did my Antigravity quota go, and how much of it is left?
+
+On its own, agy only tells you about the device in front of you and the account you are signed in to. If you work on several devices, switch between Google accounts, or share one quota with your family, it is hard to see the whole picture. agy-meter brings it together. A small client runs on each device. It starts along with agy, reads from the local conversation records how many tokens every model call used, and sends those numbers to a server of your own, together with what is left of the account's quota. A web panel then shows usage by model, account and device, and how much of a shared family quota each account has used.
+
+![The quota page: a family shares one quota, with the usage of each account below it (sample data)](docs/panel.png)
+
+Only statistics are collected. Conversations, code, file paths and project names never leave your device, email addresses are masked before they are sent, and sign-in credentials are never read at all.
+
+The panel and the messages on the command line are in Chinese. This document gives the Chinese labels next to their meaning, so that you can find your way around.
+
+## Installing the server
+
+The server is a single file for linux x64 that already contains the web panel and the clients for every system. Download `agy-meter-server` from [Releases](../../releases), copy it to your server and run it:
+
+```bash
+chmod +x agy-meter-server
+./agy-meter-server
+```
+
+The first time it starts, it prints a link. Open the link in a browser to create the administrator. Data is kept in the `data` folder of the current directory and survives restarts.
+
+By default the server listens on `127.0.0.1:8787` only, so nothing outside the machine can reach it. To let other devices connect, put a reverse proxy with HTTPS in front of it; the repository has ready-made examples for [Caddy](deploy/Caddyfile) and [nginx](deploy/nginx.conf). Devices only ever use the paths `/v1/`, `/dl/`, `/install.sh` and `/install.ps1`. Everything else belongs to the panel, so you can also expose just those paths to the internet and keep the panel on your private network.
+
+To keep the server running, use the [systemd unit](deploy/agy-meter-server.service) or [Docker](Dockerfile); the commands are at the top of each file. These options can be given as command line flags or as environment variables:
+
+| Flag | Environment variable | Default | Purpose |
+| --- | --- | --- | --- |
+| `-listen` | `AGY_METER_LISTEN` | `127.0.0.1:8787` | Address to listen on |
+| `-data` | `AGY_METER_DATA` | `data` | Data directory |
+| `-public-url` | `AGY_METER_PUBLIC_URL` | the address in your browser | Public address written into the deploy commands |
+| `-trusted-proxies` | `AGY_METER_TRUSTED_PROXIES` | `127.0.0.0/8,::1` | Reverse proxies whose `X-Forwarded-*` headers are trusted |
+| `-allow-http` | `AGY_METER_ALLOW_HTTP=1` | off | Lets devices report over the internet without HTTPS. Passwords and data then travel in clear text, so use it for short tests only |
+
+## Connecting devices
+
+Sign in to the panel, open "设备与账号" (devices and accounts) and click "添加设备" (add device) to get a command. Run it on the device as the system user who normally runs agy; no administrator rights are needed. The installer makes the client start with the system and along with agy, and then reports the usage history found on the device in one go, which usually takes well under half a minute for a few hundred conversations. You can install the client before agy is installed or signed in. It starts counting once agy is in use.
+
+agy in the terminal, the Antigravity desktop app, the IDE, the editor extensions and agy inside T3 Code are all counted. Each of them may be signed in to a different account, and the client tells them apart. If your T3 Code data is not in the default `~/.t3`, set the environment variable `T3CODE_HOME` before installing.
+
+Usage is read straight from the conversation records. To find out who is signed in and how much quota is left, however, the client has to ask an official agy that is recent enough, which means version 1.5.28 or later. Some devices have none: the desktop app does not bring agy with it, and T3 Code stays with the version it once downloaded. In that case the installer asks you what to do. It can update the agy command line version on the device, or install it in the official way if there is none. It can download a separate copy into its own directory, use it only for these questions, and delete it once the device has a recent version of its own. Or it can leave things as they are, so that you update agy yourself and run the install command again. When you install from a script and nobody is there to answer, set the environment variable `AGY_METER_AGY` to `update`, `private` or `later` beforehand.
+
+Devices of other people can report to your server too. Create a sub-user on the page "子用户", click "生成部署命令" (create deploy command) and pass the command on. One command works for several devices. Creating a new one invalidates the old one, while devices that are already connected carry on as before. Every sub-user has a password of their own, and the administrator alone decides what they can see: only their own devices or a whole group, and which of usage, quota, accounts and devices are shown. "预览" (preview) shows you the panel exactly as that person sees it.
+
+## First steps
+
+Once devices are reporting, a few things need your confirmation.
+
+If several accounts belong to one family group, they are looking at the same quota. When the readings of two accounts match, the page "额度" (quota) asks whether they share it. Answer "共用" (shared) to merge them into one quota pool, so that nothing is counted twice.
+
+Next, check the plan of each pool. Pro and free plans are usually recognised; for Ultra you have to choose between 5x and 20x. Pools without a plan are left out of the total on the overview, and so are free plans, because there is no official ratio for them.
+
+Then look at "AI Pro 基准用量" (AI Pro baseline) under "设置" (settings). It says roughly how many US dollars one Pro plan is worth in each window. The panel needs this to work out each account's share, and since Google does not publish the figure, it is up to you. The weekly Gemini window starts at 120 dollars. Windows you leave empty show amounts but no percentages. The value next to it, "推算" (estimate), is worked out from the data collected so far, and it gets better the more of your devices are connected.
+
+Finally, there is the usage from before the installation. Conversation records do not say which account was signed in, so this part is first listed as an unknown account. On the devices page, click "token 未识别" (unattributed tokens) next to the device and choose the account it belongs to.
+
+## Where the numbers come from
+
+The smallest unit is a single model call. For each one, the client reads the input, cache reads, cache writes and output from agy's conversation database; the output includes thinking. Every call carries a unique id assigned by agy, so copying a conversation, or having the same conversation on several devices, does not count anything twice. The server adds the calls up in five-minute slots and does not keep them individually.
+
+"总 token" (total tokens) in the panel is the sum of those four figures. The total that agy shows leaves out cache reads and is therefore smaller. "成本" (cost) applies the official API prices. It is a yardstick for comparison, not what you are charged.
+
+Usage can be viewed by model, account, quota pool, device and app (应用). An app is the terminal, the desktop app and the IDE, the extensions for VS Code and Visual Studio, T3 Code, or any other editor connected through ACP. Point at an account or device with a dotted underline to see how much each app used, even for one account on one device. Usage is kept until you delete the device or the sub-user in the panel, and with custom dates (自定义) you can look at any part of the history.
+
+The overview and the usage page count by calendar day, whereas the quota page only looks at the current quota window, which starts 5 hours or 7 days before the reset time. It is normal for the two to differ. An account's share is its cost within that window divided by the value of the whole quota. If quota has been used but no matching usage was recorded, the difference appears as "未统计" (not recorded). It usually comes from phones, the web, or devices that are not connected yet.
+
+## Model prices
+
+Prices are updated from models.dev once a day, or from LiteLLM if that is unavailable, and right away when a new model without a price turns up. A copy of the official prices is built in, so the server also works offline. In the settings you can choose another price source or enter your own price for a model, which always takes precedence. Price changes only affect later usage and leave the history as it is.
+
+For the quota shares, every model counts at its API price by default. If you find that a model uses up quota faster or slower than its price suggests, give it a quota factor (额度倍数) of its own: 2 counts it at twice its price, and 0 means that it uses no quota. The cost figures are not affected.
+
+agy sometimes records the same model under different ids. `gemini-4-neon-c`, for example, is simply Gemini 4 Neon. Such ids are priced and counted as one model, while the original records are kept. Point at a model name with a dotted underline, or tap it on a phone, to see the usage of each id.
+
+## Quota alerts
+
+Everyone who can see quota, sub-users included, can set up their own alerts on the page "推送" (notifications): below which level to be notified, whether to hear about the reset, and which windows and pools to watch. Telegram, Bark, ntfy, Feishu, DingTalk, WeCom, Slack, Discord and a generic JSON webhook are supported. Within one quota window, each threshold triggers only once. If your Feishu or DingTalk bot checks for a keyword, set it to "额度". For security reasons, sub-users cannot send alerts to private network addresses.
+
+## How often data is updated
+
+Usage reaches the server within seconds of a conversation. The panel refreshes itself once a minute; you can also refresh it by hand or switch this off. While a device is offline, its usage is stored locally and sent later. Quota works a little differently. While agy's terminal interface is open, every change it shows is reported. Otherwise the client runs the official `agy usage`, every 15 minutes while you are working and once an hour when idle. If an account is signed in on several devices, only the latest reading counts, and the devices do not repeat each other's queries.
+
+There is one caveat about these regular queries. The [current official FAQ](https://antigravity.google/docs/faq) allows other tools to call the unmodified agy command line. In November 2026, however, a [forum reply written on Google's behalf](https://discuss.ai.google.dev/t/203369) said that polling the quota automatically is not supported and may trigger abuse detection. The client asks rarely and never sends a prompt. If you would rather not take the risk, switch off "定时查询额度" (query quota regularly) in the settings; the quota is then updated only while the terminal interface is open.
+
+## Privacy
+
+The client reads agy's conversation database and calls two official commands, `agy login --status` and `agy usage`. All it sends to the server is the time, model, token counts and app of each call, the remaining quota of the account, the masked email address, and the name and system of the device. To see for yourself, run `agy-meter scan --json` on a device. It prints exactly what would be reported, without sending it.
+
+## Managing the client on a device
+
+The client is installed in `~/.agy-meter/bin/` and normally needs no attention. When it does, these commands help:
+
+```bash
+agy-meter status      # state, signed-in accounts and recent errors
+agy-meter doctor      # find out why an account or its quota is not recognised
+agy-meter agy         # choose again what to do about an agy that is too old
+agy-meter update      # update to the version offered by the server
+agy-meter uninstall   # send what is left, then remove everything it changed
+```
+
+If an account is not recognised, start with `agy-meter doctor`, which lists the agy programs it found and what each of them answered. The most common reason is an old agy, and `agy-meter agy` lets you choose what to do about it. If nothing helps, you can assign the usage of the device to an account by hand in the panel.
+
+When the server moves to a new address, run the deploy command on the device again, and it carries on with its existing record. To hand a device over to another user, uninstall the client first, install it again with the new user's command, and then delete the old device's data in the panel. Otherwise its history would be counted twice.
+
+## Upgrading, backups and passwords
+
+To upgrade the server, replace the program and restart it; the database is upgraded automatically. The panel then marks the devices that run an older version, and "更新" (update) shows the command to run on them. Backups and password resets are done with the server program itself, and a backup does not require stopping the service:
+
+```bash
+agy-meter-server -data <directory> backup <file>
+agy-meter-server -data <directory> reset-password <username>
+```
+
+## Building from source
+
+```bash
+./build.sh                     # builds the server and all clients into dist/; downloads Go into the project if needed
+. ./env.sh && go test ./...    # unit tests
+go test -tags e2e -v ./e2e     # end-to-end tests; needs agy, takes about 4 minutes
+```
+
+agy's conversation database is undocumented and may change with any update, so it is a good idea to run the end-to-end tests again after agy has been updated. They connect the real agy to a simulated local endpoint and compare the numbers on the server. No sign-in is needed, and no quota is used. The design, the evidence behind it and the test records are in [PLAN.md](PLAN.md), in Chinese.
+
+## Known limits
+
+The figures are slightly too low, because agy makes one extra model call per conversation to give it a title and leaves no record of it. Early versions of Antigravity (the IDE before 2.0 and the command line version before 1.0.4) stored conversations in `.pb` files. Their format was never published, so the history from that time cannot be read. Deleted conversations cannot be recovered either.
+
+The share of the quota that each account has used is an estimate. Google states that quota is deducted according to the cost of the tokens, but not how much one quota is worth.
+
+The Windows client has been installed and has reported from a real device, while updating and uninstalling have only been fully tested in Wine. The macOS client compiles and has a valid signature, but has never been run on a Mac. The programs are not signed with a purchased certificate, so security software on Windows may raise a warning. The desktop app and newer versions of the IDE share one data directory and leave identical records, so their usage can only be shown together. On systems without a usable keyring, the desktop app stores its sign-in where agy cannot read it, and older versions of the IDE do something similar; the account then has to be assigned by hand. T3 Code is supported based on the directory layout of version 0.1.13; if that changes, the client will need an update.
