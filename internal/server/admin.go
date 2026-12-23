@@ -189,3 +189,48 @@ func (s *Server) userLink(w http.ResponseWriter, r *http.Request, v *Viewer) err
 	}
 	return reply(w, map[string]string{"url": s.base(r) + "/#link=" + token})
 }
+
+// savePrice sets the custom price of a model from a date on, or removes all of them.
+func (s *Server) savePrice(w http.ResponseWriter, r *http.Request, v *Viewer) error {
+	in := struct {
+		price
+		Remove bool `json:"remove"`
+	}{}
+	if err := decode(r, &in); err != nil {
+		return err
+	}
+	in.Model, in.Source = slug(in.Model), "custom"
+	if in.Model == "" {
+		return bad("缺少模型")
+	}
+	for _, x := range []float64{in.Input, in.CacheRead, in.CacheWrite, in.Output} {
+		if !(x >= 0 && x <= 1e5) {
+			return bad("单价需要是不小于 0 的数字")
+		}
+	}
+	if in.Over != 0 && !slices.Contains(tierFloor[:], in.Over) {
+		return bad("提示长度分级只支持 100000、200000 和 272000")
+	}
+	err := s.tx(r.Context(), func(tx *sql.Tx) error {
+		if in.Remove {
+			_, err := tx.Exec(`DELETE FROM prices WHERE model=? AND source='custom'`, in.Model)
+			return err
+		}
+		return putPrice(tx, in.price)
+	})
+	if err != nil {
+		return err
+	}
+	if err := s.prices.reload(s.db); err != nil {
+		return err
+	}
+	return done(w)
+}
+
+func (s *Server) refreshNow(w http.ResponseWriter, r *http.Request, v *Viewer) error {
+	st, err := s.refreshPrices(r.Context())
+	if err != nil {
+		return bad("更新失败，继续使用现有价格：%v", err)
+	}
+	return reply(w, st)
+}

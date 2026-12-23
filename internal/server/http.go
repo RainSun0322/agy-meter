@@ -113,6 +113,7 @@ func (s *Server) Handler() http.Handler {
 		"GET /api/admin/users": s.listUsers, "POST /api/admin/users": s.saveUser, "PUT /api/admin/users/{id}": s.saveUser, "DELETE /api/admin/users/{id}": s.deleteUser,
 		"POST /api/admin/users/{id}/link": s.userLink,
 		"POST /api/admin/groups":          s.saveGroup, "PUT /api/admin/groups/{id}": s.saveGroup, "DELETE /api/admin/groups/{id}": s.deleteGroup,
+		"PUT /api/admin/prices": s.savePrice, "POST /api/admin/prices/refresh": s.refreshNow,
 	} {
 		m.HandleFunc(route, s.admin(h))
 	}

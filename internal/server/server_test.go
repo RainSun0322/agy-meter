@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -76,6 +77,74 @@ func (b *browser) ok(method, path, body string, out any) {
 		reflect.ValueOf(out).Elem().SetZero() // decoding into a used slice keeps old members
 		if err := json.Unmarshal([]byte(text), out); err != nil {
 			b.w.t.Fatalf("%s: %v in %s", path, err, text)
+		}
+	}
+}
+
+func TestCanonicalNames(t *testing.T) {
+	for _, c := range [][4]string{
+		{"gemini-4-neon", "Gemini 4 Neon (High)", "gemini-4-neon", "Gemini 4 Neon"},
+		{"gemini-4-neon-xhigh", "", "gemini-4-neon", "gemini-4-neon"},
+		{"claude-opus-5-5", "Claude Opus 5.5 (Thinking)", "claude-opus-5-5", "Claude Opus 5.5"},
+		{"claude-opus-5.5@20260901", "Claude Opus 5.5", "claude-opus-5-5", "Claude Opus 5.5"},
+		{"claude-haiku-4-5-20251001", "", "claude-haiku-4-5", "claude-haiku-4-5"},
+		{"gemini-pro-default", "Gemini 3.1 Pro (High)", "gemini-3-1-pro", "Gemini 3.1 Pro"},
+		{"MODEL_PLACEHOLDER_M16", "Gemini 9 Boron (Low)", "gemini-9-boron", "Gemini 9 Boron"},
+		{"chat_20706", "Claude Opus 5.5 (Thinking)", "claude-opus-5-5", "Claude Opus 5.5"},
+		{"grok-5", "Grok 5 (High)", "grok-5", "Grok 5"}, // nobody we know, but the id is as good as the name
+		{"unknown", "", "unknown", "unknown"},
+		{"gemini-3.1-pro-preview", "", "gemini-3-1-pro", "gemini-3-1-pro"},
+		{"gemini-pro-orchestrator-neon", "Orchestrator (Neon)", "gemini-pro-orchestrator-neon", "Orchestrator (Neon)"},
+		{"", "", "unknown", "unknown"},
+	} {
+		if k, n := canonical(c[0], c[1]); k != c[2] || n != c[3] {
+			t.Errorf("canonical(%q, %q) = %q, %q", c[0], c[1], k, n)
+		}
+	}
+}
+
+func TestParseFeeds(t *testing.T) {
+	a, err := parseFeed([]byte(`{"google":{"models":{"gemini-9.1-pro-preview":{"cost":{"input":2,"output":12,"cache_read":0.2,"tiers":[{"input":4,"output":18,"cache_read":0.4,"tier":{"type":"context","size":200000}}]}},"free":{}}},"acme":{"models":{"zzz":{"cost":{"input":1,"output":1}}}}}`))
+	if err != nil || len(a) != 1 || a["gemini-9-1-pro"][0] != (rate{2, .2, 2, 12}) || a["gemini-9-1-pro"][200000] != (rate{4, .4, 4, 18}) {
+		t.Errorf("models.dev: %v %v", a, err)
+	}
+	b, err := parseFeed([]byte(`{"sample_spec":{"x":1},"gemini/gemini-4-neon":{"litellm_provider":"gemini","input_cost_per_token":3e-06,"output_cost_per_token":1.5e-05,"cache_read_input_token_cost":1.5e-07},
+		"claude-opus-5-5":{"litellm_provider":"anthropic","input_cost_per_token":4e-06,"output_cost_per_token":2e-05,"cache_read_input_token_cost":2e-07,"cache_creation_input_token_cost":5e-06},"bedrock/claude-opus-5-5":{"litellm_provider":"bedrock","input_cost_per_token":9}}`))
+	if err != nil || b["gemini-4-neon"][0] != (rate{3, .15, 3, 15}) || b["claude-opus-5-5"][0] != (rate{4, .2, 5, 20}) {
+		t.Errorf("litellm: %v %v", b, err)
+	}
+	for _, x := range []string{``, `[]`, `{}`, `<html>`} {
+		if _, err := parseFeed([]byte(x)); err == nil {
+			t.Errorf("accepted %q", x)
+		}
+	}
+	// Real downloads, when available: every built-in price must agree with at least one.
+	if dir := os.Getenv("FEED_DIR"); dir != "" {
+		var lists []map[string]tiered
+		for _, f := range []string{"modelsdev.json", "litellm.json"} {
+			x, err := os.ReadFile(dir + "/" + f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m, err := parseFeed(x)
+			if err != nil {
+				t.Fatal(f, err)
+			}
+			t.Log(f, len(m), "models")
+			lists = append(lists, m)
+		}
+		for _, p := range builtin {
+			if strings.Contains(p.Model, "orchestrator") {
+				continue
+			}
+			ok := false
+			for _, l := range lists {
+				got := l[p.Model][p.Over]
+				ok = ok || got == p.rate
+			}
+			if !ok {
+				t.Errorf("%s over %d: built in %+v, lists %+v / %+v", p.Model, p.Over, p.rate, lists[0][p.Model], lists[1][p.Model])
+			}
 		}
 	}
 }

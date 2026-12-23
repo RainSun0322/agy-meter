@@ -32,12 +32,18 @@ type Config struct {
 }
 
 type Server struct {
-	cfg   Config
-	db    *sql.DB
-	log   *log.Logger
-	tries *limiter
-	now   func() time.Time
-	write sync.Mutex
+	cfg    Config
+	db     *sql.DB
+	log    *log.Logger
+	prices *priceBook
+	mains  sync.Map // id of a model -> the model it is counted as, where that differs
+	tries  *limiter
+	now    func() time.Time
+	write  sync.Mutex
+
+	feedMu  sync.Mutex
+	feedTry time.Time
+	wakeCh  chan struct{} // asks for a price refresh
 }
 
 // Every statement runs at start, so new tables can simply be added here. Changes to
@@ -117,12 +123,19 @@ func Open(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(8)
-	s := &Server{cfg: cfg, db: db, log: cfg.Log, tries: newLimiter(), now: time.Now}
+	s := &Server{cfg: cfg, db: db, log: cfg.Log, tries: newLimiter(), now: time.Now, wakeCh: make(chan struct{}, 1)}
 	if err := s.migrate(); err != nil {
 		db.Close()
 		return nil, err
 	}
 	os.Chmod(p, 0o600)
+	if s.prices, err = s.loadPrices(); err == nil {
+		err = s.groupModels(context.Background())
+	}
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
 	return s, nil
 }
 
@@ -168,6 +181,7 @@ func (s *Server) migrate() error {
 
 // Run performs periodic work until ctx ends.
 func (s *Server) Run(ctx context.Context) {
+	go s.refreshLoop(ctx)
 	t := time.NewTicker(5 * time.Minute)
 	defer t.Stop()
 	for {
