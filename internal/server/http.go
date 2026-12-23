@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/netip"
@@ -22,6 +23,9 @@ import (
 
 	"agy-meter/internal/api"
 )
+
+//go:embed web
+var webFS embed.FS
 
 //go:embed deploy/install.sh deploy/install.ps1
 var deployFS embed.FS
@@ -156,6 +160,17 @@ func (s *Server) Handler() http.Handler {
 	}
 	m.HandleFunc("/api/", s.wrap(func(http.ResponseWriter, *http.Request) error { return errMissing }))
 	m.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "ok") })
+	files, _ := fs.Sub(webFS, "web")
+	static := http.FileServerFS(files)
+	m.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("ETag", `"`+api.Version+`-`+stamp()+`"`)
+		static.ServeHTTP(w, r)
+	})
 	// Browsers say where a request comes from; other sites must not act for the user.
 	guard := http.NewCrossOriginProtection()
 	h := guard.Handler(m)
@@ -167,6 +182,18 @@ func (s *Server) Handler() http.Handler {
 		h.ServeHTTP(w, r)
 	})
 }
+
+var stamp = sync.OnceValue(func() string {
+	h := sha256.New()
+	fs.WalkDir(webFS, "web", func(p string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			b, _ := webFS.ReadFile(p)
+			h.Write(b)
+		}
+		return nil
+	})
+	return hex.EncodeToString(h.Sum(nil)[:6])
+})
 
 // base is the address under which this server is reached from outside.
 func (s *Server) base(r *http.Request) string {

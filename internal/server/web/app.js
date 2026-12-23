@@ -1,0 +1,631 @@
+import {
+  $, ago, ask, button, card, closeDetails, code, copyable, date, details, detailsOpen, el, fmt, level, link, meter,
+  none, now, pct, seg, select, show, span, sub, table, toast, total, usd,
+} from './ui.js';
+import { daily, paint, slots } from './charts.js';
+
+const FAMILY = { gemini: 'Gemini', '3p': 'Claude/GPT' };
+const WINDOW = { '5h': '5 小时', daily: '每日', weekly: '每周' };
+const PLANS = { '': '未设置', free: '免费', pro: 'AI Pro', ultra5: 'AI Ultra 5x', ultra20: 'AI Ultra 20x', custom: '自定义' };
+const DIMS = { model: '模型', account: '账号', pool: '额度池', device: '设备', app: '应用', group: '分组' };
+const bucketName = (b, gap = ' ') => (FAMILY[b.family] || b.family) + gap + (WINDOW[b.window] || b.window);
+
+/* ---------- state ---------- */
+// "as" is the sub-user an administrator is looking through, "group" the filter in the
+// header. get applies both, so it is only for the pages that show the filter. Without days,
+// usage is shown for the dates from "from" to "to"; "seen" holds the dates shown last.
+const S = { me: null, as: null, days: 7, from: '', to: '', seen: {}, group: 0, by: 'model', user: 0, code: null, os: 'unix', auto: true };
+try { S.auto = localStorage.getItem('auto') !== 'off'; } catch { /* private mode */ }
+const can = () => (S.as || S.me).user;
+const admin = () => !S.as && S.me.user.admin;
+const groupName = id => S.me.groups.find(g => g.id === id)?.name;
+
+async function api(method, path, body) {
+  let r;
+  try {
+    r = await fetch(path, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body && JSON.stringify(body) });
+  } catch { throw new Error('无法连接服务端'); }
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw Object.assign(new Error(j.error || `请求失败（${r.status}）`), { status: r.status });
+  return j;
+}
+function get(path, query = {}) {
+  const q = new URLSearchParams(query);
+  if (S.as) q.set('as', S.as.user.id); else if (S.group) q.set('group', S.group);
+  return api('GET', `${path}?${q}`);
+}
+
+// run makes a change and redraws, which also puts a control back when the change failed.
+async function run(change, done = '已保存') {
+  try { await change(); toast(done); } catch (e) { toast(e.message); }
+  await draw();
+}
+const act = (change, done) => ev => { ev.currentTarget.disabled = true; return run(change, done); };
+async function edit(title, fields, save, options) {
+  if (await ask(title, fields, { ...options, save })) { toast('已保存'); await draw(); }
+}
+async function confirmed(title, text, ok, save) {
+  if (await ask(title, [], { text, ok, danger: true, save })) await draw();
+}
+const settings = values => api('PUT', '/api/admin/settings', values);
+
+/* ---------- overview ---------- */
+let typing = 0;
+function range() {
+  const pick = seg([[1, '今天'], [7, '7 天'], [30, '30 天'], [90, '90 天'], [0, '自定义']], S.days, k => {
+    if (!k && S.days) Object.assign(S, { from: S.seen.from, to: S.seen.to });
+    S.days = k;
+    draw();
+  }, '时间范围');
+  if (S.days) return pick;
+  const apply = (key, input) => {
+    clearTimeout(typing);
+    if (!input.value || !input.validity.valid || input.value === S[key]) return;
+    S[key] = input.value;
+    if (S.from > S.to) S.from = S.to = input.value;
+    draw();
+  };
+  const date = (key, label) => el('input', {
+    type: 'date', value: S[key], min: S.seen.first, max: S.seen.today, 'aria-label': label, onblur: ev => apply(key, ev.target),
+    onchange: ev => { const input = ev.target; clearTimeout(typing); typing = setTimeout(() => apply(key, input), 900); }, // more digits may follow
+  });
+  return [pick, el('div', { class: 'dates' }, date('from', '开始日期'), '至', date('to', '结束日期'))];
+}
+async function getUsage(query) {
+  const u = await get('/api/usage', { ...S.days ? { days: S.days } : { from: S.from, to: S.to }, ...query });
+  S.seen = u;
+  return u;
+}
+const tile = (label, value, ...more) => el('div', { class: 'tile' }, el('div', { class: 'sm mute' }, label), el('div', { class: 'value' }, value), more);
+const state = (text, colour) => el('span', { class: 'state', style: `--c:${colour}` }, text);
+const warning = v => { const l = level(v); return l && state(l[1], l[2]); };
+
+function reset(g) {
+  if (g.assumed) return '已重置';
+  return g.reset_at ? [span(g.reset_at - now()), el('span', { class: 'long' }, '后重置')] : '未开始';
+}
+
+function remaining(v) {
+  const gauge = (b, left, ...more) => tile(bucketName(b), [pct(left), warning(left)], meter(left, bucketName(b)), more);
+  const low = v.pools.filter(p => !p.same_as).flatMap(p => p.gauges.filter(g => level(g.remaining)).map(g => ({ p, g })));
+  low.sort((a, b) => a.g.remaining - b.g.remaining);
+  const tiles = v.pools.length === 1 ? v.pools[0].gauges.map(g => gauge(g, g.remaining, sub(reset(g))))
+    : v.totals.map(t => gauge(t, t.have / t.units, t.usd > 0 && sub(`${usd(t.have_usd)} / ${usd(t.usd)}`)));
+  const to = text => el('a', { href: '#/quota', class: 'sm' }, text);
+  const all = v.pools.length === 1 || v.counted === v.pools.length;
+  return card('剩余额度', !all && to(v.counted ? `${v.counted} / ${v.pools.length} 个额度池` : admin() ? '设置套餐' : '查看'),
+    tiles.length > 0 && el('div', { class: 'tiles' }, tiles), !v.pools.length && none('没有数据'),
+    v.pools.length > 1 && low.length > 0 && el('ul', { class: 'low' }, low.slice(0, 5).map(({ p, g }) =>
+      el('li', {}, warning(g.remaining), el('strong', {}, p.name), bucketName(g), el('strong', {}, pct(g.remaining)), el('span', { class: 'mute' }, reset(g))))));
+}
+
+function kpis(u) {
+  const t = u.total, missing = u.unpriced || [], left = missing.length > 1 ? `不含 ${missing.length} 个模型` : `不含 ${missing[0]}`;
+  return card(null, null, el('div', { class: 'tiles' },
+    tile('成本', usd(t.usd), missing.length > 0 && sub(admin() ? el('a', { href: '#/settings', title: missing.join('、') }, left) : left)),
+    tile('总 token', fmt(total(t))), tile('调用', fmt(t.calls)), tile('输入', fmt(t.input)),
+    tile('缓存读取', fmt(t.cache_read)), tile('缓存写入', fmt(t.cache_write)), tile('输出', fmt(t.output))));
+}
+
+async function overview() {
+  const p = can(), [v, u] = await Promise.all([p.see_quota && get('/api/pools'), p.see_usage && getUsage()]);
+  if (admin() && !S.group && !v.pools.length && !u.rows.length) {
+    return card(null, null, el('div', { class: 'empty' }, none('没有数据'), button('添加设备', addDevice, 'primary')));
+  }
+  return [v && remaining(v), u && [el('div', { class: 'bar' }, range()), kpis(u), daily(u), breakdown(u)]];
+}
+
+/* ---------- usage ---------- */
+const figure = (name, key) => [name, r => r[key] ? fmt(r[key]) : '–', 'num'];
+const FIGURES = [figure('输入', 'input'), figure('缓存读取', 'cache_read'), figure('缓存写入', 'cache_write'), figure('输出', 'output'), figure('调用', 'calls'),
+  ['成本', r => r.unpriced && !r.usd ? '无单价' : usd(r.usd), 'num']];
+const ID = name => ['ID', x => [el('code', {}, x.key), x.name && x.name !== name && sub(x.name)]];
+
+function breakdown(u) {
+  if (!u.rows.length) return null;
+  const slot = slots(Object.keys(u.models)), all = u.rows.reduce((a, r) => a + total(r), 0) || 1, most = total(u.rows[0]) || 1;
+  const colour = r => u.by === 'model' ? `var(--s${slot(r.key)})` : 'var(--pri)';
+  const parts = r => u.by === 'model' ? [ID(r.name)]
+    : [['账号', 'account'], ['设备', 'device'], ['应用', 'app']].filter(([, k]) => r.parts.some(p => p[k])).map(([name, k]) => [name, p => p[k]]);
+  return card(null, null, table(u.rows, [
+    [DIMS[u.by], r => [
+      u.by === 'model' && el('i', { class: 'key', style: `background:${colour(r)}` }),
+      r.parts ? details(r.name, () => table(r.parts, [...parts(r), ...FIGURES])) : r.name,
+      el('div', { class: 'share' }, el('i', { style: `width:${total(r) / most * 100}%;background:${colour(r)}` }))]],
+    ['占比', r => pct(total(r) / all), 'num'], ...FIGURES]));
+}
+
+function csv(u) {
+  const byModel = u.by === 'model', head = [DIMS[u.by], '调用', '输入', '缓存读取', '缓存写入', '输出', '其中思考', '成本（美元）', byModel && 'ID'];
+  const rows = u.rows.map(r => [r.name, r.calls, r.input, r.cache_read, r.cache_write, r.output, r.thinking, r.usd.toFixed(4),
+    byModel && (r.parts || [r]).map(p => p.key).join(' ')]);
+  const quote = v => { // a leading = + - @ would be run as a formula
+    const risky = /^[=+\-@]/.test(v);
+    return risky || /[",\n]/.test(v) ? `"${risky ? "'" : ''}${v.replaceAll('"', '""')}"` : v;
+  };
+  const text = '﻿' + [head, ...rows].map(r => r.filter(x => x !== false).map(x => quote(String(x))).join(',')).join('\r\n');
+  const a = el('a', { href: URL.createObjectURL(new Blob([text], { type: 'text/csv' })), download: `agy-meter-${u.by}-${u.from}-${u.to}.csv` });
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+async function usage() {
+  const p = can(), allowed = {
+    model: true, account: p.see_accounts, pool: p.see_accounts && p.see_quota, device: p.see_devices, app: true, group: p.admin && S.me.groups.length > 1,
+  };
+  const dims = Object.entries(DIMS).filter(([k]) => allowed[k]);
+  if (!allowed[S.by]) S.by = 'model';
+  const u = await getUsage({ by: S.by });
+  return [el('div', { class: 'bar' }, range(), dims.length > 1 && seg(dims, S.by, k => { S.by = k; draw(); }, '统计维度'),
+    u.rows.length > 0 && button('导出 CSV', () => csv(u), 'end')), kpis(u), daily(u), breakdown(u)];
+}
+
+/* ---------- quota ---------- */
+const place = (names, x) => Object.keys(names).indexOf(x) + 1 || 99;
+const inOrder = (a, b) => place(FAMILY, a.family) - place(FAMILY, b.family) || place(WINDOW, a.window) - place(WINDOW, b.window) || a.bucket.localeCompare(b.bucket);
+
+// One block of rows per pool: what is left of each window, then who used how much of it.
+function poolRows(p, buckets) {
+  const at = b => p.gauges.find(g => g.bucket === b.bucket), latest = p.gauges.reduce((a, g) => g.at > (a?.at || 0) ? g : a, null);
+  const cells = make => buckets.map(b => el('td', { 'data-label': bucketName(b, '\n') }, at(b) ? make(at(b)) : '–'));
+  const spent = (g, x) => x > 0 ? [usd(x), g.capacity_usd > 0 && el('span', { class: 'mute' }, ' ', pct(x / g.capacity_usd))] : '–';
+  const people = new Map();
+  for (const g of p.gauges) for (const m of g.members || []) people.set(m.account, { ...m, usd: m.usd + (people.get(m.account)?.usd || 0) });
+  const rows = [...people.values()].filter(m => p.shared || m.usd > 0).sort((a, b) => b.usd - a.usd).map(m =>
+    [people.size > 1 || p.shared ? m.name : '已统计', g => g.members ? spent(g, g.members.find(x => x.account === m.account)?.usd) : '–']);
+  if (people.size && p.gauges.some(g => g.other_usd > g.capacity_usd * .005)) rows.push(['未统计', g => spent(g, g.other_usd)]);
+  const plan = p.plan === 'custom' ? `自定义 ${p.units}x` : p.plan && PLANS[p.plan];
+  return el('tbody', {},
+    el('tr', {}, el('th', { scope: 'row' }, el('strong', {}, p.name),
+      el('div', { class: 'sm mute' }, plan, admin() && [plan && ' · ', link(plan ? '编辑' : '设置套餐', () => editPool(p))]),
+      !people.size && p.accounts?.length > 1 && sub(p.accounts.map(a => a.name).join('、')),
+      latest && sub([`${ago(latest.at)}更新`, latest.device].filter(Boolean).join(' · '))),
+    cells(g => [el('div', { class: 'left' }, el('strong', {}, pct(g.remaining)), warning(g.remaining)), meter(g.remaining, bucketName(g)), sub(reset(g))])),
+    rows.map(([name, cell]) => el('tr', { class: 'part sm' }, el('th', { scope: 'row' }, name), cells(cell))));
+}
+
+function editPool(p) {
+  edit('额度池', [
+    { name: 'name', label: '名称', value: p.name },
+    { name: 'plan', label: '套餐', type: 'select', value: p.plan, options: Object.entries(PLANS) },
+    { name: 'units', label: 'AI Pro 的倍数', type: 'number', value: p.units || 1 },
+  ], v => api('PUT', `/api/admin/pools/${p.id}`, v), { change: (value, field) => field('units').hidden = value('plan') !== 'custom' });
+}
+
+async function quota() {
+  const v = await get('/api/pools'), pool = id => v.pools.find(p => p.id === id)?.name;
+  if (!v.pools.length) return [card('额度', null, none('没有数据'))];
+  const buckets = [...new Map(v.pools.flatMap(p => p.gauges).map(g => [g.bucket, g])).values()].sort(inOrder);
+  const put = (id, body) => () => api('PUT', `/api/admin/pools/${id}`, body);
+  const notice = (text, ...buttons) => el('div', { class: 'card notice' }, el('span', {}, text), el('div', { class: 'acts' }, buttons));
+  return [
+    v.pools.filter(p => p.same_as).map(p => notice(`${p.name} 和 ${pool(p.same_as)} 共用额度？`,
+      el('button', { class: 'btn primary', onclick: act(put(p.id, { into: p.same_as }), '已合并') }, '共用'),
+      el('button', { class: 'btn', onclick: act(put(p.id, { apart: p.same_as })) }, '不共用'))),
+    v.pools.flatMap(p => (p.odd || []).map(a => notice(`${a.name} 与「${p.name}」的额度不一致`,
+      el('button', { class: 'btn', onclick: act(() => api('PUT', `/api/admin/accounts/${a.id}`, { pool: 0 }), '已移出') }, '移出')))),
+    card(null, null, el('table', { class: 'quota', style: `--n:${buckets.length}` },
+      el('thead', {}, el('tr', {}, el('th'), buckets.map(b => el('th', { scope: 'col' }, bucketName(b))))), v.pools.map(p => poolRows(p, buckets)))),
+  ];
+}
+
+/* ---------- devices and accounts ---------- */
+const system = d => `${{ windows: 'Windows', darwin: 'macOS', linux: 'Linux' }[d.os] || d.os} ${d.arch === 'amd64' ? 'x64' : d.arch}`;
+
+function status(d) {
+  if (!d.active) return state('已停用', 'var(--mfg)');
+  if (d.online) return state('在线', 'var(--ok)');
+  return state(d.seen_at ? `离线 ${ago(d.seen_at)}` : '未上报', 'var(--mfg)');
+}
+
+async function devices() {
+  const p = can(), [ds, as] = await Promise.all([p.see_devices && get('/api/devices'), p.see_accounts && get('/api/accounts')]);
+  const size = {};
+  for (const a of as || []) size[a.pool] = (size[a.pool] || 0) + 1;
+  return [
+    ds && card('设备', admin() && button('添加设备', addDevice, 'primary'), ds.length ? table(ds, [
+      ['名称', d => [d.name, sub(system(d))]],
+      ['状态', d => [status(d), d.pending > 0 && sub(`待上报 ${d.pending}`), d.problem && el('div', { class: 'sm err wrap' }, d.problem)]],
+      p.see_accounts && ['账号', d => [d.account || '–', unknown(d)]],
+      admin() && S.me.groups.length > 1 && ['分组', d => groupName(d.group), 'mute'],
+      admin() && ['用户', d => d.owner, 'mute'],
+      ['版本', d => d.outdated && d.active ? [d.version, el('div', { class: 'sm' }, link('更新', () => update(d)))] : d.version, 'mute'],
+      admin() && ['', d => link('管理', () => editDevice(d)), 'num'],
+    ]) : none('没有设备')),
+    as && card('账号', null, as.length ? table(as, [
+      ['名称', a => [a.name, a.alias && sub(a.email)]],
+      ['套餐', a => a.plan || '–', 'mute'],
+      ['额度池', a => size[a.pool] > 1 || a.pool_name !== a.name ? a.pool_name : '–', 'mute'],
+      p.see_devices && ['设备', a => (a.devices || []).join('、'), 'mute wrap'],
+      admin() && ['用户', a => a.owner, 'mute'],
+      admin() && ['', a => link('编辑', () => editAccount(a)), 'num'],
+    ]) : none('没有账号')),
+  ];
+}
+
+function unknown(d) {
+  if (!(d.unknown_tokens > 0)) return null;
+  const text = `${fmt(d.unknown_tokens)} token 未识别`;
+  return el('div', { class: 'sm mute' }, d.accounts?.length ? link(text, () => ask('未识别账号的用量', [
+    { name: 'unknown', label: '归给', type: 'select', options: d.accounts.map(a => [a.id, a.name]) },
+  ], { text: `${d.name}：${fmt(d.unknown_tokens)} token。归给账号后不能撤销。`, ok: '归给此账号', save: v => api('PUT', `/api/admin/devices/${d.id}`, { unknown: +v.unknown }) })
+    .then(v => v && draw())) : text);
+}
+
+const UPDATE = { windows: '& "$HOME\\.agy-meter\\bin\\agy-meter.exe" update', other: '~/.agy-meter/bin/agy-meter update' };
+const update = d => show(`更新 ${d.name}`, el('div', {}, copyable(UPDATE[d.os] || UPDATE.other)));
+
+function commands() {
+  const c = S.code, box = el('div');
+  const fill = () => {
+    const [text, copy] = copyable(c[S.os]);
+    box.replaceChildren(seg([['unix', 'Linux / macOS'], ['windows', 'Windows']], S.os, os => { S.os = os; fill(); }, '系统'),
+      text, el('div', { class: 'opts' }, copy, el('span', { class: 'sm mute' }, `${date(c.expires_at)} 前有效`)));
+  };
+  fill();
+  return box;
+}
+
+async function addDevice() {
+  try { S.code = await api('POST', '/api/admin/deploy'); } catch (e) { return toast(e.message); }
+  show('添加设备', commands(), () => { S.code = null; draw(); });
+}
+
+function editDevice(d) {
+  const path = `/api/admin/devices/${d.id}`;
+  edit(d.name, [
+    { name: 'name', label: '名称', value: d.name },
+    { name: 'group', label: '分组', type: 'select', value: d.own_group ? d.group : 0, options: [[0, `跟随用户 ${d.owner}`], ...S.me.groups.map(g => [g.id, g.name])] },
+    d.accounts?.length > 0 && !d.unknown_tokens && {
+      name: 'unknown', label: '未识别账号的用量归给', type: 'select', value: d.unknown_to || 0, options: [[0, '不指定'], ...d.accounts.map(a => [a.id, a.name])],
+    },
+  ], v => {
+    const changed = v.unknown !== undefined && +v.unknown !== (d.unknown_to || 0);
+    return api('PUT', path, { name: v.name, group: +v.group, ...changed && { unknown: +v.unknown } });
+  }, {
+    extra: d.active
+      ? { text: '停用', kind: 'danger-text', run: () => confirmed('停用设备', `「${d.name}」将停止上报。`, '停用', () => api('DELETE', path)) }
+      : { text: '删除数据', kind: 'danger-text', run: () => confirmed('删除数据', `「${d.name}」的全部统计将被永久删除。`, '删除', () => api('DELETE', path + '?data=1')) },
+  });
+}
+
+async function editAccount(a) {
+  const v = await api('GET', '/api/pools').catch(() => ({ pools: [] }));
+  edit(a.email, [
+    { name: 'alias', label: '别名', value: a.alias, placeholder: a.email },
+    { name: 'pool', label: '额度池', type: 'select', value: a.pool, options: [...v.pools.map(p => [p.id, p.name]), [0, '独立额度']] },
+  ], x => api('PUT', `/api/admin/accounts/${a.id}`, { alias: x.alias, ...+x.pool !== a.pool && { pool: +x.pool } }));
+}
+
+/* ---------- sub-users ---------- */
+const SCOPES = { own: '自己的设备', group: '所属分组', groups: '指定分组', all: '全部' };
+const RIGHTS = { see_usage: '用量', see_quota: '额度', see_accounts: '账号', see_devices: '设备' };
+const PRESETS = {
+  '只看自己': { scope: 'own', see_usage: true, see_quota: true, see_accounts: false, see_devices: true, can_deploy: true },
+  '看整个分组': { scope: 'group', see_usage: true, see_quota: true, see_accounts: true, see_devices: true, can_deploy: true },
+  '只看额度': { scope: 'group', see_usage: false, see_quota: true, see_accounts: false, see_devices: false, can_deploy: false },
+  '仅上报': { scope: 'own', see_usage: false, see_quota: false, see_accounts: false, see_devices: false, can_deploy: true },
+};
+
+async function users() {
+  const us = (await api('GET', '/api/admin/users')).filter(u => !u.admin), u = us.find(x => x.id === S.user) || us[0];
+  const pick = id => { S.user = id; S.code = null; draw(); };
+  return [el('div', { class: 'split' },
+    el('div', {}, us.length > 0 && el('div', { class: 'list' }, us.map(x => el('button', { type: 'button', 'aria-current': String(x === u), onclick: () => pick(x.id) },
+      x.username, sub([groupName(x.group), `${x.devices} 台设备`, !x.active && '已停用'].filter(Boolean).join(' · '))))),
+    el('div', { class: 'acts' }, button('新建子用户', addUser), button('分组', editGroups))),
+    u ? userForm(u) : card(null, null, none('没有子用户')))];
+}
+
+function userForm(u) {
+  const path = `/api/admin/users/${u.id}`, save = body => run(() => api('PUT', path, body));
+  const check = (key, name) => el('label', { class: 'opt' }, el('input', { type: 'checkbox', checked: u[key], onchange: () => save({ [key]: !u[key] }) }), name);
+  const group = (name, ...kids) => el('fieldset', {}, el('legend', {}, name), kids);
+  const preview = async () => {
+    try { S.as = await api('GET', `/api/me?as=${u.id}`); } catch (e) { return toast(e.message); }
+    location.hash = '#/';
+    draw();
+  };
+  const password = async () => {
+    try { show(`${u.username} 的登录链接`, el('div', {}, copyable((await api('POST', path + '/link')).url), sub('72 小时内有效，仅可使用一次')), draw); } catch (e) { toast(e.message); }
+  };
+  const chosen = id => u.scope_groups.includes(id), toggle = id => chosen(id) ? u.scope_groups.filter(x => x !== id) : [...u.scope_groups, id];
+  const login = u.last_login_at ? `${ago(u.last_login_at)}登录` : u.has_password ? '未登录过' : '未设置密码';
+  return el('section', { class: 'card form' },
+    el('header', {}, el('h2', {}, u.username), el('span', { class: 'sm mute' }, login), button('预览', preview, 'end')),
+    group('分组', select(S.me.groups.map(g => [g.id, g.name]), u.group, v => save({ group: +v }), '分组')),
+    group('数据范围', el('div', { class: 'opts' }, Object.entries(SCOPES).map(([k, name]) =>
+      el('label', { class: 'opt' }, el('input', { type: 'radio', name: 'scope', checked: u.scope === k, onchange: () => save({ scope: k }) }), name))),
+    u.scope === 'groups' && el('div', { class: 'opts more-opts' }, S.me.groups.map(g =>
+      el('label', { class: 'opt' }, el('input', { type: 'checkbox', checked: chosen(g.id), onchange: () => save({ scope_groups: toggle(g.id) }) }), g.name)))),
+    group('可见内容', el('div', { class: 'opts' }, Object.entries(RIGHTS).map(([k, name]) => check(k, name)))),
+    group('权限预设', el('div', { class: 'opts' }, Object.entries(PRESETS).map(([name, v]) => button(name, () => save(v), 'small')))),
+    group('部署', el('div', { class: 'opts' }, check('can_deploy', '允许部署'), u.can_deploy && [
+      el('label', { class: 'opt' }, '设备上限', el('input', { type: 'number', min: 0, max: 1000, value: u.device_limit, onchange: ev => save({ device_limit: +ev.target.value }) })),
+      el('span', { class: 'mute' }, `已用 ${u.devices}`)]),
+    u.can_deploy && (S.code?.for === u.id ? commands() : button('生成部署命令', async () => {
+      try { S.code = { ...await api('POST', path + '/deploy'), for: u.id }; } catch (e) { toast(e.message); }
+      draw();
+    }))),
+    group('账号', el('div', { class: 'acts' }, button(u.has_password ? '重设密码' : '生成登录链接', password), button(u.active ? '停用' : '启用', () => save({ active: !u.active })),
+      button('删除', () => confirmed('删除子用户', `「${u.username}」及其全部设备和统计将被永久删除。`, '删除', () => api('DELETE', path)), 'danger-text'))));
+}
+
+async function addUser() {
+  await edit('新建子用户', [
+    { name: 'username', label: '用户名', required: true },
+    { name: 'group', label: '分组', type: 'select', value: S.me.groups.at(-1).id, options: S.me.groups.map(g => [g.id, g.name]) },
+  ], async v => { S.user = (await api('POST', '/api/admin/users', { username: v.username, group: +v.group })).id; S.code = null; }, { ok: '创建' });
+}
+
+function editGroups() {
+  const reload = async () => { S.me = await api('GET', '/api/me'); if (!groupName(S.group)) S.group = 0; };
+  const change = g => edit(g ? g.name : '新建分组', [{ name: 'name', label: '名称', value: g?.name, required: true }], async v => {
+    await api(g ? 'PUT' : 'POST', '/api/admin/groups' + (g ? `/${g.id}` : ''), v);
+    await reload();
+  }, g && { extra: { text: '删除', kind: 'danger-text', run: () => run(async () => { await api('DELETE', `/api/admin/groups/${g.id}`); await reload(); }, '已删除') } });
+  show('分组', el('div', { class: 'list' }, S.me.groups.map(g => el('button', { type: 'button', onclick: () => change(g) }, g.name)), button('新建分组', () => change())));
+}
+
+/* ---------- webhooks ---------- */
+const KINDS = {
+  json: ['通用 JSON', 'https://'],
+  telegram: ['Telegram', 'https://api.telegram.org/bot<令牌>/sendMessage?chat_id=<会话>'],
+  bark: ['Bark', 'https://api.day.app/<key>'],
+  ntfy: ['ntfy', 'https://ntfy.sh/<主题>'],
+  feishu: ['飞书', 'https://open.feishu.cn/open-apis/bot/v2/hook/…'],
+  dingtalk: ['钉钉', 'https://oapi.dingtalk.com/robot/send?access_token=…'],
+  wecom: ['企业微信', 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=…'],
+  slack: ['Slack', 'https://hooks.slack.com/services/…'],
+  discord: ['Discord', 'https://discord.com/api/webhooks/…'],
+};
+const BUCKETS = ['gemini-5h', 'gemini-weekly', '3p-5h', '3p-weekly'].map(b => [b, bucketName({ family: b.split('-')[0], window: b.split('-')[1] })]);
+
+async function push() {
+  const [hs, v] = await Promise.all([api('GET', '/api/webhooks'), api('GET', '/api/pools')]);
+  return [el('div', { class: 'bar' }, el('h2', {}, '额度推送'), button('新建', () => editHook(null, v), 'primary end')),
+    hs.length ? el('div', { class: 'cards' }, hs.map(h => hookCard(h, v))) : card(null, null, none('没有推送'))];
+}
+
+function hookCard(h, v) {
+  const path = `/api/webhooks/${h.id}`, row = (name, ...value) => el('div', { class: 'row' }, el('span', { class: 'mute' }, name), el('span', {}, value));
+  return card(h.name, el('span', { class: 'sm mute' }, KINDS[h.kind]?.[0] || h.kind, !h.active && ' · 已停用'),
+    row('提醒', h.thresholds.map(t => `${t}%`).join('、'), h.on_reset && '、重置后'),
+    row('窗口', h.buckets.length ? h.buckets.map(b => BUCKETS.find(x => x[0] === b)?.[1] || b).join('、') : '全部'),
+    row('额度池', h.pools.length ? h.pools.map(id => v.pools.find(p => p.id === id)?.name || '不可见').join('、') : '全部'),
+    row('地址', h.url),
+    row('上次发送', h.last_at ? [ago(h.last_at), h.last_error && el('div', { class: 'err' }, h.last_error)] : '–'),
+    el('div', { class: 'acts' }, el('button', { class: 'btn', onclick: act(() => api('POST', path + '/test'), '已发送') }, '测试'), button('编辑', () => editHook(h, v)),
+      button('删除', () => confirmed('删除推送', `「${h.name}」将停止发送。`, '删除', () => api('DELETE', path)), 'danger-text')));
+}
+
+function editHook(h, v) {
+  edit(h ? '编辑推送' : '新建推送', [
+    { name: 'name', label: '名称', value: h?.name ?? '额度提醒', required: true },
+    { name: 'kind', label: '类型', type: 'select', value: h?.kind ?? 'json', options: Object.entries(KINDS).map(([k, x]) => [k, x[0]]) },
+    { name: 'url', label: '地址', value: h?.url },
+    { name: 'thresholds', label: '剩余额度低于（%）', value: (h?.thresholds ?? [30, 10]).join(', ') },
+    { name: 'on_reset', label: '重置后通知', type: 'check', value: h?.on_reset ?? true },
+    { name: 'buckets', label: '窗口', type: 'checks', value: h?.buckets ?? [], options: BUCKETS },
+    v.pools.length > 1 && { name: 'pools', label: '额度池', type: 'checks', value: h?.pools ?? [], options: v.pools.map(p => [p.id, p.name]) },
+    h && { name: 'active', label: '启用', type: 'check', value: h.active },
+  ], x => {
+    const thresholds = x.thresholds.split(/[^\d.]+/).filter(Boolean).map(Number);
+    if (!thresholds.length || thresholds.some(isNaN)) throw new Error('请填写百分比，例如 30, 10');
+    return api(h ? 'PUT' : 'POST', '/api/webhooks' + (h ? `/${h.id}` : ''), { ...x, thresholds });
+  }, { change: (value, field) => field('url').querySelector('input').placeholder = KINDS[value('kind')][1] });
+}
+
+/* ---------- settings ---------- */
+const SOURCE = { builtin: '内置', auto: '自动', custom: '自定义' };
+const unit = text => el('span', { class: 'unit' }, text);
+const price = x => x === undefined ? '–' : '$' + +x.toFixed(4);
+const PRICES = [['输入', 'input'], ['缓存读取', 'cache_read'], ['缓存写入', 'cache_write'], ['输出', 'output']];
+
+function baseline(st) {
+  const save = (b, x) => run(() => settings({ pro_base: { ...st.pro_base, [b.bucket]: x } }));
+  return card(['AI Pro 基准用量', unit('USD')], null, table(st.buckets, [
+    ['窗口', b => bucketName(b)],
+    ['基准', b => el('input', {
+      type: 'number', min: 0, step: 'any', value: st.pro_base[b.bucket] || '', placeholder: '未设置', 'aria-label': bucketName(b), onchange: ev => save(b, +ev.target.value),
+    })],
+    ['推算', b => {
+      const e = st.estimates?.[b.bucket];
+      return e ? [usd(e.usd), ' ', link('采用', () => save(b, +e.usd.toFixed(2)))] : '–';
+    }],
+  ]));
+}
+
+function priceName(p) {
+  const { source, from } = p.now || {}, coming = r => r.from > now() && (source !== 'custom' || r.source === 'custom');
+  const other = p.rows.filter(r => r.over ? r.source === source && r.from === from : coming(r));
+  if (!p.ids && !other.length) return p.name;
+  const scope = r => r.over ? `提示超过 ${r.over / 1000}K` : `${new Date(r.from * 1000).toLocaleDateString('zh-CN')} 起`;
+  return details(p.name, () => [
+    p.ids && table(p.ids, [ID(p.name), ['token', x => fmt(x.tokens), 'num'], ['调用', x => fmt(x.calls), 'num'], ['最近使用', x => x.last ? ago(x.last) : '–', 'num']]),
+    other.length > 0 && table(other, [['价格', scope], ...PRICES.map(([name, k]) => [name, r => price(r[k]), 'num'])]),
+  ]);
+}
+
+function prices(st, ps) {
+  const f = st.price_feed_state, used = ps.filter(p => p.used), rest = ps.filter(p => !p.used);
+  const list = rows => table(rows, [
+    ['模型', priceName], ...PRICES.map(([name, k]) => [name, p => price(p.now?.[k]), 'num']),
+    ['额度倍数', p => `${p.factor}x`, 'num'],
+    ['来源', p => p.now ? SOURCE[p.now.source] : el('span', { class: 'err' }, '无单价'), 'mute'],
+    ['', p => link('编辑', () => editPrice(p)), 'num'],
+  ]);
+  return card(['模型单价', unit('USD / 百万 token')], null,
+    used.length ? list(used) : none('没有数据'),
+    rest.length > 0 && el('details', {}, el('summary', {}, `其他模型（${rest.length}）`), list(rest)),
+    el('div', { class: 'opts foot' }, el('button', { class: 'btn', onclick: act(() => api('POST', '/api/admin/prices/refresh'), '已更新') }, '立即更新'),
+      button('来源', () => edit('价格来源', [{ name: 'price_feed', label: '网址', value: st.price_feed, placeholder: '默认（models.dev、LiteLLM）' }], settings)),
+      f.at > 0 && el('span', { class: 'sm mute' }, `${f.source} · ${ago(f.at)}`), f.error && el('span', { class: 'sm err' }, '更新失败')));
+}
+
+function editPrice(p) {
+  const custom = p.rows.some(r => r.source === 'custom'), old = Object.fromEntries(PRICES.map(([, k]) => [k, p.now?.[k] ?? null]));
+  const today = new Date().setHours(0, 0, 0, 0) / 1000;
+  edit(p.name, [
+    ...PRICES.map(([label, name]) => ({ name, label, type: 'number', value: old[name] })),
+    { name: 'since', label: '单价适用于', type: 'select', value: 'all', options: [['all', '全部用量'], ['today', '今天起'], ['date', '指定日期起']] },
+    { name: 'from', label: '日期', type: 'date' },
+    { name: 'factor', label: '额度倍数', type: 'number', value: p.factor },
+  ], async v => {
+    if (v.since === 'date' && !v.from) throw new Error('请选择日期');
+    const from = v.since === 'all' ? 0 : v.since === 'today' ? today : new Date(v.from + 'T00:00').getTime() / 1000;
+    if (v.since !== 'all' || PRICES.some(([, k]) => v[k] !== old[k])) {
+      await api('PUT', '/api/admin/prices', { model: p.model, from, ...Object.fromEntries(PRICES.map(([, k]) => [k, v[k] ?? 0])) });
+    }
+    if ((v.factor ?? 1) !== p.factor) await settings({ quota_factor: { [p.model]: v.factor ?? 1 } });
+  }, {
+    change: (value, field) => field('from').hidden = value('since') !== 'date',
+    extra: custom && { text: '恢复自动', run: () => run(() => api('PUT', '/api/admin/prices', { model: p.model, remove: true }), '已恢复') },
+  });
+}
+
+async function preferences() {
+  const row = (name, ...value) => el('div', { class: 'row' }, el('span', { class: 'mute' }, name), el('span', {}, value));
+  const password = () => edit('修改密码', [
+    { name: 'old', label: '当前密码', type: 'password', required: true },
+    { name: 'new', label: '新密码', type: 'password', required: true, placeholder: '至少 10 个字符' },
+  ], v => api('POST', '/api/password', v));
+  const account = card('账户', null, row('用户名', S.me.user.username), row('密码', link('修改', password)), row('版本', S.me.version));
+  if (!S.me.user.admin) return [account];
+  const [st, ps] = await Promise.all([api('GET', '/api/admin/settings'), api('GET', '/api/admin/prices')]);
+  const zones = [...new Set([st.timezone, ...Intl.supportedValuesOf('timeZone')])].filter(Boolean).map(z => [z, z]);
+  return [baseline(st), prices(st, ps), card('常规', null,
+    row('时区', select([['', `跟随服务器（${st.server_zone}）`], ...zones], st.timezone, v => run(() => settings({ timezone: v })), '时区')),
+    row('定时查询额度', el('input', { type: 'checkbox', checked: st.quota_poll, 'aria-label': '定时查询额度', onchange: () => run(() => settings({ quota_poll: !st.quota_poll })) })),
+    row('访问地址', st.public_url)), account];
+}
+
+/* ---------- signing in ---------- */
+function gate(title, fields, ok, submit) {
+  $('top').hidden = $('preview').hidden = true;
+  const err = el('p', { class: 'err', role: 'alert' }), go = el('button', { class: 'btn primary' }, ok);
+  const inputs = fields.map(f => el('input', {
+    type: f.type || 'text', name: f.name, autocomplete: f.auto, placeholder: f.placeholder, required: true, value: f.value || '',
+  }));
+  $('main').replaceChildren(el('form', { class: 'gate card', onsubmit: async ev => {
+    ev.preventDefault();
+    err.textContent = '';
+    go.disabled = true;
+    try {
+      await submit(Object.fromEntries(inputs.map(i => [i.name, i.value])));
+      await start();
+    } catch (e) { err.textContent = e.message; } finally { go.disabled = false; }
+  } }, el('h1', {}, title), fields.map((f, i) => el('label', {}, el('span', { class: 'lbl' }, f.label), inputs[i])), err, go));
+  inputs[0].focus();
+}
+const signIn = () => gate('agy-meter', [
+  { name: 'username', label: '用户名', auto: 'username' },
+  { name: 'password', label: '密码', type: 'password', auto: 'current-password' },
+], '登录', v => api('POST', '/api/login', v));
+
+async function choosePassword(token) {
+  let who;
+  try { who = await api('POST', '/api/link', { token }); } catch (e) {
+    $('main').replaceChildren(el('div', { class: 'gate card' }, el('h1', {}, '链接不可用'), el('p', {}, e.message), el('a', { href: '#/' }, '登录')));
+    return;
+  }
+  gate(who.choose_name ? '创建管理员' : who.username, [
+    who.choose_name && { name: 'username', label: '用户名', auto: 'username', value: who.username },
+    { name: 'password', label: '密码', type: 'password', auto: 'new-password', placeholder: '至少 10 个字符' },
+    { name: 'again', label: '确认密码', type: 'password', auto: 'new-password' },
+  ].filter(Boolean), '保存并登录', async v => {
+    if (v.password !== v.again) throw new Error('两次输入的密码不一致');
+    await api('POST', '/api/link', { token, username: v.username, password: v.password });
+    location.hash = '#/';
+  });
+}
+
+/* ---------- drawing ---------- */
+const PAGES = {
+  over: { name: '总览', show: p => p.see_usage || p.see_quota, draw: overview, live: true },
+  quota: { name: '额度', show: p => p.see_quota, draw: quota, live: true },
+  usage: { name: '用量', show: p => p.see_usage, draw: usage, live: true },
+  devices: { name: '设备与账号', show: p => p.see_devices || p.see_accounts, draw: devices, live: true },
+  users: { name: '子用户', show: p => p.admin, draw: users },
+  push: { name: '推送', show: p => p.see_quota && !S.as, draw: push },
+  settings: { name: '设置', show: () => !S.as, draw: preferences },
+};
+const visible = () => Object.entries(PAGES).filter(([, p]) => p.show(can()));
+function current() {
+  const key = location.hash.slice(2), pages = visible();
+  return pages.find(p => p[0] === key) || pages[0];
+}
+
+function frame(page) {
+  const groups = admin() && S.me.groups.length > 1 && page?.[1].live;
+  $('top').hidden = false;
+  const tabs = $('tabs');
+  tabs.replaceChildren(...visible().map(([k, p]) => el('a', { href: `#/${k}`, 'aria-current': k === page?.[0] && 'page' }, p.name)));
+  tabs.scrollLeft = (tabs.querySelector('[aria-current]')?.offsetLeft || 0) - tabs.offsetLeft - tabs.clientWidth / 2;
+  $('who').replaceChildren(...[
+    groups && select([[0, '全部分组'], ...S.me.groups.map(g => [g.id, g.name])], S.group, v => { S.group = +v; draw(); }, '分组'),
+    page?.[1].live && el('label', { class: 'opt' }, el('input', { type: 'checkbox', checked: S.auto, onchange: ev => {
+      S.auto = ev.target.checked;
+      try { localStorage.setItem('auto', S.auto ? 'on' : 'off'); } catch { /* private mode */ }
+    } }), '自动刷新'),
+    page?.[1].live && link('刷新', async ev => { const b = ev.currentTarget; b.disabled = true; if (await draw(true)) toast('已刷新'); b.disabled = false; }),
+    el('span', {}, S.me.user.username), link('退出', signOut)].filter(Boolean));
+  $('preview').hidden = !S.as;
+  $('preview').replaceChildren(...S.as ? [el('span', {}, `预览：${S.as.user.username}`), button('退出预览', () => { S.as = null; location.hash = '#/users'; draw(); })] : []);
+}
+
+// draw loads the current page. A quiet one, for the same page, does not dim it meanwhile and
+// leaves everything as it was if that fails. It returns whether there is something new.
+let turn = 0, drawn = 0;
+async function draw(quiet) {
+  if (!S.me) return false;
+  const page = current(), mine = ++turn, main = $('main');
+  if (!quiet) frame(page);
+  if (!page) return main.replaceChildren(card(null, null, none('没有可查看的内容')));
+  if (!quiet) main.classList.add('stale'); // the previous numbers stay readable while new ones load
+  let kids;
+  try { kids = await page[1].draw(); } catch (e) {
+    if (e.status === 401) { S.me = S.as = null; return signIn(); }
+    drawn = Date.now();
+    if (quiet) { toast(e.message); return false; }
+    kids = [card(null, null, el('p', { class: 'err' }, e.message))];
+  }
+  if (mine !== turn) return false;
+  drawn = Date.now();
+  closeDetails();
+  const same = main.dataset.page === page[0], y = scrollY, open = same && main.querySelector('details[open]');
+  const was = same && main.contains(document.activeElement) && document.activeElement;
+  main.classList.remove('stale');
+  main.replaceChildren(...[kids].flat(Infinity).filter(Boolean));
+  paint(main);
+  main.dataset.page = page[0];
+  if (open) main.querySelector('details')?.setAttribute('open', '');
+  const id = e => [e.tagName, e.textContent, e.getAttribute('aria-label'), e.type].join('|');
+  if (was) [...main.querySelectorAll(was.tagName)].find(e => id(e) === id(was))?.focus({ preventScroll: true });
+  scrollTo(0, same ? y : 0);
+  return true;
+}
+
+async function start() {
+  const token = location.hash.match(/^#link=(.+)$/)?.[1];
+  if (token) return choosePassword(token);
+  try { S.me = await api('GET', '/api/me'); } catch (e) {
+    return e.status === 401 ? signIn() : $('main').replaceChildren(card(null, null, el('p', { class: 'err' }, e.message)));
+  }
+  await draw();
+}
+async function signOut() {
+  try { await api('POST', '/api/logout'); } catch { /* signed out either way */ }
+  S.me = S.as = null;
+  location.hash = '#/';
+  signIn();
+}
+
+addEventListener('hashchange', () => S.me && !location.hash.startsWith('#link=') ? draw() : start());
+function refresh() {
+  const busy = document.hidden || $('dialog').open || detailsOpen() || document.querySelector('.tip:not([hidden]), .dates :focus');
+  if (S.me && S.auto && !busy && Date.now() - drawn >= 60000 && current()?.[1].live) draw(true);
+}
+setInterval(refresh, 5000);
+document.addEventListener('visibilitychange', refresh);
+start();
