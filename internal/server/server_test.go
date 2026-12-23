@@ -13,6 +13,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"reflect"
 	"strings"
 	"testing"
@@ -1334,4 +1335,61 @@ func TestSignIn(t *testing.T) {
 		t.Error("a link worked twice")
 	}
 	b.ok("POST", "/api/login", `{"username":"boss","password":"after the reset"}`, nil)
+}
+
+func TestProxyAndCrossSite(t *testing.T) {
+	w := newWorld(t)
+	req := httptest.NewRequest("GET", "/", nil)
+	ip := func(remote, xff string) string {
+		req.RemoteAddr = remote
+		req.Header.Set("X-Forwarded-For", xff)
+		return w.s.clientIP(req).String()
+	}
+	if got := ip("127.0.0.1:1", "6.6.6.6, 203.0.113.9"); got != "203.0.113.9" {
+		t.Error("behind the proxy:", got)
+	}
+	if got := ip("198.51.100.1:1", "203.0.113.9"); got != "198.51.100.1" {
+		t.Error("header from a stranger was believed:", got)
+	}
+	r, _ := http.NewRequest("POST", w.url+"/api/logout", nil)
+	r.Header.Set("Sec-Fetch-Site", "cross-site")
+	if res, _ := w.admn.c.Do(r); res.StatusCode != 403 {
+		t.Error("cross-site request:", res.Status)
+	}
+	w.admn.ok("GET", "/api/me", "", nil)
+	r, _ = http.NewRequest("GET", w.url+"/install.sh", nil)
+	r.Header.Set("X-Forwarded-Proto", "https")
+	r.Header.Set("X-Forwarded-Host", "meter.example.com")
+	res, _ := http.DefaultClient.Do(r)
+	b, _ := io.ReadAll(res.Body)
+	if !strings.Contains(string(b), "server='https://meter.example.com'") {
+		t.Errorf("%s", b)
+	}
+	if sh, err := exec.LookPath("sh"); err == nil {
+		c := exec.Command(sh, "-n")
+		c.Stdin = bytes.NewReader(b)
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Errorf("install.sh: %s", out)
+		}
+	}
+	// Only a server that was started for a trial tells its devices to accept clear text.
+	for _, on := range []bool{false, true} {
+		w.s.cfg.AllowHTTP = on
+		for _, name := range []string{"/install.sh", "/install.ps1"} {
+			res, err := http.Get(w.url + name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, _ := io.ReadAll(res.Body)
+			res.Body.Close()
+			if strings.Contains(string(b), "--allow-http") != on {
+				t.Errorf("%s with AllowHTTP=%v: %s", name, on, b)
+			}
+		}
+	}
+	r, _ = http.NewRequest("GET", w.url+"/install.sh", nil)
+	r.Header.Set("X-Forwarded-Host", "x';rm -rf ~;'")
+	if res, _ := http.DefaultClient.Do(r); res.StatusCode != 400 {
+		t.Error("shell injection through the host name:", res.Status)
+	}
 }

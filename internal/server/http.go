@@ -1,19 +1,35 @@
 package server
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
+	"path"
 	"strconv"
 	"strings"
+	"sync"
+	"text/template"
 	"time"
 
 	"agy-meter/internal/api"
 )
+
+//go:embed deploy/install.sh deploy/install.ps1
+var deployFS embed.FS
+
+// clientFS holds gzipped client programs, put there by build.sh.
+//
+//go:embed clients
+var clientFS embed.FS
 
 func reply(w http.ResponseWriter, v any) error {
 	b, err := json.Marshal(v)
@@ -108,6 +124,9 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("POST /v1/enroll", s.wrap(s.enroll))
 	m.HandleFunc("POST /v1/ingest", s.wrap(s.ingest))
 	m.HandleFunc("POST /v1/leave", s.wrap(s.leave))
+	m.HandleFunc("GET /install.sh", s.wrap(s.script("deploy/install.sh", "text/x-shellscript")))
+	m.HandleFunc("GET /install.ps1", s.wrap(s.script("deploy/install.ps1", "text/plain")))
+	m.HandleFunc("GET /dl/{name}", s.wrap(s.clientFile))
 	// For the panel.
 	m.HandleFunc("POST /api/login", s.wrap(s.login))
 	m.HandleFunc("POST /api/logout", s.wrap(s.logout))
@@ -162,6 +181,76 @@ func (s *Server) base(r *http.Request) string {
 		host = h
 	}
 	return scheme + "://" + host
+}
+
+/* ---------- client programs ---------- */
+
+type clientBuilds struct {
+	api.Manifest
+	data map[string][]byte // gzipped, by file name
+}
+
+// builds reads the embedded programs once. Targets are named like linux-amd64.
+var builds = sync.OnceValue(func() (b clientBuilds) {
+	b.Version, b.Files, b.data = api.Version, map[string]api.File{}, map[string][]byte{}
+	es, _ := clientFS.ReadDir("clients")
+	for _, e := range es {
+		name, ok := strings.CutSuffix(e.Name(), ".gz")
+		if !ok {
+			continue
+		}
+		z, _ := clientFS.ReadFile(path.Join("clients", e.Name()))
+		r, err := gzip.NewReader(bytes.NewReader(z))
+		if err != nil {
+			continue
+		}
+		h := sha256.New()
+		n, err := io.Copy(h, r)
+		if err != nil {
+			continue
+		}
+		b.data[name] = z
+		b.Files[strings.TrimSuffix(strings.TrimPrefix(name, "agy-meter-"), ".exe")] = api.File{SHA256: hex.EncodeToString(h.Sum(nil)), Size: n}
+	}
+	return
+})
+
+func (s *Server) clientFile(w http.ResponseWriter, r *http.Request) error {
+	name := r.PathValue("name")
+	if name == "manifest.json" {
+		return reply(w, builds().Manifest)
+	}
+	z, ok := builds().data[name]
+	if !ok {
+		return errMissing
+	}
+	g, err := gzip.NewReader(bytes.NewReader(z))
+	if err != nil {
+		return err
+	}
+	f := builds().Files[strings.TrimSuffix(strings.TrimPrefix(name, "agy-meter-"), ".exe")]
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.FormatInt(f.Size, 10))
+	io.Copy(w, g)
+	return nil
+}
+
+func (s *Server) script(name, ctype string) handler {
+	t := template.Must(template.ParseFS(deployFS, name))
+	return func(w http.ResponseWriter, r *http.Request) error {
+		base := s.base(r)
+		if strings.ContainsAny(base, "'\"`$\\\r\n ") { // it ends up in a script
+			return bad("无法确定服务端地址，请设置 -public-url")
+		}
+		var b bytes.Buffer
+		if err := t.Execute(&b, map[string]any{"Server": base, "Files": builds().Files, "Version": api.Version, "AllowHTTP": s.cfg.AllowHTTP}); err != nil {
+			return err
+		}
+		w.Header().Set("Content-Type", ctype+"; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, err := w.Write(b.Bytes())
+		return err
+	}
 }
 
 // Serve answers requests until ctx ends.
