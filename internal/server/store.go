@@ -118,6 +118,14 @@ func Open(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	// SQLite sorts large results in temporary files. A container may have no place for them,
+	// for example when its file system is read-only; then the data directory has to do.
+	if f, err := os.CreateTemp("", "agy-meter-*"); err == nil {
+		f.Close()
+		os.Remove(f.Name())
+	} else {
+		os.Setenv("SQLITE_TMPDIR", filepath.Dir(p))
+	}
 	u := url.URL{Scheme: "file", Path: filepath.ToSlash(p)}
 	db, err := sql.Open("sqlite", u.String()+"?_txlock=immediate&_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)&_pragma=journal_size_limit(16777216)")
 	if err != nil {

@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -1292,6 +1293,24 @@ func TestQuotaPollingCanBeSwitchedOff(t *testing.T) {
 	w.admn.ok("PUT", "/api/admin/settings", `{"quota_poll":true}`, nil)
 	if _, r := d.send(report); r.NoPoll {
 		t.Errorf("%+v", r)
+	}
+}
+
+// SQLite needs temporary files for large results. A container with a read-only file system has
+// no directory for them.
+func TestNoPlaceForTemporaryFiles(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("SQLITE_TMPDIR", "")
+	t.Setenv("TMPDIR", filepath.Join(dir, "missing"))
+	t.Setenv("TMP", filepath.Join(dir, "missing"))
+	t.Setenv("TEMP", filepath.Join(dir, "missing"))
+	s, err := Open(Config{Data: dir, Log: log.New(io.Discard, "", 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if got := os.Getenv("SQLITE_TMPDIR"); got != dir {
+		t.Errorf("temporary files go to %q", got)
 	}
 }
 
