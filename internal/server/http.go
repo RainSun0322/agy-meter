@@ -118,6 +118,11 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("GET /api/pools", s.view(s.pools))
 	m.HandleFunc("GET /api/devices", s.view(s.devices))
 	m.HandleFunc("GET /api/accounts", s.view(s.accountList))
+	m.HandleFunc("GET /api/webhooks", s.view(s.listWebhooks))
+	m.HandleFunc("POST /api/webhooks", s.view(s.saveWebhook))
+	m.HandleFunc("PUT /api/webhooks/{id}", s.view(s.saveWebhook))
+	m.HandleFunc("DELETE /api/webhooks/{id}", s.view(s.deleteWebhook))
+	m.HandleFunc("POST /api/webhooks/{id}/test", s.view(s.testWebhook))
 	for route, h := range map[string]viewHandler{
 		"GET /api/admin/users": s.listUsers, "POST /api/admin/users": s.saveUser, "PUT /api/admin/users/{id}": s.saveUser, "DELETE /api/admin/users/{id}": s.deleteUser,
 		"POST /api/admin/users/{id}/link": s.userLink, "POST /api/admin/users/{id}/deploy": s.deployCode, "DELETE /api/admin/users/{id}/deploy": s.revokeCode,

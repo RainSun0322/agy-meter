@@ -209,6 +209,9 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request) error {
 			out.QuotaAt[a.Key] = max(in.SentAt, out.QuotaAt[a.Key])
 		}
 	}
+	if len(in.Quota) > 0 {
+		s.hooks.evaluate(r.Context())
+	}
 	return reply(w, out)
 }
 

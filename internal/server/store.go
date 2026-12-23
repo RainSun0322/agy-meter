@@ -38,6 +38,7 @@ type Server struct {
 	prices *priceBook
 	mains  sync.Map // id of a model -> the model it is counted as, where that differs
 	tries  *limiter
+	hooks  *notifier
 	now    func() time.Time
 	write  sync.Mutex
 
@@ -124,6 +125,7 @@ func Open(cfg Config) (*Server, error) {
 	}
 	db.SetMaxOpenConns(8)
 	s := &Server{cfg: cfg, db: db, log: cfg.Log, tries: newLimiter(), now: time.Now, wakeCh: make(chan struct{}, 1)}
+	s.hooks = newNotifier(s)
 	if err := s.migrate(); err != nil {
 		db.Close()
 		return nil, err
@@ -181,6 +183,7 @@ func (s *Server) migrate() error {
 
 // Run performs periodic work until ctx ends.
 func (s *Server) Run(ctx context.Context) {
+	go s.hooks.run(ctx)
 	go s.refreshLoop(ctx)
 	t := time.NewTicker(5 * time.Minute)
 	defer t.Stop()
