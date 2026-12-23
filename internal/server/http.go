@@ -1,0 +1,181 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"strconv"
+	"strings"
+	"time"
+
+	"agy-meter/internal/api"
+)
+
+func reply(w http.ResponseWriter, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, err = w.Write(b)
+	return err
+}
+
+func decode(r *http.Request, v any) error {
+	d := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	if err := d.Decode(v); err != nil {
+		return bad("请求格式错误")
+	}
+	return nil
+}
+
+type handler func(http.ResponseWriter, *http.Request) error
+
+type viewHandler func(http.ResponseWriter, *http.Request, *Viewer) error
+
+func (s *Server) wrap(h handler) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		err := h(w, r)
+		if err == nil {
+			return
+		}
+		var f *fail
+		if !errors.As(err, &f) {
+			if r.Context().Err() == nil {
+				s.log.Printf("%s %s: %v", r.Method, r.URL.Path, err)
+			}
+			f = &fail{http.StatusInternalServerError, "服务端内部错误，详情见日志"}
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(f.status)
+		json.NewEncoder(w).Encode(map[string]string{"error": f.msg})
+	}
+}
+
+// view runs a handler for the signed-in user. Administrators can narrow what they
+// see to one group, or look at the panel as a sub-user sees it (read only).
+func (s *Server) view(h viewHandler) http.HandlerFunc {
+	return s.wrap(func(w http.ResponseWriter, r *http.Request) error {
+		v, err := s.session(r)
+		if err != nil {
+			return err
+		}
+		if as := r.URL.Query().Get("as"); as != "" {
+			if !v.Admin || r.Method != http.MethodGet {
+				return errForbidden
+			}
+			id, _ := strconv.ParseInt(as, 10, 64)
+			if v, err = s.viewer(r.Context(), id); err != nil {
+				return err
+			}
+			v.preview = true
+		} else if v.Admin {
+			v.filter, _ = strconv.ParseInt(r.URL.Query().Get("group"), 10, 64)
+		}
+		return h(w, r, v)
+	})
+}
+
+func (s *Server) admin(h viewHandler) http.HandlerFunc {
+	return s.view(func(w http.ResponseWriter, r *http.Request, v *Viewer) error {
+		if !v.Admin {
+			return errForbidden
+		}
+		return h(w, r, v)
+	})
+}
+
+func (s *Server) me(w http.ResponseWriter, r *http.Request, v *Viewer) error {
+	out := map[string]any{"user": v, "version": api.Version}
+	if v.Admin {
+		gs, err := s.groups(r.Context())
+		if err != nil {
+			return err
+		}
+		out["groups"] = gs
+	}
+	return reply(w, out)
+}
+
+func (s *Server) Handler() http.Handler {
+	m := http.NewServeMux()
+	m.HandleFunc("POST /api/login", s.wrap(s.login))
+	m.HandleFunc("POST /api/logout", s.wrap(s.logout))
+	m.HandleFunc("POST /api/link", s.wrap(s.link))
+	m.HandleFunc("POST /api/password", s.view(s.changePassword))
+	m.HandleFunc("GET /api/me", s.view(s.me))
+	for route, h := range map[string]viewHandler{
+		"GET /api/admin/users": s.listUsers, "POST /api/admin/users": s.saveUser, "PUT /api/admin/users/{id}": s.saveUser, "DELETE /api/admin/users/{id}": s.deleteUser,
+		"POST /api/admin/users/{id}/link": s.userLink,
+		"POST /api/admin/groups":          s.saveGroup, "PUT /api/admin/groups/{id}": s.saveGroup, "DELETE /api/admin/groups/{id}": s.deleteGroup,
+	} {
+		m.HandleFunc(route, s.admin(h))
+	}
+	m.HandleFunc("/api/", s.wrap(func(http.ResponseWriter, *http.Request) error { return errMissing }))
+	m.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "ok") })
+	// Browsers say where a request comes from; other sites must not act for the user.
+	guard := http.NewCrossOriginProtection()
+	h := guard.Handler(m)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hd := w.Header()
+		hd.Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+		hd.Set("X-Content-Type-Options", "nosniff")
+		hd.Set("Referrer-Policy", "no-referrer")
+		h.ServeHTTP(w, r)
+	})
+}
+
+// base is the address under which this server is reached from outside.
+func (s *Server) base(r *http.Request) string {
+	if s.cfg.Public != "" {
+		return strings.TrimRight(s.cfg.Public, "/")
+	}
+	scheme, host := "http", r.Host
+	if s.https(r) {
+		scheme = "https"
+	}
+	if h := r.Header.Get("X-Forwarded-Host"); h != "" && s.viaProxy(r) {
+		host = h
+	}
+	return scheme + "://" + host
+}
+
+// Serve answers requests until ctx ends.
+func (s *Server) Serve(ctx context.Context, l net.Listener) error {
+	srv := &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 2 * time.Minute, IdleTimeout: 2 * time.Minute, ErrorLog: s.log}
+	go s.Run(ctx)
+	go func() {
+		<-ctx.Done()
+		c, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		srv.Shutdown(c)
+	}()
+	if err := srv.Serve(l); !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}
+
+// ParseTrusted reads a comma separated list of addresses and networks.
+func ParseTrusted(s string) (out []netip.Prefix, err error) {
+	for _, x := range strings.Split(s, ",") {
+		if x = strings.TrimSpace(x); x == "" {
+			continue
+		}
+		p, err := netip.ParsePrefix(x)
+		if err != nil {
+			a, err2 := netip.ParseAddr(x)
+			if err2 != nil {
+				return nil, err
+			}
+			p = netip.PrefixFrom(a, a.BitLen())
+		}
+		out = append(out, p.Masked())
+	}
+	return out, nil
+}
