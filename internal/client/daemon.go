@@ -1,0 +1,457 @@
+package client
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"agy-meter/internal/agycli"
+	"agy-meter/internal/agydb"
+	"agy-meter/internal/api"
+)
+
+const (
+	tick          = 2 * time.Second
+	fullScanEvery = time.Minute      // look for new files
+	hotFor        = 10 * time.Minute // keep checking a file this long after a change
+	redecodeEvery = 5 * time.Minute  // decode all rows of an active file again
+	heartbeat     = 5 * time.Minute
+	accountEvery  = 2 * time.Minute // at most, when sessions start
+	quiet         = time.Minute     // after this long, somebody else may be signed in
+	quotaActive   = 15 * time.Minute
+	quotaIdle     = time.Hour
+	quotaMemoryMB = 600 // agy usage was seen to need almost 300 MB
+)
+
+type watched struct {
+	home     *home
+	stamp    string
+	changed  time.Time
+	next     time.Time
+	redecode time.Time
+	forced   time.Time
+}
+
+type Daemon struct {
+	cfg *Config
+	q   *Queue
+	rd  *agydb.Reader
+	log *log.Logger
+	up  uploader
+
+	homes     []*home // the user's own first
+	lastHomes time.Time
+	changed   bool // what `status` shows has to be written again
+	noPoll    bool // the server does not want agy to be asked for the quota
+	files     map[string]*watched
+	dirs      map[string]time.Time
+	lastFull  time.Time
+	problems  map[string]string // by file, reported until the file reads well again
+
+	statusMod  time.Time
+	kickMod    time.Time
+	agyVersion string
+
+	readings map[string]api.Reading // last one queued, by account and bucket
+	quotaAt  map[string]int64       // as known by the server
+	polling  bool
+	pollDone chan pollResult
+
+	syncing  bool
+	syncDone chan syncResult
+}
+
+type pollResult struct {
+	home  *home
+	email string
+	at    time.Time
+	rs    []api.Reading
+	err   error
+}
+
+func newDaemon(cfg *Config, q *Queue, out io.Writer) (*Daemon, error) {
+	d := &Daemon{cfg: cfg, q: q, rd: agydb.NewReader(), log: log.New(out, "", log.LstdFlags), files: map[string]*watched{},
+		dirs: map[string]time.Time{}, problems: map[string]string{}, readings: map[string]api.Reading{}, quotaAt: map[string]int64{},
+		pollDone: make(chan pollResult, 1), syncDone: make(chan syncResult, 1), up: uploader{cfg: cfg}}
+	stamps, err := q.stamps()
+	if err != nil {
+		return nil, err
+	}
+	for p, s := range stamps {
+		d.files[p] = &watched{stamp: s}
+	}
+	d.refreshHomes(time.Now())
+	return d, nil
+}
+
+// Run is the background process. With wait it queues up behind another instance
+// instead of exiting, which is what a service manager needs.
+func Run(ctx context.Context, wait bool) error {
+	cfg, err := LoadConfig()
+	if err != nil {
+		return err
+	}
+	release, ok, err := lock(wait)
+	if err != nil || !ok {
+		return err
+	}
+	defer release()
+	q, err := OpenQueue()
+	if err != nil {
+		return err
+	}
+	defer q.Close()
+	out := io.Writer(os.Stderr)
+	if f, err := openLog(); err == nil {
+		defer f.Close()
+		out = f
+	}
+	d, err := newDaemon(cfg, q, out)
+	if err != nil {
+		return err
+	}
+	d.log.Printf("agy-meter %s 启动，上报到 %s", api.Version, cfg.Server)
+	writePID()
+	t := time.NewTicker(tick)
+	defer t.Stop()
+	for {
+		d.step(ctx, time.Now())
+		select {
+		case <-ctx.Done():
+			d.log.Print("退出")
+			return nil
+		case <-t.C:
+		}
+		if _, err := os.Stat(StopFile()); err == nil {
+			d.log.Print("收到停止请求，退出")
+			return nil
+		}
+	}
+}
+
+func openLog() (*os.File, error) {
+	p := file("client.log")
+	if st, err := os.Stat(p); err == nil && st.Size() > 1<<20 {
+		os.Rename(p, p+".old")
+	}
+	return os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+}
+
+// step does one round of work. Account changes are handled before scanning, so that
+// calls made right after a sign-in are attributed correctly.
+func (d *Daemon) step(ctx context.Context, now time.Time) {
+	session, kicked := d.takeKick()
+	d.takeStatus(now)
+	for i, h := range d.homes {
+		if h.asked.IsZero() || (i == 0 && session && now.Sub(h.asked) > accountEvery) {
+			d.checkAccount(ctx, now, h)
+		}
+	}
+	d.scan(ctx, now, kicked)
+	select {
+	case r := <-d.pollDone:
+		d.takePoll(now, r)
+	default:
+	}
+	d.maybePoll(ctx, now)
+	d.sync(ctx, now)
+	if d.changed {
+		d.changed = false
+		s := ReadState()
+		s.Accounts, s.Problem = d.accounts(), d.problem()
+		s.save()
+	}
+}
+
+func (d *Daemon) takeKick() (session, kicked bool) {
+	st, err := os.Stat(file("kick"))
+	if err != nil || st.ModTime().Equal(d.kickMod) {
+		return false, false
+	}
+	first := d.kickMod.IsZero()
+	d.kickMod = st.ModTime()
+	b, _ := os.ReadFile(file("kick"))
+	return strings.HasPrefix(string(b), "SessionStart"), !first
+}
+
+// scan reads databases that changed. Each round only looks at the directories and at
+// recently active files; everything is listed once a minute.
+func (d *Daemon) scan(ctx context.Context, now time.Time, force bool) {
+	full := force || now.Sub(d.lastFull) >= fullScanEvery
+	if full {
+		d.refreshHomes(now)
+	}
+	for _, h := range d.homes {
+		for _, dir := range h.dirs {
+			if st, err := os.Stat(dir); err == nil && !st.ModTime().Equal(d.dirs[dir]) {
+				d.dirs[dir], full = st.ModTime(), true // agy creates or removes a -wal file here
+			}
+		}
+	}
+	if full {
+		d.lastFull = now
+		seen := map[string]bool{}
+		for _, h := range d.homes {
+			for _, dir := range h.dirs {
+				es, _ := os.ReadDir(dir)
+				for _, e := range es {
+					if p := filepath.Join(dir, e.Name()); strings.HasSuffix(p, ".db") && !e.IsDir() {
+						seen[p] = true
+						if d.files[p] == nil {
+							d.files[p] = &watched{}
+						}
+						d.files[p].home = h
+					}
+				}
+			}
+		}
+		for p := range d.files {
+			if !seen[p] {
+				delete(d.files, p)
+				delete(d.problems, p)
+				d.rd.Forget(p)
+			}
+		}
+	}
+	for p, w := range d.files {
+		if (full || now.Sub(w.changed) < hotFor) && now.After(w.next) {
+			d.readFile(ctx, now, p, w, force)
+		}
+	}
+}
+
+func (d *Daemon) readFile(ctx context.Context, now time.Time, path string, w *watched, force bool) {
+	s, err := agydb.StampOf(path)
+	if err != nil {
+		return
+	}
+	if stampText(s) == w.stamp {
+		// Windows may not update the time of a file until its writer closes it, so
+		// conversations that are open are read now and then even if they look the same.
+		open := s.WalSize > 0 && (force || (runtime.GOOS == "windows" && now.Sub(w.forced) > 20*time.Second))
+		if !open {
+			return
+		}
+		w.forced = now
+	}
+	if h := w.home; now.Sub(h.changed) > quiet && now.Sub(h.asked) > quiet {
+		d.checkAccount(ctx, now, h) // before anything is attributed
+	}
+	w.changed, w.home.changed = now, now
+	if now.Sub(w.redecode) > redecodeEvery {
+		d.rd.Forget(path) // catches a rewound row replaced by one of the same size
+		w.redecode = now
+	}
+	start := time.Now()
+	calls, note, err := d.rd.Read(path)
+	w.next = now.Add(20 * time.Since(start)) // large files never take more than 5% of a core
+	switch {
+	case errors.Is(err, agydb.ErrForeign):
+		w.stamp = stampText(s)
+		return
+	case errors.Is(err, agydb.ErrFormat):
+		w.stamp = stampText(s)
+		d.problems[path] = "会话库格式无法识别，已停止统计该文件：" + err.Error()
+		d.log.Print(d.problems[path])
+		return
+	case err != nil:
+		return // busy or being written; the next round tries again
+	}
+	delete(d.problems, path)
+	if note != "" {
+		d.problems[path] = note
+	}
+	acct, err := d.q.loginAt(w.home.id)
+	if err == nil {
+		if w.home.apiKey && strings.Contains(filepath.ToSlash(path), "/antigravity-cli/") {
+			acct = func(int64) string { return api.AcctAPIKey }
+		}
+		var n int
+		if n, err = d.q.addCalls(d.cfg, path, stampText(s), calls, acct, w.home.appOf); n > 0 {
+			w.home.lastCall = now
+			d.up.wake()
+		}
+	}
+	if err != nil {
+		d.rd.Forget(path)
+		d.log.Print(err)
+		return
+	}
+	w.stamp = stampText(s)
+}
+
+// maybePoll asks agy for the quota where the last reading is old, one home at a time.
+func (d *Daemon) maybePoll(ctx context.Context, now time.Time) {
+	for _, h := range d.homes {
+		if d.polling || d.noPoll {
+			return
+		}
+		d.poll(ctx, now, h)
+	}
+}
+
+func (d *Daemon) poll(ctx context.Context, now time.Time, h *home) {
+	cur, err := d.q.lastLogin(h.id)
+	if err != nil || cur.key == "" || h.pollNext.After(now) {
+		return
+	}
+	every := quotaIdle
+	if now.Sub(h.lastCall) < quotaActive {
+		every = quotaActive
+	}
+	last := d.quotaAt[cur.key] // another device or home may have asked for the same account
+	for _, r := range d.readings {
+		if r.Acct == cur.key {
+			last = max(last, r.At)
+		}
+	}
+	if now.Unix()-last < int64(every/time.Second) {
+		return
+	}
+	h.pollNext = now.Add(5 * time.Minute)
+	if mb := freeMemoryMB(); mb >= 0 && mb < quotaMemoryMB {
+		return
+	}
+	d.polling = true
+	go func() {
+		ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+		defer cancel()
+		r := pollResult{home: h, at: time.Now()}
+		if r.email, r.err = h.account(ctx); r.err == nil {
+			r.rs, r.err = h.usage(ctx)
+		}
+		d.pollDone <- r
+	}()
+}
+
+func (d *Daemon) takePoll(now time.Time, r pollResult) {
+	d.polling = false
+	if r.err != nil {
+		r.home.pollNext = now.Add(30 * time.Minute)
+		d.log.Print(r.err)
+		if !errors.Is(r.err, agycli.ErrSignedOut) {
+			return
+		}
+	}
+	r.home.asked = now
+	key := d.signedIn(r.at, r.home, r.email, "")
+	d.addReadings(key, r.rs)
+}
+
+// addReadings queues gauges that moved, and unchanged ones every few minutes so the
+// server knows how fresh they are.
+func (d *Daemon) addReadings(key string, rs []api.Reading) {
+	if key == "" {
+		return
+	}
+	var out []api.Reading
+	for _, r := range rs {
+		r.Acct = key
+		last, ok := d.readings[key+"|"+r.Bucket]
+		moved := r.Remaining != last.Remaining || max(r.ResetAt-last.ResetAt, last.ResetAt-r.ResetAt) > 90
+		if ok && !moved && r.At-last.At < int64(heartbeat/time.Second) {
+			continue
+		}
+		d.readings[key+"|"+r.Bucket] = r
+		out = append(out, r)
+	}
+	if len(out) == 0 {
+		return
+	}
+	if err := d.q.addReadings(out); err != nil {
+		d.log.Print(err)
+	}
+	d.up.wake()
+}
+
+type syncResult struct {
+	noPoll  bool
+	quotaAt map[string]int64
+	pending int
+	err     error
+}
+
+// sync sends in the background: a slow network must not delay scanning, because a
+// rewound conversation loses its records.
+func (d *Daemon) sync(ctx context.Context, now time.Time) {
+	select {
+	case r := <-d.syncDone:
+		d.syncing = false
+		for k, at := range r.quotaAt {
+			d.quotaAt[k] = at
+		}
+		if r.err != nil {
+			d.log.Printf("上报失败：%v", r.err)
+			d.up.failed(now)
+		} else {
+			d.up.ok(now)
+			d.noPoll = r.noPoll
+		}
+		d.writeState(now, r.err, r.pending)
+	default:
+	}
+	if d.syncing || !d.up.due(now) {
+		return
+	}
+	d.syncing, d.up.woken = true, false
+	base := d.report()
+	go func() { d.syncDone <- sendAll(ctx, d.q, d.up.cfg, base) }()
+}
+
+func (d *Daemon) report() api.Report {
+	return api.Report{Schema: api.Schema, Problem: d.problem(),
+		Client: api.Client{Version: api.Version, OS: runtime.GOOS, Arch: runtime.GOARCH, Agy: d.agyVersion}}
+}
+
+// sendAll sends every waiting record in batches, or one empty report as a heartbeat.
+func sendAll(ctx context.Context, q *Queue, cfg *Config, base api.Report) (r syncResult) {
+	c := httpClient()
+	for {
+		rep := base
+		rep.SentAt = time.Now().Unix()
+		done, err := q.batch(&rep)
+		if err != nil {
+			r.err = err
+			return
+		}
+		r.pending, _ = q.pending()
+		rep.Pending = max(0, r.pending-len(rep.Usage)-len(rep.Quota))
+		var reply api.Reply
+		if r.err = post(ctx, c, cfg.Server+"/v1/ingest", cfg.Token, rep, &reply); r.err != nil {
+			return
+		}
+		if r.err = done(); r.err != nil {
+			return
+		}
+		r.quotaAt, r.noPoll, r.pending = reply.QuotaAt, reply.NoPoll, rep.Pending
+		if rep.Pending == 0 {
+			return
+		}
+	}
+}
+
+func (d *Daemon) problem() string {
+	for _, h := range d.homes {
+		if h.note != "" && d.uses(h) {
+			return "无法识别" + h.name + "里登录的账号：" + h.note
+		}
+	}
+	for _, p := range d.problems {
+		if len(d.problems) > 1 {
+			return p + "（共 " + itoa(len(d.problems)) + " 个文件）"
+		}
+		return p
+	}
+	return ""
+}
+
+func jitter(t time.Duration) time.Duration {
+	return t + time.Duration(rand.Int64N(int64(t)/4+1))
+}
