@@ -228,14 +228,40 @@ func (s *Server) base(r *http.Request) string {
 
 /* ---------- client programs ---------- */
 
+// clientVersion is that of the embedded programs. They keep the version of the release that
+// changed them last, so that nobody updates for nothing. Set by build.sh, like api.Version.
+var clientVersion string
+
+func offered() string { return cmp.Or(clientVersion, api.Version) }
+
+// older compares versions like 0.2.3. Anything else, such as a build without a version, has to
+// be the same.
+func older(version, than string) bool {
+	numbers := func(s string) (out []int) {
+		for _, x := range strings.Split(s, ".") {
+			n, err := strconv.Atoi(x)
+			if err != nil {
+				return nil
+			}
+			out = append(out, n)
+		}
+		return
+	}
+	a, b := numbers(version), numbers(than)
+	if a == nil || b == nil {
+		return version != than
+	}
+	return slices.Compare(a, b) < 0
+}
+
 type clientBuilds struct {
-	api.Manifest
-	data map[string][]byte // gzipped, by file name
+	files map[string]api.File
+	data  map[string][]byte // gzipped, by file name
 }
 
 // builds reads the embedded programs once. Targets are named like linux-amd64.
 var builds = sync.OnceValue(func() (b clientBuilds) {
-	b.Version, b.Files, b.data = api.Version, map[string]api.File{}, map[string][]byte{}
+	b.files, b.data = map[string]api.File{}, map[string][]byte{}
 	es, _ := clientFS.ReadDir("clients")
 	for _, e := range es {
 		name, ok := strings.CutSuffix(e.Name(), ".gz")
@@ -253,7 +279,7 @@ var builds = sync.OnceValue(func() (b clientBuilds) {
 			continue
 		}
 		b.data[name] = z
-		b.Files[strings.TrimSuffix(strings.TrimPrefix(name, "agy-meter-"), ".exe")] = api.File{SHA256: hex.EncodeToString(h.Sum(nil)), Size: n}
+		b.files[strings.TrimSuffix(strings.TrimPrefix(name, "agy-meter-"), ".exe")] = api.File{SHA256: hex.EncodeToString(h.Sum(nil)), Size: n}
 	}
 	return
 })
@@ -261,7 +287,7 @@ var builds = sync.OnceValue(func() (b clientBuilds) {
 func (s *Server) clientFile(w http.ResponseWriter, r *http.Request) error {
 	name := r.PathValue("name")
 	if name == "manifest.json" {
-		return reply(w, builds().Manifest)
+		return reply(w, api.Manifest{Version: offered(), Files: builds().files})
 	}
 	z, ok := builds().data[name]
 	if !ok {
@@ -271,7 +297,7 @@ func (s *Server) clientFile(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	f := builds().Files[strings.TrimSuffix(strings.TrimPrefix(name, "agy-meter-"), ".exe")]
+	f := builds().files[strings.TrimSuffix(strings.TrimPrefix(name, "agy-meter-"), ".exe")]
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Length", strconv.FormatInt(f.Size, 10))
 	io.Copy(w, g)
@@ -286,7 +312,7 @@ func (s *Server) script(name, ctype string) handler {
 			return bad("无法确定服务端地址，请设置 -public-url")
 		}
 		var b bytes.Buffer
-		if err := t.Execute(&b, map[string]any{"Server": base, "Files": builds().Files, "Version": api.Version, "AllowHTTP": s.cfg.AllowHTTP}); err != nil {
+		if err := t.Execute(&b, map[string]any{"Server": base, "Files": builds().files, "Version": offered(), "AllowHTTP": s.cfg.AllowHTTP}); err != nil {
 			return err
 		}
 		w.Header().Set("Content-Type", ctype+"; charset=utf-8")

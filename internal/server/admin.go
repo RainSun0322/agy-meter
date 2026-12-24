@@ -14,8 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"agy-meter/internal/api"
 )
 
 func pathID(r *http.Request) int64 {
@@ -256,7 +254,7 @@ type deviceView struct {
 	OS       string   `json:"os"`
 	Arch     string   `json:"arch"`
 	Version  string   `json:"version"`
-	Outdated bool     `json:"outdated,omitempty"`
+	Outdated bool     `json:"outdated,omitempty"` // this server has a newer client
 	Agy      string   `json:"agy"`
 	Owner    string   `json:"owner,omitempty"`
 	Group    int64    `json:"group,omitempty"`
@@ -307,7 +305,7 @@ func (s *Server) devices(w http.ResponseWriter, r *http.Request, v *Viewer) erro
 			continue
 		}
 		d.Online = d.Active && now-d.Seen < offline
-		d.Outdated = d.Active && d.Version != "" && d.Version != api.Version
+		d.Outdated = d.Active && d.Version != "" && older(d.Version, offered())
 		var signedIn []string
 		for _, id := range strings.Split(current, ",") {
 			if n, _ := strconv.ParseInt(id, 10, 64); g.accounts[n] != nil && g.cell(n, d.ID, rights{Devices: true, Accounts: true}) {

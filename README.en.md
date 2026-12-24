@@ -117,7 +117,7 @@ When the server moves to a new address, run the deploy command on the device aga
 
 ## Upgrading, backups and passwords
 
-To upgrade the server, replace the program and restart it; the database is upgraded automatically. The panel then marks the devices that run an older version, and "更新" (update) shows the command to run on them. Backups and password resets are done with the server program itself, and a backup does not require stopping the service:
+To upgrade the server, replace the program and restart it; the database is upgraded automatically. The client has a version number of its own, which only goes up when the client itself has changed. Most of the time there is nothing to do on the devices, and it is normal for a client to have a lower version than the server. If one does need an update, "更新" (update) appears next to its version on the devices page and shows the command to run. Backups and password resets are done with the server program itself, and a backup does not require stopping the service:
 
 ```bash
 agy-meter-server -data <directory> backup <file>

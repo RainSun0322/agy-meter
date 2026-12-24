@@ -1385,3 +1385,29 @@ func TestProxyAndCrossSite(t *testing.T) {
 		t.Error("shell injection through the host name:", res.Status)
 	}
 }
+
+// A device is only told to update if there is a newer client, whatever version the server has.
+func TestVersionOfTheClient(t *testing.T) {
+	w := newWorld(t)
+	clientVersion = "0.2.10"
+	defer func() { clientVersion = "" }()
+	d := w.device(0, "pc")
+	for version, outdated := range map[string]bool{
+		"0.2.9": true, "0.2.10": false, "0.2.11": false, "0.3.0": false, "1": false, "0.1.99": true, "0.2": true, "dev": true, "0.2.10-rc1": true, "": false,
+	} {
+		d.send(api.Report{Client: api.Client{Version: version}})
+		var ds []deviceView
+		if w.admn.ok("GET", "/api/devices", "", &ds); ds[0].Version != version || ds[0].Outdated != outdated {
+			t.Errorf("%q: %+v", version, ds[0])
+		}
+	}
+	if _, text := w.browser().do("GET", "/dl/manifest.json", ""); !strings.Contains(text, `"version":"0.2.10"`) {
+		t.Error(text)
+	}
+	if _, text := w.browser().do("GET", "/install.sh", ""); !strings.Contains(text, "客户端 0.2.10，") {
+		t.Error(text[:200])
+	}
+	if clientVersion = ""; offered() != api.Version { // built without build.sh
+		t.Error(offered())
+	}
+}
