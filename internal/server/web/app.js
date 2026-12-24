@@ -714,7 +714,7 @@ async function start() {
 async function signOut() {
   try { await api('POST', '/api/logout'); } catch { /* signed out either way */ }
   S.me = S.as = null;
-  location.hash = '#/';
+  history.replaceState(null, '', '#/'); // unlike a new hash, this does not draw the form twice
   signIn();
 }
 
