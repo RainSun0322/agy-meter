@@ -34,22 +34,35 @@ function bins(daily) {
   return [{ day: '每日 token', week: '每周 token', month: '每月 token' }[by], out];
 }
 
-export function daily(u) {
-  const slot = slots(Object.keys(u.models)), [title, list] = bins(u.daily);
-  const order = Object.keys(u.models).sort((a, b) => slot(a) - slot(b) || a.localeCompare(b));
+// view shows days as columns, each divided by model in the order of the colours, or as a
+// table, whichever was chosen last.
+function view(u, daily) {
+  const slot = slots(Object.keys(u.models)), [title, list] = bins(daily), used = new Set(daily.flatMap(d => Object.keys(d.tokens)));
+  const order = [...used].sort((a, b) => slot(a) - slot(b) || a.localeCompare(b));
   const series = order.map(m => ({ name: u.models[m], colour: `var(--s${slot(m)})` }));
   const days = list.map(d => {
     const by = order.map(m => d.tokens[m] || 0);
     return { name: d.name, usd: d.usd, by, sum: by.reduce((a, b) => a + b, 0) };
   });
-  if (!order.length) return card(title, null, none('没有用量'));
-  const body = el('div');
-  const fill = () => body.replaceChildren(...asTable ? [sheet(days, series, title)] : [
+  const box = el('div', { class: 'view' });
+  box.fill = () => box.replaceChildren(...asTable ? [sheet(days, series, title)] : [
     series.length > 1 && el('div', { class: 'legend sm' }, series.map(s => el('span', {}, el('i', { class: 'key', style: `background:${s.colour}` }), s.name))),
     plot(days, series)].filter(Boolean));
-  fill();
-  return card(title, seg([[false, '图表'], [true, '表格']], asTable, v => { asTable = v; fill(); }, '显示方式'), body);
+  if (series.length) box.fill();
+  return [title, series.length > 0 && box];
 }
+
+export function daily(u) {
+  const [title, box] = view(u, u.daily);
+  if (!box) return card(title, null, none('没有用量'));
+  return card(title, seg([[false, '图表'], [true, '表格']], asTable, v => {
+    asTable = v;
+    document.querySelectorAll('.view').forEach(x => x.fill());
+  }, '显示方式'), box);
+}
+
+// dailyOf shows the same for one row of the usage.
+export const dailyOf = (u, row) => view(u, row.daily)[1];
 
 const sheet = (days, series, title) => table([...days].reverse(), [
   [title.startsWith('每月') ? '月份' : title.startsWith('每周') ? '开始日期' : '日期', d => d.name], ['成本', d => usd(d.usd), 'num'], ['合计', d => fmt(d.sum), 'num'],
@@ -82,6 +95,7 @@ function plot(days, series) {
         ...[...parts].reverse().map(p => el('div', {}, el('span', { style: `--c:${p.colour}` }, p.name), el('strong', {}, fmt(p.v)))),
         el('div', { class: 'mute' }, '成本', el('strong', {}, usd(d.usd))));
       tip.hidden = false;
+      tip.style.top = Math.min(4, HEIGHT - tip.offsetHeight) + 'px'; // a long list grows upwards
       const right = x + bar + 8, w = tip.offsetWidth;
       tip.style.left = Math.max(0, right + w > width ? x - w - 8 : right) + 'px';
     };

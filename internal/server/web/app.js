@@ -2,7 +2,7 @@ import {
   $, ago, ask, button, card, closeDetails, code, copyable, date, details, detailsOpen, el, fmt, level, link, meter,
   none, now, pct, seg, select, show, span, sub, swap, table, toast, total, usd,
 } from './ui.js';
-import { daily, paint, slots } from './charts.js';
+import { daily, dailyOf, paint, slots } from './charts.js';
 
 const FAMILY = { gemini: 'Gemini', '3p': 'Claude/GPT' };
 const WINDOW = { '5h': '5 小时', daily: '每日', weekly: '每周' };
@@ -14,12 +14,14 @@ const bucketName = (b, gap = ' ') => (FAMILY[b.family] || b.family) + gap + (WIN
 // "as" is what a sub-user is told about themselves, while an administrator looks through their
 // eyes. "only" is the filter in the header: a group like g3, or a user like u5. get applies
 // both, so it is only for the pages that show the filter. Without days, usage is shown for the
-// dates from "from" to "to"; "seen" is the usage shown last.
-const S = { me: null, as: null, only: '', days: 7, from: '', to: '', seen: {}, by: 'model', user: 0, code: null, os: 'unix', auto: true };
+// dates from "from" to "to"; "seen" is the usage shown last. "pick" has what the usage page is
+// narrowed to, by dimension, and "open" the rows with a chart, as [dimension, key].
+const S = { me: null, as: null, only: '', days: 7, from: '', to: '', seen: {}, by: 'model', pick: {}, open: [], user: 0, code: null, os: 'unix', auto: true };
 try { S.auto = localStorage.getItem('auto') !== 'off'; } catch { /* private mode */ }
 const self = () => S.as || S.me, can = () => self().can;
 const admin = () => !S.as && S.me.user.admin;
 const groupName = id => S.me.groups.find(g => g.id === id)?.name;
+const lookAs = as => Object.assign(S, { as, only: '', pick: {}, open: [] });
 
 // Every answer names the release of the panel it belongs to.
 let release = null, outdated = false;
@@ -91,9 +93,10 @@ function controls(...more) {
   return bar;
 }
 
-async function getUsage(query) {
+async function getUsage(by, pick = {}) {
   const [first, last] = [S.from, S.to].sort(); // they may be entered in any order
-  return S.seen = await get('/api/usage', { ...S.days ? { days: S.days } : { from: first, to: last }, ...query });
+  return S.seen = await get('/api/usage', [['by', by], ...S.days ? [['days', S.days]] : [['from', first], ['to', last]],
+    ...S.open.filter(([dim]) => dim === by).map(([, key]) => ['open', key]), ...Object.entries(pick).map(([dim, x]) => [dim, x.key])]);
 }
 
 /* ---------- overview ---------- */
@@ -129,7 +132,7 @@ function kpis(u) {
 }
 
 async function overview() {
-  const p = can(), [v, u] = await Promise.all([p.quota && get('/api/pools'), p.usage && getUsage()]);
+  const p = can(), [v, u] = await Promise.all([p.quota && get('/api/pools'), p.usage && getUsage('model')]);
   if (admin() && !S.only && !v.pools.length && !u.rows.length) {
     return card(null, null, el('div', { class: 'empty' }, none('没有数据'), button('添加设备', addDevice, 'primary')));
   }
@@ -142,18 +145,29 @@ const FIGURES = [figure('输入', 'input'), figure('缓存读取', 'cache_read')
   ['成本', r => r.unpriced && !r.usd ? '无单价' : usd(r.usd), 'num']];
 const ID = name => ['ID', x => [el('code', {}, x.key), x.name && x.name !== name && sub(x.name)]];
 
+// fold opens and closes the chart below a row.
+const isOpen = (u, r) => S.open.some(([dim, key]) => dim === u.by && key === r.key);
+const fold = (u, r) => el('button', { type: 'button', class: 'fold', 'aria-expanded': String(isOpen(u, r)), 'aria-label': `${r.name} 图表`, onclick: ev => {
+  const b = ev.currentTarget, below = b.closest('tr').nextElementSibling, was = isOpen(u, r);
+  b.setAttribute('aria-expanded', String(!was));
+  if (!was) return S.open.push([u.by, r.key]) && draw(true);
+  S.open = S.open.filter(([dim, key]) => dim !== u.by || key !== r.key);
+  if (below?.className === 'below') below.remove();
+} });
+
 function breakdown(u) {
   if (!u.rows.length) return null;
   const slot = slots(Object.keys(u.models)), all = u.rows.reduce((a, r) => a + total(r), 0) || 1, most = total(u.rows[0]) || 1;
   const colour = r => u.by === 'model' ? `var(--s${slot(r.key)})` : 'var(--pri)';
   const parts = r => u.by === 'model' ? [ID(r.name)]
     : [['用户', 'user'], ['账号', 'account'], ['设备', 'device'], ['应用', 'app']].filter(([, k]) => r.parts.some(p => p[k])).map(([name, k]) => [name, p => p[k]]);
+  const several = u.rows.length > 1; // otherwise the chart is the one above
   return card(null, null, table(u.rows, [
-    [DIMS[u.by], r => [
+    [DIMS[u.by], r => el('div', { class: 'head' }, several && fold(u, r), el('div', {},
       u.by === 'model' && el('i', { class: 'key', style: `background:${colour(r)}` }),
       r.parts ? details(r.name, () => table(r.parts, [...parts(r), ...FIGURES])) : r.name,
-      el('div', { class: 'share' }, el('i', { style: `width:${total(r) / most * 100}%;background:${colour(r)}` }))]],
-    ['占比', r => pct(total(r) / all), 'num'], ...FIGURES]));
+      el('div', { class: 'share' }, el('i', { style: `width:${total(r) / most * 100}%;background:${colour(r)}` }))))],
+    ['占比', r => pct(total(r) / all), 'num'], ...FIGURES], r => several && r.daily && isOpen(u, r) && dailyOf(u, r)));
 }
 
 function csv(u) {
@@ -182,9 +196,37 @@ function dimensions() {
   return dims.length > 1 && split;
 }
 
+// The filters stay in the page, like the bar they are in. What the others leave nothing of
+// cannot be chosen. Pools are only worth a filter if accounts share them.
+const FILTERS = ['account', 'pool', 'device', 'app', 'model'], picks = el('div', { class: 'picks' });
+const picker = Object.fromEntries(FILTERS.map(dim => [dim, select([], '', (key, ev) => {
+  if (key) S.pick[dim] = { key, name: ev.target.selectedOptions[0].textContent }; else delete S.pick[dim];
+  draw();
+}, DIMS[dim])]));
+const unpick = link('清除', () => { S.pick = {}; draw(); });
+
+function filters() {
+  const { dims } = self(), offered = S.seen.choices || {};
+  for (const dim of FILTERS) if (!dims.includes(dim)) delete S.pick[dim];
+  const shown = FILTERS.filter(dim => {
+    const box = picker[dim], now = S.pick[dim], list = dims.includes(dim) && offered[dim] || [];
+    const options = [{ key: '', name: `全部${DIMS[dim]}` }, ...list, ...now && !list.some(x => x.key === now.key) ? [now] : []];
+    const text = JSON.stringify([options, now]);
+    if (box.text !== text) box.replaceChildren(...options.map(x => el('option', { value: x.key, disabled: x.empty && x.key !== now?.key }, x.name)));
+    box.text = text;
+    box.value = now?.key || '';
+    box.classList.toggle('on', !!now);
+    return now || list.length > 1 && (dim !== 'pool' || list.length < offered.account.length);
+  });
+  swap(picks, [...shown.map(dim => picker[dim]), Object.keys(S.pick).length > 0 && unpick].filter(Boolean));
+  return shown.length > 0 && picks;
+}
+
 async function usage() {
-  const by = dimensions(), u = await getUsage({ by: S.by });
-  return [controls(by, u.rows.length > 0 && toCSV), kpis(u), daily(u), breakdown(u)];
+  const by = dimensions();
+  filters(); // drops those that are no longer allowed
+  const u = await getUsage(S.by, S.pick);
+  return [controls(by, u.rows.length > 0 && toCSV, filters()), kpis(u), daily(u), breakdown(u)];
 }
 
 /* ---------- quota ---------- */
@@ -245,6 +287,15 @@ function status(d) {
   return state(d.seen_at ? `离线 ${ago(d.seen_at)}` : '未上报', 'var(--mfg)');
 }
 
+// usageOf leads to the usage page, narrowed to one account or device.
+const usageOf = (dim, x) => x.usage && link('用量', () => {
+  S.pick = { [dim]: { key: String(x.id), name: x.name } };
+  S.by = 'model';
+  location.hash = '#/usage';
+});
+const actions = (list, dim, name, change) => (admin() || list.some(x => x.usage)) &&
+  ['', x => [usageOf(dim, x), admin() && link(name, () => change(x))], 'num'];
+
 async function devices() {
   const p = can(), [ds, as] = await Promise.all([p.devices && get('/api/devices'), p.accounts && get('/api/accounts')]);
   const size = {};
@@ -257,7 +308,7 @@ async function devices() {
       admin() && S.me.groups.length > 1 && ['分组', d => groupName(d.group), 'mute'],
       ds.some(d => d.owner) && ['用户', d => d.owner, 'mute'],
       ['版本', d => d.outdated && d.active ? [d.version, el('div', { class: 'sm' }, link('更新', () => update(d)))] : d.version, 'mute'],
-      admin() && ['', d => link('管理', () => editDevice(d)), 'num'],
+      actions(ds, 'device', '管理', editDevice),
     ]) : none('没有设备')),
     as && card('账号', null, as.length ? table(as, [
       ['名称', a => [a.name, a.alias && sub(a.email)]],
@@ -265,7 +316,7 @@ async function devices() {
       ['额度池', a => size[a.pool] > 1 || a.pool_name !== a.name ? a.pool_name : '–', 'mute'],
       p.devices && ['设备', a => (a.devices || []).join('、') || '–', 'mute wrap'],
       as.some(a => a.owner) && ['用户', a => a.owner, 'mute'],
-      admin() && ['', a => link('编辑', () => editAccount(a)), 'num'],
+      actions(as, 'account', '编辑', editAccount),
     ]) : none('没有账号')),
   ];
 }
@@ -368,8 +419,7 @@ function userForm(u) {
   const check = (key, name) => el('label', { class: 'opt' }, el('input', { type: 'checkbox', checked: u[key], onchange: () => save({ [key]: !u[key] }) }), name);
   const group = (name, ...kids) => el('fieldset', {}, el('legend', {}, name), kids);
   const preview = async () => {
-    try { S.as = await api('GET', `/api/me?as=${u.id}`); } catch (e) { return toast(e.message); }
-    S.only = '';
+    try { lookAs(await api('GET', `/api/me?as=${u.id}`)); } catch (e) { return toast(e.message); }
     location.hash = '#/';
     draw();
   };
@@ -572,10 +622,13 @@ function gate(title, fields, ok, submit) {
   } }, el('h1', {}, title), fields.map((f, i) => el('label', {}, el('span', { class: 'lbl' }, f.label), inputs[i])), err, go));
   inputs[0].focus();
 }
-const signIn = () => gate('agy-meter', [
-  { name: 'username', label: '用户名', auto: 'username' },
-  { name: 'password', label: '密码', type: 'password', auto: 'current-password' },
-], '登录', v => api('POST', '/api/login', v));
+function signIn() {
+  Object.assign(lookAs(null), { seen: {} }); // somebody else may be next
+  gate('agy-meter', [
+    { name: 'username', label: '用户名', auto: 'username' },
+    { name: 'password', label: '密码', type: 'password', auto: 'current-password' },
+  ], '登录', v => api('POST', '/api/login', v));
+}
 
 async function choosePassword(token) {
   let who;
@@ -598,7 +651,7 @@ async function choosePassword(token) {
 const PAGES = {
   over: { name: '总览', show: p => p.usage || p.quota, draw: overview, live: true, bar: () => controls() },
   quota: { name: '额度', show: p => p.quota, draw: quota, live: true },
-  usage: { name: '用量', show: p => p.usage, draw: usage, live: true, bar: () => controls(dimensions()) },
+  usage: { name: '用量', show: p => p.usage, draw: usage, live: true, bar: () => controls(dimensions(), filters()) },
   devices: { name: '设备与账号', show: p => p.devices || p.accounts, draw: devices, live: true },
   users: { name: '子用户', show: () => admin(), draw: users },
   push: { name: '推送', show: p => p.quota && !S.as, draw: push },
@@ -626,7 +679,7 @@ function frame(page) {
     page?.[1].live && link('刷新', async ev => { const b = ev.currentTarget; b.disabled = true; if (await draw(true)) toast('已刷新'); b.disabled = false; }),
     el('span', {}, S.me.user.username), link('退出', signOut)].filter(Boolean));
   $('preview').hidden = !S.as;
-  $('preview').replaceChildren(...S.as ? [el('span', {}, `预览：${S.as.user.username}`), button('退出预览', () => { S.as = null; S.only = ''; location.hash = '#/users'; draw(); })] : []);
+  $('preview').replaceChildren(...S.as ? [el('span', {}, `预览：${S.as.user.username}`), button('退出预览', () => { lookAs(null); location.hash = '#/users'; draw(); })] : []);
 }
 
 // changed brings in what is new about the user, such as their rights, and reports whether
@@ -682,8 +735,8 @@ async function draw(quiet) {
 
 // renew loads the page again after an upgrade of the server. What was chosen is kept.
 function renew() {
-  const { only, days, from, to, by, user } = S;
-  try { sessionStorage.setItem('view', JSON.stringify({ only, days, from, to, by, user, as: S.as?.user.id })); } catch { /* private mode */ }
+  const { only, days, from, to, by, pick, open, user } = S;
+  try { sessionStorage.setItem('view', JSON.stringify({ only, days, from, to, by, pick, open, user, as: S.as?.user.id, me: S.me.user.id })); } catch { /* private mode */ }
   location.reload();
   return false;
 }
@@ -694,8 +747,8 @@ async function resume() {
     view = JSON.parse(sessionStorage.getItem('view'));
     sessionStorage.removeItem('view');
   } catch { /* private mode */ }
-  if (!view) return;
-  const { as, ...chosen } = view;
+  const { as, me, ...chosen } = view || {};
+  if (!view || me && me !== S.me.user.id) return;
   Object.assign(S, chosen);
   [from.value, to.value] = [S.from, S.to];
   if (as) S.as = await api('GET', `/api/me?as=${as}`).catch(() => null);

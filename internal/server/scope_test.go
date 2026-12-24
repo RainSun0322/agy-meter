@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"math/rand/v2"
+	"net/url"
 	"slices"
 	"strings"
 	"testing"
@@ -136,6 +137,7 @@ type oracle struct {
 	*town
 	s    scopes
 	only string // the one user he wants to look at, or ""
+	r    *rand.Rand
 }
 
 func (o oracle) may(s spot, want rights) bool {
@@ -227,44 +229,75 @@ func (o oracle) check(t *testing.T, b *browser, query, where string) {
 		}
 	}
 
-	wants := map[string]string{"model": "u", "app": "u", "account": "ua", "pool": "uqa", "device": "ud", "user": "u"}
-	for by, want := range wants {
+	wants := []struct{ by, want string }{{"model", "u"}, {"app", "u"}, {"account", "ua"}, {"pool", "uqa"}, {"device", "ud"}, {"user", "u"}}
+	row := func(by, want string, s spot) string { // that something belongs to
+		switch {
+		case by == "model":
+			return "Gemini 4 Neon"
+		case by == "app":
+			return "未区分"
+		case by == "user" || !o.may(s, short[want]):
+			return s.user
+		case by == "device":
+			return s.device
+		case by == "pool" && s.account != "":
+			return o.poolName(s.account)
+		}
+		return mail(s.account)
+	}
+	plain := func(name string) string { // several unnamed pools differ by their number
+		if strings.HasPrefix(name, "额度池 ") {
+			return "额度池"
+		}
+		return name
+	}
+	type filter struct{ by, want, key, name string }
+	look := func(by, want string, only []filter) map[string][]option {
+		t.Helper()
 		var u struct {
-			Total sum
-			Rows  []usageRow
-			Daily []dayRow
+			Total   sum
+			Rows    []usageRow
+			Daily   []dayRow
+			Choices map[string][]option
 		}
 		path := "/api/usage?by=" + by
+		for _, f := range only {
+			path += "&" + f.by + "=" + url.QueryEscape(f.key)
+		}
 		text, ok := get(path, o.anywhere(short[want], by == "user"), &u)
 		if !ok {
-			continue
+			return nil
 		}
-		expected, names, total, users := map[string]int64{}, map[string]bool{}, int64(0), map[string]bool{}
+		inside := func(s spot, except string) bool {
+			return !slices.ContainsFunc(only, func(f filter) bool { return f.by != except && row(f.by, f.want, s) != f.name })
+		}
+		expected, names, total, users, everyone := map[string]int64{}, map[string]bool{}, int64(0), map[string]bool{}, map[string]bool{}
+		offered := map[string]bool{} // by dimension and name, and whether it would show nothing
 		for _, s := range o.spots {
 			if !o.may(s, short["u"]) {
 				continue
 			}
-			row := s.user
-			if by == "model" {
-				row = "Gemini 4 Neon"
-			} else if by == "app" {
-				row = "未区分"
-			} else if o.may(s, short[want]) {
-				row = map[string]string{"account": mail(s.account), "pool": o.poolName(s.account), "device": s.device, "user": s.user}[by]
-				if by == "pool" && s.account == "" {
-					row = "未知账号"
+			everyone[s.user] = true
+			for _, w := range wants {
+				if w.by != "user" && o.anywhere(short[w.want], false) {
+					k := w.by + " " + row(w.by, w.want, s)
+					empty, there := offered[k]
+					offered[k] = (empty || !there) && !inside(s, w.by)
 				}
 			}
-			expected[row] += s.tokens
+			if !inside(s, "") {
+				continue
+			}
+			expected[row(by, want, s)] += s.tokens
 			total += s.tokens
 			users[s.user] = true
-			names[row] = true
+			names[row(by, want, s)] = true
 			if by != "model" { // details
 				names[s.device] = names[s.device] || o.may(s, short["ud"])
 				names[mail(s.account)] = names[mail(s.account)] || o.may(s, short["ua"])
 			}
 		}
-		if len(users) > 1 && by != "model" {
+		if len(everyone) > 1 && by != "model" {
 			for name := range users {
 				names[name] = true
 			}
@@ -274,21 +307,13 @@ func (o oracle) check(t *testing.T, b *browser, query, where string) {
 			if _, twice := got[r.Name]; twice {
 				t.Errorf("%s: %s: two rows for %s", where, path, r.Name)
 			}
-			got[r.Name] = r.Input
+			got[plain(r.Name)] += r.Input
 			parts := int64(0)
 			for _, p := range r.Parts {
 				parts += p.Input
 			}
 			if len(r.Parts) > 0 && parts != r.Input {
 				t.Errorf("%s: %s: the parts of %s are %d of %d", where, path, r.Name, parts, r.Input)
-			}
-		}
-		if by == "pool" { // several unnamed pools differ by their number
-			for name, n := range got {
-				if strings.HasPrefix(name, "额度池 ") {
-					delete(got, name)
-					got["额度池"] += n
-				}
 			}
 		}
 		if !maps.Equal(got, expected) || u.Total.Input != total {
@@ -301,16 +326,46 @@ func (o oracle) check(t *testing.T, b *browser, query, where string) {
 		if days != total {
 			t.Fatalf("%s: %s: %d in the chart, %d in all", where, path, days, total)
 		}
-		quiet(path, text, names)
+		shown := map[string]bool{}
+		for dim, list := range u.Choices {
+			for _, x := range list {
+				k := dim + " " + plain(x.Name)
+				empty, there := shown[k]
+				shown[k] = (empty || !there) && x.Empty
+			}
+		}
+		if !maps.Equal(shown, offered) {
+			t.Fatalf("%s: %s: choices %v, want %v", where, path, shown, offered)
+		}
+		var rest map[string]json.RawMessage // the choices were compared one by one
+		json.Unmarshal([]byte(text), &rest)
+		delete(rest, "choices")
+		b, _ := json.Marshal(rest)
+		quiet(path, string(b), names)
+		return u.Choices
+	}
+	for _, w := range wants {
+		choices := look(w.by, w.want, nil)
+		var only []filter // one, and then two of them at once
+		for _, f := range o.r.Perm(len(wants)) {
+			f := wants[f]
+			if n := len(choices[f.by]); n > 0 && len(only) < 2 {
+				if x := choices[f.by][o.r.IntN(n)]; plain(x.Name) == x.Name {
+					only = append(only, filter{f.by, f.want, x.Key, x.Name})
+					look(w.by, w.want, only)
+				}
+			}
+		}
 	}
 
 	var ds []deviceView
 	if text, ok := get("/api/devices", o.anywhere(short["d"], false), &ds); ok {
-		expected, names, users := map[string]string{}, map[string]bool{}, map[string]bool{}
+		expected, names, users, usage := map[string]string{}, map[string]bool{}, map[string]bool{}, map[string]bool{}
 		for _, s := range o.spots {
 			if o.may(s, short["d"]) {
 				expected[s.device] += ""
 				names[s.device], users[s.user] = true, true
+				usage[s.device] = usage[s.device] || o.may(s, short["ud"])
 			}
 		}
 		for _, s := range o.spots { // in order of the accounts
@@ -327,6 +382,9 @@ func (o oracle) check(t *testing.T, b *browser, query, where string) {
 		got := map[string]string{}
 		for _, d := range ds {
 			got[d.Name] = d.Account
+			if d.Usage != usage[d.Name] {
+				t.Fatalf("%s: usage of %s: %v", where, d.Name, d.Usage)
+			}
 		}
 		if !maps.Equal(got, expected) {
 			t.Fatalf("%s: devices %v, want %v", where, got, expected)
@@ -341,15 +399,17 @@ func (o oracle) check(t *testing.T, b *browser, query, where string) {
 		Name     string
 		Devices  []string
 		PoolName string `json:"pool_name"`
+		Usage    bool
 	}
 	if text, ok := get("/api/accounts", o.anywhere(short["a"], false), &as); ok {
-		expected, names, users := map[string][]string{}, map[string]bool{}, map[string]bool{}
+		expected, names, users, usage := map[string][]string{}, map[string]bool{}, map[string]bool{}, map[string]bool{}
 		for _, s := range o.spots {
 			if s.account == "" || !o.may(s, short["a"]) {
 				continue
 			}
 			name := mail(s.account)
 			names[name], names[o.poolName(s.account)], users[s.user] = true, true, true
+			usage[name] = usage[name] || o.may(s, short["ua"])
 			if expected[name] == nil {
 				expected[name] = []string{}
 			}
@@ -366,7 +426,7 @@ func (o oracle) check(t *testing.T, b *browser, query, where string) {
 		}
 		for _, a := range as {
 			short, _, _ := strings.Cut(a.Name, "***")
-			if !slices.Equal(a.Devices, expected[a.Name]) || a.PoolName != o.poolName(short) {
+			if !slices.Equal(a.Devices, expected[a.Name]) || a.PoolName != o.poolName(short) || a.Usage != usage[a.Name] {
 				t.Fatalf("%s: account %+v, want %v in %s", where, a, expected[a.Name], o.poolName(short))
 			}
 		}
@@ -476,7 +536,7 @@ func TestScopes(t *testing.T) {
 	}
 	for i, text := range texts {
 		x.admn.ok("PUT", fmt.Sprintf("/api/admin/users/%d", bob), "{"+see(text)+"}", nil)
-		o := oracle{town: x}
+		o := oracle{town: x, r: r}
 		json.Unmarshal([]byte("{"+see(text)+"}"), &struct {
 			Scopes *scopes `json:"scopes"`
 		}{&o.s})
@@ -553,19 +613,20 @@ func TestNewDeviceDuringARequest(t *testing.T) {
 	late, now := x.device(0, "late"), x.now.Unix()
 	late.send(api.Report{Accounts: []api.Account{acct("new", true)}, Usage: []api.Call{x.call(999, "new", "gemini-4-neon", 5, 0)}})
 	for _, by := range x.admn.dims(t) {
-		key, names, err := x.s.rowsBy(ctx, g, by)
+		a, err := x.s.axis(ctx, g, by)
 		if err != nil {
 			t.Fatal(err)
 		}
-		cells, err := x.s.cells(ctx, g, rights{Usage: true}, now-86400, now+300, byWho, nil)
-		if err != nil || len(cells) != len(x.spots) {
-			t.Errorf("%s: %d cells, %v", by, len(cells), err)
-		}
-		for _, c := range cells {
-			if k := key(c); names[k] == "" {
+		n := 0
+		err = x.s.cells(ctx, g, rights{Usage: true}, now-86400, now+300, "0", nil, func(c cell) {
+			if k := a.key(c); a.names[k] == "" {
 				t.Errorf("%s: no name for %s", by, k)
 			}
 			g.parts(by)(c)
+			n++
+		})
+		if err != nil || n != len(x.spots) {
+			t.Errorf("%s: %d cells, %v", by, n, err)
 		}
 	}
 	if g.accountName(12345) != "未知账号" {

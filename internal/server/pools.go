@@ -430,13 +430,9 @@ func (s *Server) shares(ctx context.Context, g *sight, p *pool, base, factor map
 			continue
 		}
 		x.From = x.ResetAt - int64(length/time.Second)
-		cells, err := s.cells(ctx, g, seen, x.From-x.From%slot, s.now().Unix()+slot, byWho, ids)
-		if err != nil {
-			return err
-		}
 		spent := map[string]float64{}
 		sum := 0.0
-		for _, c := range cells {
+		err := s.cells(ctx, g, seen, x.From-x.From%slot, s.now().Unix()+slot, "0", ids, func(c cell) {
 			if family(c.model) == x.Family && c.priced {
 				usd := c.rate.cost(c.tokens)
 				if f, ok := factor[c.model]; ok {
@@ -446,6 +442,9 @@ func (s *Server) shares(ctx context.Context, g *sight, p *pool, base, factor map
 				spent[k] += usd
 				sum += usd
 			}
+		})
+		if err != nil {
+			return err
 		}
 		x.OtherUSD = max(0, used-sum)
 		for k, name := range present {

@@ -270,6 +270,7 @@ type deviceView struct {
 	Unknown  int64    `json:"unknown_tokens,omitempty"` // usage without a known account
 	Fallback int64    `json:"unknown_to,omitempty"`     // account that such usage goes to
 	Accounts []choice `json:"accounts,omitempty"`
+	Usage    bool     `json:"usage"` // whether the viewer may see how much was used on it
 }
 
 type choice struct {
@@ -314,6 +315,7 @@ func (s *Server) devices(w http.ResponseWriter, r *http.Request, v *Viewer) erro
 			}
 		}
 		d.Account = strings.Join(signedIn, "、")
+		d.Usage = g.device(d.ID, rights{Devices: true, Usage: true})
 		if v.Admin {
 			for _, a := range g.sorted {
 				if a.user == g.devices[d.ID].user {
@@ -349,6 +351,7 @@ func (s *Server) accountList(w http.ResponseWriter, r *http.Request, v *Viewer) 
 	type row struct {
 		*account
 		PoolName string `json:"pool_name"`
+		Usage    bool   `json:"usage"`
 	}
 	out := []row{}
 	several := v.Admin || len(g.users(rights{Accounts: true})) > 1
@@ -364,7 +367,7 @@ func (s *Server) accountList(w http.ResponseWriter, r *http.Request, v *Viewer) 
 		if !several {
 			a.Owner = ""
 		}
-		out = append(out, row{a, pools[a.Pool]})
+		out = append(out, row{a, pools[a.Pool], g.account(a.ID, rights{Accounts: true, Usage: true})})
 	}
 	return reply(w, out)
 }

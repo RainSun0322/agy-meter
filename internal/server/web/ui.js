@@ -96,12 +96,17 @@ export const select = (options, value, set, label) => el('select', { 'aria-label
     return Array.isArray(name) ? el('optgroup', { label: v }, name.map(option)) : el('option', { value: v, selected: String(v) === String(value) }, name);
   }));
 
-// A column is [title, cell, class]. Columns that do not apply are false.
-export function table(rows, columns) {
+// A column is [title, cell, class]. Columns that do not apply are false. What below(r) returns
+// is shown under a row, as wide as the part of the table that is in view.
+export function table(rows, columns, below) {
   const cols = columns.filter(Boolean);
-  return el('div', { class: 'scroll' }, el('table', {},
-    el('thead', {}, el('tr', {}, cols.map(([name, , style]) => el('th', { class: style }, name)))),
-    el('tbody', {}, rows.map(r => el('tr', {}, cols.map(([, cell, style]) => el('td', { class: style }, cell(r))))))));
+  const line = r => {
+    const more = below?.(r);
+    return [el('tr', {}, cols.map(([, cell, style]) => el('td', { class: style }, cell(r)))),
+      more && el('tr', { class: 'below' }, el('td', { colspan: cols.length }, el('div', {}, more)))];
+  };
+  return el('div', { class: below ? 'scroll wide' : 'scroll' }, el('table', {},
+    el('thead', {}, el('tr', {}, cols.map(([name, , style]) => el('th', { class: style }, name)))), el('tbody', {}, rows.map(line))));
 }
 
 export const LEVELS = [[.0005, '用完', 'var(--des)'], [.1, '告急', 'var(--des)'], [.25, '偏低', 'var(--warn)']];

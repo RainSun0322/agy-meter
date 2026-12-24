@@ -4,9 +4,9 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -71,10 +71,10 @@ func appCode(key string) int {
 	return 0
 }
 
-// cell is a sum of calls that share the requested keys, the model and the price.
+// cell is a sum of calls that share the requested key, their origin, the model and the price.
 type cell struct {
-	key    int64 // account, or start of a time step, as requested
-	who    [3]int64
+	key    int64
+	who    [3]int64 // account, device and program
 	model  string
 	id     string // under which the model was recorded
 	tokens tokens
@@ -82,16 +82,11 @@ type cell struct {
 	priced bool
 }
 
-// byWho is a key for cells that tells accounts, devices and programs apart, in this order.
-const byWho = "0,account_id,device_id,app"
-
-// cells sums the usage in [from, to) that may be seen with the given rights. The key is a
-// column expression over the usage table, "0" when only models matter. Usage is always split
-// by model and price, so that costs add up exactly. A nil accounts slice means all of them.
-func (s *Server) cells(ctx context.Context, g *sight, want rights, from, to int64, key string, accounts []int64) ([]cell, error) {
-	if key != byWho {
-		key += ",0,0,0"
-	}
+// cells sums up the usage in [from, to) that may be seen with the given rights, and passes it
+// on piece by piece, because there can be many. The key is an expression over the usage table,
+// such as one for the day, or "0". Usage is always split by model and price, so that costs add
+// up exactly. A nil accounts slice means all of them.
+func (s *Server) cells(ctx context.Context, g *sight, want rights, from, to int64, key string, accounts []int64, each func(cell)) error {
 	epoch, args := "0", []any{}
 	bounds := append([]int64{from}, s.prices.changes(from, to)...)
 	for _, b := range bounds[1:] {
@@ -99,7 +94,7 @@ func (s *Server) cells(ctx context.Context, g *sight, want rights, from, to int6
 		args = append(args, b)
 	}
 	cond, more := g.where(want)
-	q := `SELECT ` + key + `,model,tier,` + epoch + `,sum(calls),sum(input),sum(cache_read),sum(cache_write),sum(output),sum(thinking) FROM usage WHERE t>=? AND t<? AND ` + cond
+	q := `SELECT ` + key + `,account_id,device_id,app,model,tier,` + epoch + `,sum(calls),sum(input),sum(cache_read),sum(cache_write),sum(output),sum(thinking) FROM usage WHERE t>=? AND t<? AND ` + cond
 	args = append(append(args, from, to), more...)
 	if accounts != nil {
 		q += ` AND account_id IN (` + marks(len(accounts)) + `)`
@@ -109,27 +104,26 @@ func (s *Server) cells(ctx context.Context, g *sight, want rights, from, to int6
 	}
 	rows, err := s.db.QueryContext(ctx, q+` GROUP BY 1,2,3,4,5,6,7`, args...)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer rows.Close()
-	var out []cell
 	for rows.Next() {
 		var c cell
 		var tier, ep int
 		t := &c.tokens
 		if err := rows.Scan(&c.key, &c.who[0], &c.who[1], &c.who[2], &c.id, &tier, &ep, &t.Calls, &t.Input, &t.CacheRead, &t.CacheWrite, &t.Output, &t.Thinking); err != nil {
-			return nil, err
+			return err
 		}
-		if key == byWho && g.devices[c.who[1]] == nil {
+		if g.devices[c.who[1]] == nil {
 			continue // the device was added a moment ago; the next answer will have it
 		}
 		c.model = s.mainModel(c.id)
 		var p price
 		p, c.priced = s.prices.at(c.model, bounds[ep], tier)
 		c.rate = p.rate
-		out = append(out, c)
+		each(c)
 	}
-	return out, rows.Err()
+	return rows.Err()
 }
 
 // dayKey returns an expression for the local day, or for half hours where the offset
@@ -162,6 +156,7 @@ type usageRow struct {
 	// Parts splits a model by the ids it was recorded under, if there are several, and
 	// anything else by account, device and program.
 	Parts []*usageRow `json:"parts,omitempty"`
+	Daily []*dayRow   `json:"daily,omitempty"` // for the rows that a request names as open
 
 	User    string `json:"user,omitempty"`
 	Account string `json:"account,omitempty"`
@@ -173,6 +168,29 @@ type dayRow struct {
 	Day    string           `json:"day"`
 	Tokens map[string]int64 `json:"tokens"`
 	USD    float64          `json:"usd"`
+}
+
+// calendar returns an entry for each day of a chart up to now, and a function that adds usage
+// to them. That one reports whether the day is there.
+func calendar(from, to, now time.Time) (days []*dayRow, add func(day string, c cell) bool) {
+	days = []*dayRow{} // there are none in the future
+	index := map[string]*dayRow{}
+	for t := from; t.Before(to) && !t.After(now); t = t.AddDate(0, 0, 1) {
+		row := &dayRow{Day: t.Format(time.DateOnly), Tokens: map[string]int64{}}
+		index[row.Day] = row
+		days = append(days, row)
+	}
+	return days, func(day string, c cell) bool {
+		row := index[day]
+		if row == nil {
+			return false
+		}
+		row.Tokens[c.model] += c.tokens.Total()
+		if c.priced {
+			row.USD += c.rate.cost(c.tokens)
+		}
+		return true
+	}
 }
 
 // Dimensions that usage can be split by, and what it takes to see the names in them. Usage
@@ -209,11 +227,8 @@ func (v *Viewer) dims() []string {
 }
 
 func (s *Server) usage(w http.ResponseWriter, r *http.Request, v *Viewer) error {
-	by := r.FormValue("by")
-	if by == "" {
-		by = "model"
-	}
-	if !slices.Contains(v.dims(), by) {
+	by, dims := cmp.Or(r.FormValue("by"), "model"), v.dims()
+	if !slices.Contains(dims, by) {
 		return errForbidden
 	}
 	ctx, loc, now := r.Context(), s.location(r.Context()), s.now()
@@ -225,31 +240,30 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request, v *Viewer) error 
 	if err != nil {
 		return err
 	}
-	keyOf, names, err := s.rowsBy(ctx, g, by)
+	filters, err := s.filters(ctx, g, dims, r.Form)
 	if err != nil {
 		return err
 	}
-	seen := rights{Usage: true}
-	expr, dayOf := dayKey(chart, to)
-	slots, err := s.cells(ctx, g, seen, chart.Unix(), to.Unix(), expr, nil)
+	split, err := s.axis(ctx, g, by)
 	if err != nil {
 		return err
 	}
-	cells := slots
-	if by != "model" || chart.Before(from) { // otherwise the chart already has the same calls
-		if cells, err = s.cells(ctx, g, seen, from.Unix(), to.Unix(), map[bool]string{true: "0", false: byWho}[by == "model"], nil); err != nil {
-			return err
-		}
+	model, err := s.axis(ctx, g, "model")
+	if err != nil {
+		return err
 	}
-	partOf := g.parts(by)
 	var total sum
+	partOf := g.parts(by)
 	rows := map[string]*usageRow{}
-	models := map[string]bool{}
+	models := map[string]string{}
 	missing := map[string]bool{}
-	for _, c := range cells {
-		k := keyOf(c)
+	count := func(c cell) {
+		if !filters.pass(c) {
+			return
+		}
+		k := split.key(c)
 		if rows[k] == nil {
-			rows[k] = &usageRow{Key: k}
+			rows[k] = &usageRow{Key: k, Name: split.name(k)}
 		}
 		rows[k].add(c.tokens, c.rate, c.priced)
 		part := partOf(c)
@@ -260,75 +274,62 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request, v *Viewer) error 
 		}
 		rows[k].Parts[i].add(c.tokens, c.rate, c.priced)
 		total.add(c.tokens, c.rate, c.priced)
-		models[c.model] = true
+		models[c.model] = model.name(c.model)
 		if !c.priced {
-			missing[c.model] = true
+			missing[models[c.model]] = true
 		}
 	}
-	modelNames, err := s.modelNames(ctx)
-	if err != nil {
+	expr, dayOf := dayKey(chart, to)
+	daily, add := calendar(chart, to, now)
+	open := map[string]func(string, cell) bool{} // rows that want a chart, too; made when needed
+	for _, k := range r.Form["open"] {
+		open[k] = nil
+	}
+	draw := func(c cell) {
+		day := dayOf(c.key)
+		if !filters.pass(c) || !add(day, c) {
+			return
+		}
+		models[c.model] = model.name(c.model)
+		k := split.key(c)
+		if add, wanted := open[k]; wanted && rows[k] != nil {
+			if add == nil {
+				rows[k].Daily, add = calendar(chart, to, now)
+				open[k] = add
+			}
+			add(day, c)
+		}
+	}
+	seen, each := rights{Usage: true}, func(c cell) { count(c); draw(c) }
+	if chart.Before(from) { // the chart has days that do not count
+		if err := s.cells(ctx, g, seen, from.Unix(), to.Unix(), "0", nil, count); err != nil {
+			return err
+		}
+		each = draw
+	}
+	if err := s.cells(ctx, g, seen, chart.Unix(), to.Unix(), expr, nil, each); err != nil {
 		return err
 	}
 	bySize := func(a, b *usageRow) int {
-		if c := cmp.Compare(b.Total(), a.Total()); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.Key, b.Key)
+		return cmp.Or(cmp.Compare(b.Total(), a.Total()), cmp.Compare(a.Key, b.Key))
 	}
-	list := make([]*usageRow, 0, len(rows))
-	for k, row := range rows {
-		if row.Name = names[k]; row.Name == "" {
-			if row.Name = k; by == "model" {
-				row.Name = pretty(k)
-			}
-		}
-		if len(row.Parts) == 1 && (row.Parts[0].Key == k || row.Parts[0].Key == "") {
+	list := slices.AppendSeq([]*usageRow{}, maps.Values(rows))
+	slices.SortFunc(list, bySize)
+	for _, row := range list {
+		if len(row.Parts) == 1 && (row.Parts[0].Key == row.Key || row.Parts[0].Key == "") {
 			row.Parts = nil // says no more than the row itself
 		}
 		for _, p := range row.Parts {
 			if by == "model" {
-				p.Name = label(p.Key, names[p.Key])
+				p.Name = label(p.Key, split.names[p.Key])
 			}
 		}
 		slices.SortFunc(row.Parts, bySize)
-		list = append(list, row)
 	}
-	slices.SortFunc(list, bySize)
-
-	var daily []*dayRow
-	index := map[string]*dayRow{}
-	for t := chart; t.Before(to) && !t.After(now); t = t.AddDate(0, 0, 1) {
-		row := &dayRow{Day: t.Format(time.DateOnly), Tokens: map[string]int64{}}
-		index[row.Day] = row
-		daily = append(daily, row)
-	}
-	for _, c := range slots {
-		if row := index[dayOf(c.key)]; row != nil {
-			row.Tokens[c.model] += c.tokens.Total()
-			if c.priced {
-				row.USD += c.rate.cost(c.tokens)
-			}
-			models[c.model] = true
-		}
-	}
-	nameOf := func(m string) string {
-		if n := modelNames[m]; n != "" {
-			return n
-		}
-		return pretty(m)
-	}
-	shown := map[string]string{}
-	for m := range models {
-		shown[m] = nameOf(m)
-	}
-	var unpriced []string
-	for m := range missing {
-		unpriced = append(unpriced, nameOf(m))
-	}
-	sort.Strings(unpriced)
 	date := func(t time.Time) string { return t.In(loc).Format(time.DateOnly) }
 	return reply(w, map[string]any{"by": by, "from": date(from), "to": date(to.Add(-time.Second)), "today": date(now),
-		"total": total, "rows": list, "daily": daily, "models": shown, "unpriced": unpriced, "timezone": loc.String()})
+		"total": total, "rows": list, "daily": daily, "models": models, "unpriced": slices.Sorted(maps.Keys(missing)),
+		"choices": filters.choices(), "timezone": loc.String()})
 }
 
 const maxDays = 3660
@@ -406,13 +407,26 @@ func (g *sight) userKey(device int64) string {
 	return "u" + strconv.FormatInt(g.devices[device].user, 10)
 }
 
-// rowsBy returns how the rows of a dimension are told apart, and what they are called.
-func (s *Server) rowsBy(ctx context.Context, g *sight, by string) (key func(cell) string, names map[string]string, err error) {
-	if by == "model" {
-		names, err = s.modelNames(ctx)
-		return func(c cell) string { return c.model }, names, err
+// axis tells the rows of a dimension apart.
+type axis struct {
+	by    string
+	key   func(cell) string
+	names map[string]string // of the rows, once key has returned them
+}
+
+func (a *axis) name(key string) string {
+	if a.by == "model" && a.names[key] == "" {
+		return pretty(key)
 	}
-	names = map[string]string{}
+	return cmp.Or(a.names[key], key)
+}
+
+func (s *Server) axis(ctx context.Context, g *sight, by string) (*axis, error) {
+	if by == "model" {
+		names, err := s.modelNames(ctx)
+		return &axis{by, func(c cell) string { return c.model }, names}, err
+	}
+	names := map[string]string{}
 	for _, d := range g.devices {
 		names["u"+strconv.FormatInt(d.user, 10)] = d.owner
 	}
@@ -434,7 +448,7 @@ func (s *Server) rowsBy(ctx context.Context, g *sight, by string) (key func(cell
 	case "pool":
 		pools, err := s.poolNames(ctx, g)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		id = func(account, _, _ int64) string {
 			if a := g.accounts[account]; a != nil {
@@ -446,7 +460,7 @@ func (s *Server) rowsBy(ctx context.Context, g *sight, by string) (key func(cell
 		groups := map[int64]string{}
 		all, err := s.groups(ctx)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		for _, x := range all {
 			groups[x.ID] = x.Name
@@ -456,13 +470,13 @@ func (s *Server) rowsBy(ctx context.Context, g *sight, by string) (key func(cell
 		}
 	}
 	want := dimensions[slices.IndexFunc(dimensions, func(d dimension) bool { return d.by == by })].want
-	return func(c cell) string {
+	return &axis{by, func(c cell) string {
 		account, device, app := c.who[0], c.who[1], c.who[2]
 		if !g.cell(account, device, want) {
 			return g.userKey(device)
 		}
 		return id(account, device, app)
-	}, names, nil
+	}, names}, nil
 }
 
 func (s *Server) modelNames(ctx context.Context) (map[string]string, error) {
