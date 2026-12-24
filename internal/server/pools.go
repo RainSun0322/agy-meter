@@ -296,10 +296,6 @@ func (s *Server) poolsFor(ctx context.Context, v *Viewer, breakdown bool) (*pool
 	if out.Base, err = s.proBase(ctx); err != nil {
 		return nil, err
 	}
-	factor, err := s.factors(ctx)
-	if err != nil {
-		return nil, err
-	}
 	names, err := s.poolNames(ctx, g)
 	if err != nil {
 		return nil, err
@@ -317,7 +313,7 @@ func (s *Server) poolsFor(ctx context.Context, v *Viewer, breakdown bool) (*pool
 		}
 		p.Name = names[p.ID]
 		if breakdown {
-			if err := s.shares(ctx, g, p, out.Base, factor, members[p.ID]); err != nil {
+			if err := s.shares(ctx, g, p, out.Base, members[p.ID]); err != nil {
 				return nil, err
 			}
 		}
@@ -389,15 +385,24 @@ func (s *Server) proBase(ctx context.Context) (map[string]float64, error) {
 }
 
 // factors says for some models how many times its price a call takes from the quota.
-func (s *Server) factors(ctx context.Context) (map[string]float64, error) {
-	f := map[string]float64{}
+type factors map[string]float64
+
+func (f factors) of(model string) float64 {
+	if x, ok := f[model]; ok {
+		return x
+	}
+	return 1
+}
+
+func (s *Server) factors(ctx context.Context) (factors, error) {
+	f := factors{}
 	return f, setting(ctx, s.db, "quota_factor", &f)
 }
 
 // shares works out who used how much of each running window. agy deducts quota in
 // proportion to the cost of the tokens, so usage is compared in US dollars. It takes both to
 // see somebody here: the right to see their usage, and that to see their quota.
-func (s *Server) shares(ctx context.Context, g *sight, p *pool, base, factor map[string]float64, accounts []*account) error {
+func (s *Server) shares(ctx context.Context, g *sight, p *pool, base map[string]float64, accounts []*account) error {
 	seen, named := rights{Usage: true, Quota: true}, rights{Usage: true, Quota: true, Accounts: true}
 	var ids []int64
 	who := func(account, device int64) (key, name string) {
@@ -433,14 +438,10 @@ func (s *Server) shares(ctx context.Context, g *sight, p *pool, base, factor map
 		spent := map[string]float64{}
 		sum := 0.0
 		err := s.cells(ctx, g, seen, x.From-x.From%slot, s.now().Unix()+slot, "0", ids, func(c cell) {
-			if family(c.model) == x.Family && c.priced {
-				usd := c.rate.cost(c.tokens)
-				if f, ok := factor[c.model]; ok {
-					usd *= f
-				}
+			if family(c.model) == x.Family {
 				k, _ := who(c.who[0], c.who[1])
-				spent[k] += usd
-				sum += usd
+				spent[k] += c.weighted()
+				sum += c.weighted()
 			}
 		})
 		if err != nil {
@@ -488,10 +489,6 @@ func (s *Server) estimates(ctx context.Context) (map[string]estimate, error) {
 	if err != nil {
 		return nil, err
 	}
-	factor, err := s.factors(ctx)
-	if err != nil {
-		return nil, err
-	}
 	g, err := s.sight(ctx, &Viewer{Admin: true, Scopes: scopes{All: everything}})
 	if err != nil {
 		return nil, err
@@ -507,7 +504,7 @@ func (s *Server) estimates(ctx context.Context) (map[string]estimate, error) {
 		if p.Units <= 0 || p.SameAs != 0 || len(members) == 0 {
 			continue
 		}
-		if err := s.shares(ctx, g, p, nil, factor, members); err != nil {
+		if err := s.shares(ctx, g, p, nil, members); err != nil {
 			return nil, err
 		}
 		for _, x := range p.Gauges {

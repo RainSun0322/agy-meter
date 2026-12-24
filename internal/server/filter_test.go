@@ -11,11 +11,12 @@ import (
 )
 
 type usagePage struct {
-	Total   sum
-	Rows    []usageRow
-	Daily   []dayRow
-	Models  map[string]string
-	Choices map[string][]option
+	Total    sum
+	Rows     []usageRow
+	Daily    []dayRow
+	Series   []layer
+	Unpriced []string
+	Choices  map[string][]option
 }
 
 func (w *world) page(b *browser, query string) (u usagePage) {
@@ -124,7 +125,7 @@ func TestUsageFilters(t *testing.T) {
 		}
 		for _, d := range u.Daily {
 			for m := range d.Tokens {
-				if u.Models[m] == "" {
+				if !slices.ContainsFunc(u.Series, func(s layer) bool { return s.Key == m && s.Name != "" }) {
 					t.Errorf("%s: no name for %s", x.query, m)
 				}
 			}
@@ -182,7 +183,7 @@ func TestUsageWithoutAny(t *testing.T) {
 	w := newWorld(t)
 	for _, q := range []string{"", "by=account&open=1", "from=2027-01-01&to=2027-01-31"} {
 		_, text := w.admn.do("GET", "/api/usage?"+q, "")
-		for _, want := range []string{`"rows":[]`, `"daily":[`, `"models":{}`, `"choices":{"account":[],"app":[],"device":[],"model":[],"pool":[]}`} {
+		for _, want := range []string{`"rows":[]`, `"daily":[`, `"series":[]`, `"models":{}`, `"choices":{"account":[],"app":[],"device":[],"model":[],"pool":[]}`} {
 			if !strings.Contains(text, want) {
 				t.Errorf("%s: no %s in %s", q, want, text)
 			}

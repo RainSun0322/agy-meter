@@ -671,8 +671,8 @@ func TestQuotaFactor(t *testing.T) {
 		t.Errorf("%+v %v", e, st.Base)
 	}
 	var u struct{ Total sum }
-	if w.admn.ok("GET", "/api/usage", "", &u); !near(u.Total.USD, 7) {
-		t.Errorf("the cost at API prices must not change: %g", u.Total.USD)
+	if w.admn.ok("GET", "/api/usage", "", &u); !near(u.Total.USD, 7) || !near(u.Total.Weighted, 11.5) {
+		t.Errorf("the cost at API prices must not change, the other is that of the quota: %g %g", u.Total.USD, u.Total.Weighted)
 	}
 	w.admn.ok("PUT", "/api/admin/settings", `{"quota_factor":{"gemini-4-carbon":1,"gemini-4-neon":1}}`, nil)
 	if g := gauge(); !near(g.Members[0].USD, 7) {

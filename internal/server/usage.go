@@ -37,16 +37,17 @@ func (t *tokens) add(o tokens) {
 
 type sum struct {
 	tokens
-	USD      float64 `json:"usd"`
+	USD      float64 `json:"usd"`                // at API prices
+	Weighted float64 `json:"weighted"`           // the same times the factor of each model
 	Unpriced int64   `json:"unpriced,omitempty"` // tokens of models without a price
 }
 
-func (s *sum) add(t tokens, r rate, priced bool) {
-	s.tokens.add(t)
-	if priced {
-		s.USD += r.cost(t)
-	} else {
-		s.Unpriced += t.Total()
+func (s *sum) add(c cell) {
+	s.tokens.add(c.tokens)
+	s.USD += c.usd
+	s.Weighted += c.weighted()
+	if !c.priced {
+		s.Unpriced += c.tokens.Total()
 	}
 }
 
@@ -78,15 +79,23 @@ type cell struct {
 	model  string
 	id     string // under which the model was recorded
 	tokens tokens
-	rate   rate
+	usd    float64 // at API prices
+	factor float64 // how many times that counts
 	priced bool
 }
+
+// weighted is the cost that a quota is charged with.
+func (c *cell) weighted() float64 { return c.usd * c.factor }
 
 // cells sums up the usage in [from, to) that may be seen with the given rights, and passes it
 // on piece by piece, because there can be many. The key is an expression over the usage table,
 // such as one for the day, or "0". Usage is always split by model and price, so that costs add
 // up exactly. A nil accounts slice means all of them.
 func (s *Server) cells(ctx context.Context, g *sight, want rights, from, to int64, key string, accounts []int64, each func(cell)) error {
+	factor, err := s.factors(ctx)
+	if err != nil {
+		return err
+	}
 	epoch, args := "0", []any{}
 	bounds := append([]int64{from}, s.prices.changes(from, to)...)
 	for _, b := range bounds[1:] {
@@ -118,9 +127,8 @@ func (s *Server) cells(ctx context.Context, g *sight, want rights, from, to int6
 			continue // the device was added a moment ago; the next answer will have it
 		}
 		c.model = s.mainModel(c.id)
-		var p price
-		p, c.priced = s.prices.at(c.model, bounds[ep], tier)
-		c.rate = p.rate
+		p, priced := s.prices.at(c.model, bounds[ep], tier)
+		c.usd, c.factor, c.priced = p.cost(*t), factor.of(c.model), priced
 		each(c)
 	}
 	return rows.Err()
@@ -153,10 +161,12 @@ type usageRow struct {
 	Key  string `json:"key"`
 	Name string `json:"name,omitempty"`
 	sum
+	Factor *float64 `json:"factor,omitempty"` // of a model
 	// Parts splits a model by the ids it was recorded under, if there are several, and
 	// anything else by account, device and program.
-	Parts []*usageRow `json:"parts,omitempty"`
-	Daily []*dayRow   `json:"daily,omitempty"` // for the rows that a request names as open
+	Parts  []*usageRow `json:"parts,omitempty"`
+	Column *column     `json:"column,omitempty"`
+	Daily  []*dayRow   `json:"daily,omitempty"` // for the rows that a request names as open
 
 	User    string `json:"user,omitempty"`
 	Account string `json:"account,omitempty"`
@@ -164,32 +174,50 @@ type usageRow struct {
 	App     string `json:"app,omitempty"`
 }
 
+// column is one bar of a chart, which stands for a day or for a row. It is divided by the
+// dimension that a request asks for.
+type column struct {
+	Tokens map[string]int64   `json:"tokens"`
+	Cost   map[string]float64 `json:"cost"` // weighted
+	USD    float64            `json:"usd"`  // in all, at API prices
+}
+
+func newColumn() column { return column{Tokens: map[string]int64{}, Cost: map[string]float64{}} }
+
+// layer is a part that columns have.
+type layer struct {
+	Key    string   `json:"key"`
+	Name   string   `json:"name"`
+	Factor *float64 `json:"factor,omitempty"` // of a model
+}
+
+func (x *column) add(part string, c cell) {
+	x.Tokens[part] += c.tokens.Total()
+	x.Cost[part] += c.weighted()
+	x.USD += c.usd
+}
+
 type dayRow struct {
-	Day    string           `json:"day"`
-	Tokens map[string]int64 `json:"tokens"`
-	USD    float64          `json:"usd"`
+	Day string `json:"day"`
+	column
 }
 
 // calendar returns an entry for each day of a chart up to now, and a function that adds usage
 // to them. That one reports whether the day is there.
-func calendar(from, to, now time.Time) (days []*dayRow, add func(day string, c cell) bool) {
+func calendar(from, to, now time.Time) (days []*dayRow, add func(day, part string, c cell) bool) {
 	days = []*dayRow{} // there are none in the future
 	index := map[string]*dayRow{}
 	for t := from; t.Before(to) && !t.After(now); t = t.AddDate(0, 0, 1) {
-		row := &dayRow{Day: t.Format(time.DateOnly), Tokens: map[string]int64{}}
+		row := &dayRow{t.Format(time.DateOnly), newColumn()}
 		index[row.Day] = row
 		days = append(days, row)
 	}
-	return days, func(day string, c cell) bool {
+	return days, func(day, part string, c cell) bool {
 		row := index[day]
-		if row == nil {
-			return false
+		if row != nil {
+			row.add(part, c)
 		}
-		row.Tokens[c.model] += c.tokens.Total()
-		if c.priced {
-			row.USD += c.rate.cost(c.tokens)
-		}
-		return true
+		return row != nil
 	}
 }
 
@@ -226,9 +254,11 @@ func (v *Viewer) dims() []string {
 	return out
 }
 
+// usage sums up the calls of some days by one dimension, the rows. The charts show the days or
+// the rows as columns, and what those are divided by is a second dimension.
 func (s *Server) usage(w http.ResponseWriter, r *http.Request, v *Viewer) error {
-	by, dims := cmp.Or(r.FormValue("by"), "model"), v.dims()
-	if !slices.Contains(dims, by) {
+	by, stack, dims := cmp.Or(r.FormValue("by"), "model"), cmp.Or(r.FormValue("stack"), "model"), v.dims()
+	if !slices.Contains(dims, by) || !slices.Contains(dims, stack) {
 		return errForbidden
 	}
 	ctx, loc, now := r.Context(), s.location(r.Context()), s.now()
@@ -248,56 +278,73 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request, v *Viewer) error 
 	if err != nil {
 		return err
 	}
+	divide, err := s.axis(ctx, g, stack)
+	if err != nil {
+		return err
+	}
 	model, err := s.axis(ctx, g, "model")
 	if err != nil {
 		return err
 	}
 	var total sum
 	partOf := g.parts(by)
-	rows := map[string]*usageRow{}
-	models := map[string]string{}
+	rows, series := map[string]*usageRow{}, map[string]*usageRow{}
 	missing := map[string]bool{}
+	place := func(in map[string]*usageRow, a *axis, c cell) *usageRow {
+		k := a.key(c)
+		if in[k] == nil {
+			in[k] = &usageRow{Key: k, Name: a.name(k)}
+			if f := c.factor; a.by == "model" {
+				in[k].Factor = &f
+			}
+		}
+		return in[k]
+	}
 	count := func(c cell) {
 		if !filters.pass(c) {
 			return
 		}
-		k := split.key(c)
-		if rows[k] == nil {
-			rows[k] = &usageRow{Key: k, Name: split.name(k)}
+		row := place(rows, split, c)
+		if row.Column == nil {
+			x := newColumn()
+			row.Column = &x
 		}
-		rows[k].add(c.tokens, c.rate, c.priced)
+		row.add(c)
+		row.Column.add(place(series, divide, c).Key, c)
 		part := partOf(c)
-		i := slices.IndexFunc(rows[k].Parts, func(p *usageRow) bool { return p.Key == part.Key })
+		i := slices.IndexFunc(row.Parts, func(p *usageRow) bool { return p.Key == part.Key })
 		if i < 0 {
-			i = len(rows[k].Parts)
-			rows[k].Parts = append(rows[k].Parts, &part)
+			i = len(row.Parts)
+			row.Parts = append(row.Parts, &part)
 		}
-		rows[k].Parts[i].add(c.tokens, c.rate, c.priced)
-		total.add(c.tokens, c.rate, c.priced)
-		models[c.model] = model.name(c.model)
+		row.Parts[i].add(c)
+		total.add(c)
 		if !c.priced {
-			missing[models[c.model]] = true
+			missing[model.name(c.model)] = true
 		}
 	}
 	expr, dayOf := dayKey(chart, to)
 	daily, add := calendar(chart, to, now)
-	open := map[string]func(string, cell) bool{} // rows that want a chart, too; made when needed
+	open := map[string]func(day, part string, c cell) bool{} // rows that want a chart, too; made when needed
 	for _, k := range r.Form["open"] {
 		open[k] = nil
 	}
 	draw := func(c cell) {
-		day := dayOf(c.key)
-		if !filters.pass(c) || !add(day, c) {
+		if !filters.pass(c) {
 			return
 		}
-		models[c.model] = model.name(c.model)
+		day, part := dayOf(c.key), place(series, divide, c)
+		if !add(day, part.Key, c) {
+			return
+		}
+		part.add(c)
 		k := split.key(c)
 		if add, wanted := open[k]; wanted && rows[k] != nil {
 			if add == nil {
 				rows[k].Daily, add = calendar(chart, to, now)
 				open[k] = add
 			}
-			add(day, c)
+			add(day, part.Key, c)
 		}
 	}
 	seen, each := rights{Usage: true}, func(c cell) { count(c); draw(c) }
@@ -311,7 +358,7 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request, v *Viewer) error 
 		return err
 	}
 	bySize := func(a, b *usageRow) int {
-		return cmp.Or(cmp.Compare(b.Total(), a.Total()), cmp.Compare(a.Key, b.Key))
+		return cmp.Or(cmp.Compare(b.Weighted, a.Weighted), cmp.Compare(b.Total(), a.Total()), cmp.Compare(a.Key, b.Key))
 	}
 	list := slices.AppendSeq([]*usageRow{}, maps.Values(rows))
 	slices.SortFunc(list, bySize)
@@ -326,10 +373,15 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request, v *Viewer) error 
 		}
 		slices.SortFunc(row.Parts, bySize)
 	}
+	layers, names := []layer{}, map[string]string{} // the largest first
+	for _, x := range slices.SortedFunc(maps.Values(series), bySize) {
+		layers, names[x.Key] = append(layers, layer{x.Key, x.Name, x.Factor}), x.Name
+	}
 	date := func(t time.Time) string { return t.In(loc).Format(time.DateOnly) }
-	return reply(w, map[string]any{"by": by, "from": date(from), "to": date(to.Add(-time.Second)), "today": date(now),
-		"total": total, "rows": list, "daily": daily, "models": models, "unpriced": slices.Sorted(maps.Keys(missing)),
-		"choices": filters.choices(), "timezone": loc.String()})
+	return reply(w, map[string]any{"by": by, "stack": stack, "from": date(from), "to": date(to.Add(-time.Second)), "today": date(now),
+		"total": total, "rows": list, "daily": daily, "series": layers, "unpriced": slices.Sorted(maps.Keys(missing)),
+		"choices": filters.choices(), "timezone": loc.String(),
+		"models": names}) // pages of 0.2.3 that are still open need these to draw, and only then load the new files
 }
 
 const maxDays = 3660

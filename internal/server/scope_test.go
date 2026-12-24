@@ -229,7 +229,9 @@ func (o oracle) check(t *testing.T, b *browser, query, where string) {
 		}
 	}
 
-	wants := []struct{ by, want string }{{"model", "u"}, {"app", "u"}, {"account", "ua"}, {"pool", "uqa"}, {"device", "ud"}, {"user", "u"}}
+	type dim struct{ by, want string }
+	wants := []dim{{"model", "u"}, {"app", "u"}, {"account", "ua"}, {"pool", "uqa"}, {"device", "ud"}, {"user", "u"}}
+	allowed := func(d dim) bool { return o.anywhere(short[d.want], d.by == "user") }
 	row := func(by, want string, s spot) string { // that something belongs to
 		switch {
 		case by == "model":
@@ -254,17 +256,17 @@ func (o oracle) check(t *testing.T, b *browser, query, where string) {
 	type filter struct{ by, want, key, name string }
 	look := func(by, want string, only []filter) map[string][]option {
 		t.Helper()
-		var u struct {
-			Total   sum
-			Rows    []usageRow
-			Daily   []dayRow
-			Choices map[string][]option
+		var u usagePage
+		stack := wants[o.r.IntN(len(wants))] // what the columns are divided by
+		if allowed(dim{by, want}) && !allowed(stack) {
+			get("/api/usage?by="+by+"&stack="+stack.by, false, nil)
+			stack = wants[0]
 		}
-		path := "/api/usage?by=" + by
+		path := "/api/usage?by=" + by + "&stack=" + stack.by
 		for _, f := range only {
 			path += "&" + f.by + "=" + url.QueryEscape(f.key)
 		}
-		text, ok := get(path, o.anywhere(short[want], by == "user"), &u)
+		text, ok := get(path, allowed(dim{by, want}), &u)
 		if !ok {
 			return nil
 		}
@@ -272,7 +274,8 @@ func (o oracle) check(t *testing.T, b *browser, query, where string) {
 			return !slices.ContainsFunc(only, func(f filter) bool { return f.by != except && row(f.by, f.want, s) != f.name })
 		}
 		expected, names, total, users, everyone := map[string]int64{}, map[string]bool{}, int64(0), map[string]bool{}, map[string]bool{}
-		offered := map[string]bool{} // by dimension and name, and whether it would show nothing
+		divided, days := map[[2]string]int64{}, map[string]int64{} // parts of the rows, and of all days together
+		offered := map[string]bool{}                               // by dimension and name, and whether it would show nothing
 		for _, s := range o.spots {
 			if !o.may(s, short["u"]) {
 				continue
@@ -292,6 +295,10 @@ func (o oracle) check(t *testing.T, b *browser, query, where string) {
 			total += s.tokens
 			users[s.user] = true
 			names[row(by, want, s)] = true
+			part := row(stack.by, stack.want, s)
+			divided[[2]string{row(by, want, s), part}] += s.tokens
+			days[part] += s.tokens
+			names[part] = true
 			if by != "model" { // details
 				names[s.device] = names[s.device] || o.may(s, short["ud"])
 				names[mail(s.account)] = names[mail(s.account)] || o.may(s, short["ua"])
@@ -302,8 +309,15 @@ func (o oracle) check(t *testing.T, b *browser, query, where string) {
 				names[name] = true
 			}
 		}
+		partName := map[string]string{}
+		for _, x := range u.Series {
+			partName[x.Key] = plain(x.Name)
+		}
 		got := map[string]int64{}
 		for _, r := range u.Rows {
+			for k, n := range r.Column.Tokens {
+				divided[[2]string{plain(r.Name), partName[k]}] -= n
+			}
 			if _, twice := got[r.Name]; twice {
 				t.Errorf("%s: %s: two rows for %s", where, path, r.Name)
 			}
@@ -319,12 +333,20 @@ func (o oracle) check(t *testing.T, b *browser, query, where string) {
 		if !maps.Equal(got, expected) || u.Total.Input != total {
 			t.Fatalf("%s: %s: %v (total %d), want %v (total %d)", where, path, got, u.Total.Input, expected, total)
 		}
-		days := int64(0)
 		for _, d := range u.Daily {
-			days += d.Tokens["gemini-4-neon"]
+			for k, n := range d.Tokens {
+				days[partName[k]] -= n
+			}
 		}
-		if days != total {
-			t.Fatalf("%s: %s: %d in the chart, %d in all", where, path, days, total)
+		for name, n := range days {
+			if n != 0 {
+				t.Fatalf("%s: %s: the part %q of the days is off by %d", where, path, name, n)
+			}
+		}
+		for names, n := range divided {
+			if n != 0 {
+				t.Fatalf("%s: %s: the part %q of a row is off by %d", where, path, names, n)
+			}
 		}
 		shown := map[string]bool{}
 		for dim, list := range u.Choices {

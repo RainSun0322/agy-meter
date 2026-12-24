@@ -761,10 +761,7 @@ func (s *Server) listPrices(w http.ResponseWriter, r *http.Request, v *Viewer) e
 	out := []*priceView{}
 	covered := map[string]bool{}
 	add := func(model, name string, used bool) {
-		p := &priceView{Model: model, Name: name, Family: family(model), Used: used, Factor: 1, Rows: []price{}}
-		if f, ok := factor[model]; ok {
-			p.Factor = f
-		}
+		p := &priceView{Model: model, Name: name, Family: family(model), Used: used, Factor: factor.of(model), Rows: []price{}}
 		for _, a := range aliases(model) {
 			if !covered[a] {
 				p.Rows = append(p.Rows, all[a]...)
