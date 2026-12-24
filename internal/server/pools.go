@@ -143,7 +143,7 @@ func (s *Server) loadPools(ctx context.Context) ([]*pool, error) {
 	var all []*pool
 	index := map[int64]*pool{}
 	for rows.Next() {
-		p := &pool{raw: map[int64]map[string]*gauge{}}
+		p := &pool{Gauges: []*gauge{}, raw: map[int64]map[string]*gauge{}} // some never had a reading
 		if err := rows.Scan(&p.ID, &p.Name, &p.Plan, &p.Units, &p.members); err != nil {
 			return nil, err
 		}

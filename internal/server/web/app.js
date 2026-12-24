@@ -115,7 +115,7 @@ function remaining(v) {
   const to = text => el('a', { href: '#/quota', class: 'sm' }, text);
   const all = v.pools.length === 1 || v.counted === v.pools.length;
   return card('剩余额度', !all && to(v.counted ? `${v.counted} / ${v.pools.length} 个额度池` : admin() ? '设置套餐' : '查看'),
-    tiles.length > 0 && el('div', { class: 'tiles' }, tiles), !v.pools.length && none('没有数据'),
+    tiles.length > 0 && el('div', { class: 'tiles' }, tiles), !v.pools.some(p => p.gauges.length) && none('没有数据'),
     v.pools.length > 1 && low.length > 0 && el('ul', { class: 'low' }, low.slice(0, 5).map(({ p, g }) =>
       el('li', {}, warning(g.remaining), el('strong', {}, p.name), bucketName(g), el('strong', {}, pct(g.remaining)), el('span', { class: 'mute' }, reset(g))))));
 }

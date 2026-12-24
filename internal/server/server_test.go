@@ -355,6 +355,16 @@ func TestQuotaIsNotAddedUpWithinAFamily(t *testing.T) {
 	}
 }
 
+// An account is known before its quota is, and for good if nothing may ask for it.
+func TestAccountWithoutReadings(t *testing.T) {
+	w := newWorld(t)
+	w.device(0, "pc").send(api.Report{Accounts: []api.Account{acct("main", true)}, Usage: []api.Call{w.call(1, "main", "gemini-4-neon", 5, 0)}})
+	w.plan("m***n@gmail.com", "pro")
+	if _, text := w.admn.do("GET", "/api/pools", ""); !strings.Contains(text, `"gauges":[]`) || !strings.Contains(text, `"totals":[]`) {
+		t.Error("the panel expects lists:", text)
+	}
+}
+
 func TestIndependentVerdictSticks(t *testing.T) {
 	w := newWorld(t)
 	a, b := w.device(0, "a"), w.device(0, "b")
