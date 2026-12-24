@@ -63,21 +63,25 @@ Finally, there is the usage from before the installation. Conversation records d
 
 The smallest unit is a single model call. For each one, the client reads the input, cache reads, cache writes and output from agy's conversation database; the output includes thinking. Every call carries a unique id assigned by agy, so copying a conversation, or having the same conversation on several devices, does not count anything twice. The server adds the calls up in five-minute slots and does not keep them individually.
 
-"总 token" (total tokens) in the panel is the sum of those four figures. The total that agy shows leaves out cache reads and is therefore smaller. "成本" (cost) applies the official API prices. It is a yardstick for comparison, not what you are charged.
+"总 token" (total tokens) in the panel is the sum of those four figures. The total that agy shows leaves out cache reads and is therefore smaller.
+
+There are two figures for the cost. "API 成本" (API cost) applies the official API prices. "套餐加权成本" (plan-weighted cost) multiplies that by the quota factor you have set for each model. It comes closer to how the quota is really used up, so the shares (占比) and the order of the tables follow it. The small figure next to the name of a model, in tables and legends, is its factor, which is left out if it is 1. Until you set any factor, both costs are the same. They are yardsticks for comparison, not what you are charged.
 
 Usage can be viewed by model, account, quota pool, device and app (应用). An app is the terminal, the desktop app and the IDE, the extensions for VS Code and Visual Studio, T3 Code, or any other editor connected through ACP. Click the arrow in front of a name to open the daily chart of that row alone; you can open several of them to compare. Point at an account or device with a dotted underline to see how much each app used, even for one account on one device.
+
+The chart at the top of the "用量" (usage) page can be turned around. At first it has a column for each day, stacked by model. Switch from "日期" (date) to "模型" (model) next to it, and there is a bar for each model instead; the list beside it stacks them by account (按账号叠加) or by user (按用户叠加), which shows who used how much of each model. If you view usage by account, the switch offers a bar for each account, and so on. The charts of single rows are stacked the same way, so days can be divided by account, too. All of them show tokens at first, and can show the plan-weighted cost or a table (表格) instead.
 
 To look at just a part of the data, pick an account, a device, an app or a model from the lists at the top of the "用量" (usage) page. You can combine them, and all numbers, charts and exported CSV files then cover only that part. "用量" next to an account or device on the "设备与账号" (devices and accounts) page opens the page already filtered. If the data comes from several users, you can also view it by user (用户), or pick just one of them in the top right corner; administrators can pick a group there as well.
 
 Usage is kept until you delete the device or the sub-user in the panel, and with custom dates (自定义) you can look at any part of the history.
 
-The overview and the usage page count by calendar day, whereas the quota page only looks at the current quota window, which starts 5 hours or 7 days before the reset time. It is normal for the two to differ. An account's share is its cost within that window divided by the value of the whole quota. If quota has been used but no matching usage was recorded, the difference appears as "未统计" (not recorded). It usually comes from phones, the web, or devices that are not connected yet. Sub-users see "其他" (others) instead, because it also includes usage that they may not look at.
+The overview and the usage page count by calendar day, whereas the quota page only looks at the current quota window, which starts 5 hours or 7 days before the reset time. It is normal for the two to differ. An account's share is its plan-weighted cost within that window divided by the value of the whole quota. If quota has been used but no matching usage was recorded, the difference appears as "未统计" (not recorded). It usually comes from phones, the web, or devices that are not connected yet. Sub-users see "其他" (others) instead, because it also includes usage that they may not look at.
 
 ## Model prices
 
 Prices are updated from models.dev once a day, or from LiteLLM if that is unavailable, and right away when a new model without a price turns up. A copy of the official prices is built in, so the server also works offline. In the settings you can choose another price source or enter your own price for a model, which always takes precedence. Price changes only affect later usage and leave the history as it is.
 
-For the quota shares, every model counts at its API price by default. If you find that a model uses up quota faster or slower than its price suggests, give it a quota factor (额度倍数) of its own: 2 counts it at twice its price, and 0 means that it uses no quota. The cost figures are not affected.
+For the quota shares, every model counts at its API price by default. If you find that a model uses up quota faster or slower than its price suggests, give it a quota factor (额度倍数) of its own: 2 counts it at twice its price, and 0 means that it uses no quota. The plan-weighted cost uses the same factor, and a change applies to earlier usage as well. The API cost is not affected.
 
 agy sometimes records the same model under different ids. `gemini-4-neon-c`, for example, is simply Gemini 4 Neon. Such ids are priced and counted as one model, while the original records are kept. Point at a model name with a dotted underline, or tap it on a phone, to see the usage of each id.
 

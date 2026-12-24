@@ -1,106 +1,156 @@
-import { card, el, fmt, none, seg, svg, table, usd } from './ui.js';
+import { API_COST, WEIGHTED, apiCost, el, factor, fmt, none, seg, svg, table, unpriced, usd, weightedCost } from './ui.js';
 
-// A model keeps its colour whatever is filtered. Models without a fixed one take a free
-// colour and keep it in this browser until it clashes; beyond six they share grey.
-const FIXED = {
+// Whatever the bars are divided by keeps its colour, no matter what is filtered. The common
+// models have a fixed one. Everything else takes a free colour and keeps it in this browser
+// until it clashes; beyond six they share grey.
+const GREY = 7, FIXED = {
   'gemini-4-helium': 1, 'gemini-helium': 1, 'gemini-4-neon': 2, 'gemini-4-carbon': 3,
   'claude-opus-5-5': 4, 'gemini-4-hydrogen': 5, 'claude-sonnet-5-5': 6,
 };
-export function slots(models) {
+export function slots(u) {
+  const id = key => u.stack === 'model' ? key : `${u.stack}:${key}`, all = u.series.map(s => id(s.key));
   let kept = {};
   try { kept = JSON.parse(localStorage.getItem('colours') || '{}'); } catch { /* private mode */ }
-  const used = new Set(models.map(m => FIXED[m]));
-  const claim = (m, c) => c && !used.has(c) && used.add(c) && (kept[m] = c);
-  const open = models.filter(m => !FIXED[m]).sort().filter(m => !claim(m, kept[m]));
-  for (const m of open) claim(m, [1, 2, 3, 4, 5, 6].find(i => !used.has(i))) || delete kept[m];
+  const used = new Set(all.map(k => FIXED[k]));
+  const claim = (k, c) => c && !used.has(c) && used.add(c) && (kept[k] = c);
+  const open = all.filter(k => !FIXED[k]).filter(k => !claim(k, kept[k]));
+  for (const k of open) claim(k, [1, 2, 3, 4, 5, 6].find(i => !used.has(i))) || delete kept[k];
   try { localStorage.setItem('colours', JSON.stringify(kept)); } catch { /* private mode */ }
-  return m => FIXED[m] || kept[m] || 7;
+  return key => FIXED[id(key)] || kept[id(key)] || GREY;
 }
 
-let asTable = false;
+// What the charts show, and whether they are tables. Both hold for all of them.
+let what = 'tokens', asTable = false;
+const show = v => what === 'cost' ? usd(v) : fmt(v);
 
-// bins sums up long periods by week or by month, so that the columns stay wide enough.
+// bins sums up long periods by week or by month, so that the columns stay wide enough. It also
+// returns how a title begins, and what the dates are.
 function bins(daily) {
   const by = daily.length > 800 ? 'month' : daily.length > 120 ? 'week' : 'day', years = new Set(daily.map(d => d.day.slice(0, 4))).size > 1, out = [];
   for (const d of daily) {
     const [y, m, day] = d.day.split('-').map(Number), monday = new Date(Date.UTC(y, m - 1, day)).getUTCDay() === 1;
     if (!out.length || by === 'day' || by === 'week' && monday || by === 'month' && day === 1) {
-      out.push({ name: (years ? `${y}/` : '') + (by === 'month' ? m : `${m}/${day}`), usd: 0, tokens: {} });
+      out.push({ name: (years ? `${y}/` : '') + (by === 'month' ? m : `${m}/${day}`), usd: 0, tokens: {}, cost: {} });
     }
     const b = out.at(-1);
     b.usd += d.usd;
-    for (const [k, v] of Object.entries(d.tokens)) b.tokens[k] = (b.tokens[k] || 0) + v;
+    for (const k of ['tokens', 'cost']) for (const [s, v] of Object.entries(d[k])) b[k][s] = (b[k][s] || 0) + v;
   }
-  return [{ day: '每日 token', week: '每周 token', month: '每月 token' }[by], out];
+  return [out, ...{ day: ['每日', '日期'], week: ['每周', '开始日期'], month: ['每月', '月份'] }[by]];
 }
 
-// view shows days as columns, each divided by model in the order of the colours, or as a
-// table, whichever was chosen last.
-function view(u, daily) {
-  const slot = slots(Object.keys(u.models)), [title, list] = bins(daily), used = new Set(daily.flatMap(d => Object.keys(d.tokens)));
-  const order = [...used].sort((a, b) => slot(a) - slot(b) || a.localeCompare(b));
-  const series = order.map(m => ({ name: u.models[m], colour: `var(--s${slot(m)})` }));
-  const days = list.map(d => {
-    const by = order.map(m => d.tokens[m] || 0);
-    return { name: d.name, usd: d.usd, by, sum: by.reduce((a, b) => a + b, 0) };
-  });
-  const box = el('div', { class: 'view' });
-  box.fill = () => box.replaceChildren(...asTable ? [sheet(days, series, title)] : [
-    series.length > 1 && el('div', { class: 'legend sm' }, series.map(s => el('span', {}, el('i', { class: 'key', style: `background:${s.colour}` }), s.name))),
-    plot(days, series)].filter(Boolean));
-  if (series.length) box.fill();
-  return [title, series.length > 0 && box];
+const add = parts => Object.values(parts).reduce((a, b) => a + b, 0);
+
+// together makes one part of those that share grey. The tooltip still lists each of them.
+function together(parts) {
+  const rest = parts.filter(p => p.slot === GREY);
+  return rest.length < 2 ? parts : [...parts.filter(p => p.slot !== GREY), { name: `其他（${rest.length}）`, colour: rest[0].colour, v: add(rest.map(p => p.v)) }];
 }
 
-export function daily(u) {
-  const [title, box] = view(u, u.daily);
-  if (!box) return card(title, null, none('没有用量'));
-  return card(title, seg([[false, '图表'], [true, '表格']], asTable, v => {
-    asTable = v;
-    document.querySelectorAll('.view').forEach(x => x.fill());
-  }, '显示方式'), box);
+// view draws bars, each divided in the order of the colours, or lists them in a table.
+function view(u, bars, head, draw, title) {
+  const slot = slots(u), box = el('div', { class: 'view' });
+  const all = u.series.map(s => ({ ...s, slot: slot(s.key) })).sort((a, b) => a.slot - b.slot || a.name.localeCompare(b.name));
+  box.fill = () => {
+    const series = all.filter(s => bars.some(b => b[what][s.key] > 0));
+    const list = bars.map(b => ({ ...b, total: add(b.tokens), weighted: add(b.cost), sum: add(b[what]),
+      parts: series.map(s => ({ ...s, colour: `var(--s${s.slot})`, v: b[what][s.key] || 0 })) }));
+    title?.();
+    if (asTable) return box.replaceChildren(sheet(draw === columns ? list.reverse() : list, head));
+    if (!series.length) return box.replaceChildren(none('没有数据'));
+    const legend = together(list[0].parts).map(s => el('span', {}, el('i', { class: 'key', style: `background:${s.colour}` }), s.name, factor(s)));
+    box.replaceChildren(...legend.length > 1 ? [el('div', { class: 'legend sm' }, legend)] : [], draw(list));
+  };
+  box.fill();
+  return box;
 }
 
-// dailyOf shows the same for one row of the usage.
-export const dailyOf = (u, row) => view(u, row.daily)[1];
+// chart is the card with the days, or with the rows if it is told what they are.
+export function chart(u, rows, ...controls) {
+  const [days, each, head] = bins(u.daily), h2 = el('h2');
+  const bars = rows ? u.rows.map(r => ({ ...r.column, name: r.name, factor: r.factor, unpriced: r.unpriced })) : days;
+  const title = () => h2.textContent = (rows ? `各${rows}` : each) + (what === 'cost' ? WEIGHTED : ' token');
+  title();
+  const any = bars.some(b => add(b.tokens) > 0), fill = () => document.querySelectorAll('.view').forEach(x => x.fill());
+  return el('section', { class: 'card' }, el('header', {}, h2, el('div', { class: 'acts' }, controls, any && [
+    seg([['tokens', 'token'], ['cost', WEIGHTED]], what, v => { what = v; fill(); }, '指标'),
+    seg([[false, '图表'], [true, '表格']], asTable, v => { asTable = v; fill(); }, '显示方式'),
+  ])), any ? view(u, bars, rows || head, rows ? lanes : columns, title) : none('没有用量'));
+}
 
-const sheet = (days, series, title) => table([...days].reverse(), [
-  [title.startsWith('每月') ? '月份' : title.startsWith('每周') ? '开始日期' : '日期', d => d.name], ['成本', d => usd(d.usd), 'num'], ['合计', d => fmt(d.sum), 'num'],
-  ...series.map((s, i) => [s.name, d => d.by[i] ? fmt(d.by[i]) : '–', 'num']),
+// dailyOf shows the days of one row.
+export function dailyOf(u, row) {
+  const [days, , head] = bins(row.daily);
+  return view(u, days, head, columns);
+}
+
+const sheet = (bars, head) => table(bars, [
+  [head, b => [b.name, factor(b)]], [WEIGHTED, weightedCost, 'num'], [API_COST, apiCost, 'num'], ['总 token', b => fmt(b.total), 'num'],
+  ...bars[0].parts.map((s, i) => [[s.name, factor(s)], b => b.parts[i].v ? show(b.parts[i].v) : '–', 'num']),
 ]);
+
+// explain fills the tooltip of a bar.
+function explain(tip, b, parts) {
+  const more = [what === 'cost' ? ['总 token', fmt(b.total)] : [WEIGHTED, weightedCost(b)], [API_COST, apiCost(b)]];
+  tip.replaceChildren(el('div', {}, el('strong', {}, b.name), el('strong', {}, show(b.sum))),
+    ...parts.map(p => el('div', {}, el('span', { style: `--c:${p.colour}` }, p.name), el('strong', {}, show(p.v)))),
+    ...more.map(([name, v]) => el('div', { class: 'mute' }, name, el('strong', {}, v))));
+  tip.hidden = false;
+}
+
+// lanes grow to the right, which leaves room for names of any length.
+function lanes(bars) {
+  const most = Math.max(...bars.map(b => b.sum)), tip = el('div', { class: 'tip', hidden: true });
+  const box = el('div', { class: 'lanes' }, bars.sort((a, b) => b.sum - a.sum).map(b => {
+    const parts = b.parts.filter(p => p.v > 0), text = what === 'cost' && unpriced(b) ? apiCost(b) : show(b.sum);
+    const lane = el('div', { class: 'lane', role: 'img', tabindex: 0, 'aria-label': `${b.name} ${text}` }, el('span', {}, b.name, factor(b)),
+      el('div', {}, el('div', { style: `width:calc((100% - 74px)*${b.sum / most})` }, together(parts).map(p => el('i', { style: `flex-grow:${p.v / b.sum * 100};--c:${p.colour}` }))), el('span', {}, text)));
+    const at = x => {
+      const a = lane.getBoundingClientRect(), h = tip.offsetHeight, up = a.bottom + h > innerHeight && a.top > h;
+      tip.style.top = lane.offsetTop + (up ? -h : lane.offsetHeight) + 'px';
+      tip.style.left = Math.max(0, Math.min(x, box.clientWidth - tip.offsetWidth)) + 'px';
+    };
+    const open = () => { explain(tip, b, parts); at(lane.lastChild.offsetLeft); }, hide = () => tip.hidden = true;
+    lane.addEventListener('pointermove', ev => at(ev.clientX - box.getBoundingClientRect().left + 14));
+    for (const [k, f] of [['pointerenter', open], ['focus', open], ['pointerleave', hide], ['blur', hide]]) lane.addEventListener(k, f);
+    return lane;
+  }), tip);
+  return box;
+}
 
 const HEIGHT = 220, TOP = 8, BOTTOM = 22, LEFT = 44;
 
-function plot(days, series) {
-  const max = Math.max(1, ...days.map(d => d.sum)), size = 10 ** Math.floor(Math.log10(max / 3));
+function tick(v) {
+  const short = v < 1e4 ? v.toLocaleString('en-US', { maximumFractionDigits: 4 }) : fmt(v).replace(/\.0+(?=[KMB])/, '').replace(/(\.\d)0(?=[KMB])/, '$1');
+  return what === 'cost' ? '$' + short : short;
+}
+
+function columns(bars) {
+  const max = Math.max(...bars.map(b => b.sum)), size = 10 ** Math.floor(Math.log10(max / 3));
   const step = [1, 2, 2.5, 5, 10].map(x => x * size).find(x => max / x <= 4) || max, top = Math.ceil(max / step) * step;
   const y = v => TOP + (HEIGHT - TOP - BOTTOM) * (1 - v / top);
-  const tick = v => v ? fmt(v).replace(/\.0+(?=[KMB])/, '').replace(/(\.\d)0(?=[KMB])/, '$1') : '0';
   const box = el('div', { class: 'plot' });
 
-  function column(d, i, slotWidth, width, tip) {
+  function column(b, i, slotWidth, width, tip) {
     const bar = Math.min(24, Math.max(2, slotWidth * .62)), x = LEFT + slotWidth * i + (slotWidth - bar) / 2;
-    const g = svg('g', { class: 'col', tabindex: 0, 'aria-label': `${d.name} ${fmt(d.sum)}` },
+    const g = svg('g', { class: 'col', tabindex: 0, 'aria-label': `${b.name} ${show(b.sum)}` },
       svg('rect', { class: 'hit', x: LEFT + slotWidth * i, y: TOP, width: slotWidth, height: HEIGHT - TOP - BOTTOM, rx: 4 }));
-    const parts = series.map((s, j) => ({ ...s, v: d.by[j] })).filter(p => p.v > 0);
+    const parts = b.parts.filter(p => p.v > 0), pieces = together(parts);
     let below = 0;
-    parts.forEach((p, n) => {
+    pieces.forEach((p, n) => {
       const gap = n ? Math.max(0, Math.min(2, y(below) - y(below + p.v) - .5)) : 0, from = y(below) - gap;
-      const h = Math.max(.5, from - y(below + p.v)), r = n === parts.length - 1 ? Math.min(4, h, bar / 2) : 0, to = from - h;
+      const h = Math.max(.5, from - y(below + p.v)), r = n === pieces.length - 1 ? Math.min(4, h, bar / 2) : 0, to = from - h;
       g.append(svg('path', { fill: p.colour, d: `M${x},${from}V${to + r}Q${x},${to} ${x + r},${to}H${x + bar - r}Q${x + bar},${to} ${x + bar},${to + r}V${from}Z` }));
       below += p.v;
     });
-    const show = () => {
-      tip.replaceChildren(el('div', {}, el('strong', {}, d.name), el('strong', {}, fmt(d.sum))),
-        ...[...parts].reverse().map(p => el('div', {}, el('span', { style: `--c:${p.colour}` }, p.name), el('strong', {}, fmt(p.v)))),
-        el('div', { class: 'mute' }, '成本', el('strong', {}, usd(d.usd))));
-      tip.hidden = false;
+    const open = () => {
+      explain(tip, b, [...parts].reverse());
       tip.style.top = Math.min(4, HEIGHT - tip.offsetHeight) + 'px'; // a long list grows upwards
       const right = x + bar + 8, w = tip.offsetWidth;
       tip.style.left = Math.max(0, right + w > width ? x - w - 8 : right) + 'px';
     };
     const hide = () => tip.hidden = true;
-    for (const [k, f] of [['pointerenter', show], ['focus', show], ['pointerleave', hide], ['blur', hide]]) g.addEventListener(k, f);
+    for (const [k, f] of [['pointerenter', open], ['focus', open], ['pointerleave', hide], ['blur', hide]]) g.addEventListener(k, f);
     return [g, x + bar / 2];
   }
 
@@ -109,16 +159,16 @@ function plot(days, series) {
     const width = box.clientWidth;
     if (!width || width === painted) return;
     painted = width;
-    const slotWidth = (width - LEFT) / days.length, every = Math.ceil(days.length / (width < 480 ? 5 : 8));
-    const g = svg('svg', { role: 'img', 'aria-label': 'token 用量' }), tip = el('div', { class: 'tip', hidden: true });
+    const slotWidth = (width - LEFT) / bars.length, every = Math.ceil(bars.length / (width < 480 ? 5 : 8));
+    const g = svg('svg', { role: 'img', 'aria-label': '用量' }), tip = el('div', { class: 'tip', hidden: true });
     for (let v = 0; v <= top * 1.001; v += step) {
       g.append(svg('line', { x1: LEFT, x2: width, y1: y(v), y2: y(v), stroke: 'var(--bd)' }), svg('text', { x: LEFT - 6, y: y(v) + 4, 'text-anchor': 'end' }, tick(v)));
     }
-    days.forEach((d, i) => {
-      const [col, middle] = column(d, i, slotWidth, width, tip);
+    bars.forEach((b, i) => {
+      const [col, middle] = column(b, i, slotWidth, width, tip);
       g.append(col);
-      const room = width - d.name.length * 3.2; // keeps the last date inside
-      if ((days.length - 1 - i) % every === 0) g.append(svg('text', { x: Math.min(middle, room), y: HEIGHT - 6, 'text-anchor': 'middle' }, d.name));
+      const room = width - b.name.length * 3.2; // keeps the last date inside
+      if ((bars.length - 1 - i) % every === 0) g.append(svg('text', { x: Math.min(middle, room), y: HEIGHT - 6, 'text-anchor': 'middle' }, b.name));
     });
     box.replaceChildren(g, tip);
   }

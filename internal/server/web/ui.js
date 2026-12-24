@@ -72,6 +72,13 @@ export function ago(t) {
 
 export const date = t => new Date(t * 1000).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 
+/* ---------- costs ---------- */
+export const API_COST = 'API 成本', WEIGHTED = '套餐加权成本';
+export const unpriced = r => r.unpriced && !r.usd; // nobody knows what it cost, which is not the same as nothing
+export const apiCost = r => unpriced(r) ? '无单价' : usd(r.usd);
+export const weightedCost = r => unpriced(r) ? '–' : usd(r.weighted);
+export const factor = r => r.factor !== undefined && r.factor !== 1 && el('sub', {}, `${r.factor}x`);
+
 /* ---------- controls ---------- */
 export const button = (text, onclick, kind = '') => el('button', { type: 'button', class: `btn ${kind}`, onclick }, text);
 export const link = (text, onclick) => el('button', { type: 'button', class: 'link', onclick }, text);

@@ -99,6 +99,9 @@ details summary{margin:10px 0;color:var(--mfg);cursor:pointer}
 .state::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--c)}
 .low{display:grid;gap:6px;margin-top:18px;border-top:1px solid var(--bd);padding-top:14px;list-style:none}
 .low li{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 12px}
+.sums{grid-template-columns:repeat(4,minmax(0,1fr))}
+.note{white-space:nowrap} /* applies to the figure next to it as well */
+@media (min-width:1080px){.sums{grid-template-columns:repeat(8,minmax(0,1fr))}}
 @media (max-width:480px){.tiles{grid-template-columns:1fr 1fr}}
 
 /* tables */
@@ -115,6 +118,7 @@ tbody>tr:last-child>*{border-bottom:0;padding-bottom:0}
 input:disabled{cursor:default;opacity:.5}
 td.wrap,td .wrap{min-width:180px;white-space:normal}
 .key{display:inline-block;width:10px;height:10px;margin-right:8px;border-radius:3px;vertical-align:-1px}
+sub{margin-left:4px;color:var(--mfg);font-size:max(10px,.8em);line-height:0}
 .share{height:4px;min-width:120px;margin-top:6px;border-radius:2px;background:var(--mut);overflow:hidden}
 .share i{display:block;height:100%;border-radius:2px}
 
@@ -180,6 +184,19 @@ tr:has(+.below)>*{border-bottom:0}
 .tip div{display:flex;align-items:center;justify-content:space-between;gap:16px}
 .tip span{display:flex;align-items:center;gap:7px;color:var(--mfg)}
 .tip span::before{content:"";width:10px;height:2px;background:var(--c)}
+
+.lanes{position:relative;display:grid;grid-template-columns:fit-content(38%) minmax(0,1fr);column-gap:16px}
+.lane{display:grid;grid-column:1/-1;grid-template-columns:subgrid;align-items:center;margin:0 -8px;border-radius:6px;padding:5px 8px}
+.lane:hover,.lane:focus{outline:none;background:var(--mut)}
+.lane>span{overflow-wrap:anywhere}
+.lane>div{display:flex;align-items:center;gap:10px;font-variant-numeric:tabular-nums}
+.lane>div>div{display:flex;flex:none;height:18px;border-radius:0 4px 4px 0;overflow:hidden}
+.lane i{flex:0 1 0;background:var(--c)}
+.lane i+i{background:linear-gradient(90deg,transparent min(2px,40%),var(--c) 0)} /* the gap in a stack */
+@media (max-width:600px){
+  .lane{grid-template-columns:1fr}
+  .card>header>.acts:last-child:not(:first-child){margin-left:0}
+}
 
 /* forms */
 .lbl,legend{display:block;margin-bottom:6px;padding:0;font-weight:600}

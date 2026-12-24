@@ -1,8 +1,8 @@
 import {
-  $, ago, ask, button, card, closeDetails, code, copyable, date, details, detailsOpen, el, fmt, level, link, meter,
-  none, now, pct, seg, select, show, span, sub, swap, table, toast, total, usd,
+  $, API_COST, WEIGHTED, ago, apiCost, ask, button, card, closeDetails, code, copyable, date, details, detailsOpen, el, factor,
+  fmt, level, link, meter, none, now, pct, seg, select, show, span, sub, swap, table, toast, total, unpriced, usd, weightedCost,
 } from './ui.js';
-import { daily, dailyOf, paint, slots } from './charts.js';
+import { chart, dailyOf, paint, slots } from './charts.js';
 
 const FAMILY = { gemini: 'Gemini', '3p': 'Claude/GPT' };
 const WINDOW = { '5h': '5 小时', daily: '每日', weekly: '每周' };
@@ -15,8 +15,9 @@ const bucketName = (b, gap = ' ') => (FAMILY[b.family] || b.family) + gap + (WIN
 // eyes. "only" is the filter in the header: a group like g3, or a user like u5. get applies
 // both, so it is only for the pages that show the filter. Without days, usage is shown for the
 // dates from "from" to "to"; "seen" is the usage shown last. "pick" has what the usage page is
-// narrowed to, by dimension, and "open" the rows with a chart, as [dimension, key].
-const S = { me: null, as: null, only: '', days: 7, from: '', to: '', seen: {}, by: 'model', pick: {}, open: [], user: 0, code: null, os: 'unix', auto: true };
+// narrowed to, by dimension, and "open" the rows with a chart, as [dimension, key]. The columns
+// of the usage page are days, or the rows if "across" is set, and divided by "stack".
+const S = { me: null, as: null, only: '', days: 7, from: '', to: '', seen: {}, by: 'model', across: false, stack: 'model', pick: {}, open: [], user: 0, code: null, os: 'unix', auto: true };
 try { S.auto = localStorage.getItem('auto') !== 'off'; } catch { /* private mode */ }
 const self = () => S.as || S.me, can = () => self().can;
 const admin = () => !S.as && S.me.user.admin;
@@ -93,9 +94,9 @@ function controls(...more) {
   return bar;
 }
 
-async function getUsage(by, pick = {}) {
+async function getUsage(by, stack, pick = {}) {
   const [first, last] = [S.from, S.to].sort(); // they may be entered in any order
-  return S.seen = await get('/api/usage', [['by', by], ...S.days ? [['days', S.days]] : [['from', first], ['to', last]],
+  return S.seen = await get('/api/usage', [['by', by], ['stack', stack], ...S.days ? [['days', S.days]] : [['from', first], ['to', last]],
     ...S.open.filter(([dim]) => dim === by).map(([, key]) => ['open', key]), ...Object.entries(pick).map(([dim, x]) => [dim, x.key])]);
 }
 
@@ -125,24 +126,24 @@ function remaining(v) {
 
 function kpis(u) {
   const t = u.total, missing = u.unpriced || [], left = missing.length > 1 ? `不含 ${missing.length} 个模型` : `不含 ${missing[0]}`;
-  return card(null, null, el('div', { class: 'tiles' },
-    tile('成本', usd(t.usd), missing.length > 0 && sub(admin() ? el('a', { href: '#/settings', title: missing.join('、') }, left) : left)),
-    tile('总 token', fmt(total(t))), tile('调用', fmt(t.calls)), tile('输入', fmt(t.input)),
+  return card(null, null, el('div', { class: 'tiles sums' },
+    tile(WEIGHTED, usd(t.weighted), missing.length > 0 && el('div', { class: 'sm mute note' }, admin() ? el('a', { href: '#/settings', title: missing.join('、') }, left) : left)),
+    tile(API_COST, usd(t.usd)), tile('总 token', fmt(total(t))), tile('调用', fmt(t.calls)), tile('输入', fmt(t.input)),
     tile('缓存读取', fmt(t.cache_read)), tile('缓存写入', fmt(t.cache_write)), tile('输出', fmt(t.output))));
 }
 
 async function overview() {
-  const p = can(), [v, u] = await Promise.all([p.quota && get('/api/pools'), p.usage && getUsage('model')]);
+  const p = can(), [v, u] = await Promise.all([p.quota && get('/api/pools'), p.usage && getUsage('model', 'model')]);
   if (admin() && !S.only && !v.pools.length && !u.rows.length) {
     return card(null, null, el('div', { class: 'empty' }, none('没有数据'), button('添加设备', addDevice, 'primary')));
   }
-  return [v && remaining(v), u && [controls(), kpis(u), daily(u), breakdown(u)]];
+  return [v && remaining(v), u && [controls(), kpis(u), chart(u), breakdown(u)]];
 }
 
 /* ---------- usage ---------- */
 const figure = (name, key) => [name, r => r[key] ? fmt(r[key]) : '–', 'num'];
-const FIGURES = [figure('输入', 'input'), figure('缓存读取', 'cache_read'), figure('缓存写入', 'cache_write'), figure('输出', 'output'), figure('调用', 'calls'),
-  ['成本', r => r.unpriced && !r.usd ? '无单价' : usd(r.usd), 'num']];
+const figures = rows => [figure('输入', 'input'), figure('缓存读取', 'cache_read'), rows.some(r => r.cache_write) && figure('缓存写入', 'cache_write'), // few models have any
+  figure('输出', 'output'), figure('调用', 'calls'), [API_COST, apiCost, 'num'], [WEIGHTED, weightedCost, 'num']];
 const ID = name => ['ID', x => [el('code', {}, x.key), x.name && x.name !== name && sub(x.name)]];
 
 // fold opens and closes the chart below a row.
@@ -157,23 +158,25 @@ const fold = (u, r) => el('button', { type: 'button', class: 'fold', 'aria-expan
 
 function breakdown(u) {
   if (!u.rows.length) return null;
-  const slot = slots(Object.keys(u.models)), all = u.rows.reduce((a, r) => a + total(r), 0) || 1, most = total(u.rows[0]) || 1;
-  const colour = r => u.by === 'model' ? `var(--s${slot(r.key)})` : 'var(--pri)';
+  const slot = slots(u), coloured = u.stack === u.by; // like in the chart
+  const colour = r => coloured ? `var(--s${slot(r.key)})` : 'var(--pri)', most = u.rows[0].weighted || 1;
   const parts = r => u.by === 'model' ? [ID(r.name)]
     : [['用户', 'user'], ['账号', 'account'], ['设备', 'device'], ['应用', 'app']].filter(([, k]) => r.parts.some(p => p[k])).map(([name, k]) => [name, p => p[k]]);
   const several = u.rows.length > 1; // otherwise the chart is the one above
   return card(null, null, table(u.rows, [
     [DIMS[u.by], r => el('div', { class: 'head' }, several && fold(u, r), el('div', {},
-      u.by === 'model' && el('i', { class: 'key', style: `background:${colour(r)}` }),
-      r.parts ? details(r.name, () => table(r.parts, [...parts(r), ...FIGURES])) : r.name,
-      el('div', { class: 'share' }, el('i', { style: `width:${total(r) / most * 100}%;background:${colour(r)}` }))))],
-    ['占比', r => pct(total(r) / all), 'num'], ...FIGURES], r => several && r.daily && isOpen(u, r) && dailyOf(u, r)));
+      coloured && el('i', { class: 'key', style: `background:${colour(r)}` }),
+      r.parts ? details(r.name, () => table(r.parts, [...parts(r), ...figures(r.parts)])) : r.name, factor(r),
+      el('div', { class: 'share' }, el('i', { style: `width:${r.weighted / most * 100}%;background:${colour(r)}` }))))],
+    ['占比', r => u.total.weighted && !unpriced(r) ? pct(r.weighted / u.total.weighted) : '–', 'num'],
+    ...figures(u.rows)], r => several && r.daily && isOpen(u, r) && dailyOf(u, r)));
 }
 
 function csv(u) {
-  const byModel = u.by === 'model', head = [DIMS[u.by], '调用', '输入', '缓存读取', '缓存写入', '输出', '其中思考', '成本（美元）', byModel && 'ID'];
+  const byModel = u.by === 'model';
+  const head = [DIMS[u.by], '调用', '输入', '缓存读取', '缓存写入', '输出', '其中思考', `${API_COST}（美元）`, byModel && '额度倍数', `${WEIGHTED}（美元）`, byModel && 'ID'];
   const rows = u.rows.map(r => [r.name, r.calls, r.input, r.cache_read, r.cache_write, r.output, r.thinking, r.usd.toFixed(4),
-    byModel && (r.parts || [r]).map(p => p.key).join(' ')]);
+    byModel && r.factor, r.weighted.toFixed(4), byModel && (r.parts || [r]).map(p => p.key).join(' ')]);
   const quote = v => { // a leading = + - @ would be run as a formula
     const risky = /^[=+\-@]/.test(v);
     return risky || /[",\n]/.test(v) ? `"${risky ? "'" : ''}${v.replaceAll('"', '""')}"` : v;
@@ -187,9 +190,11 @@ function csv(u) {
 let split = null; // the choice of dimensions
 const toCSV = button('导出 CSV', () => csv(S.seen), 'end');
 
+const dimsOf = ({ dims, users, groups = [] }) => Object.entries(DIMS).filter(([k]) =>
+  dims.includes(k) && (k !== 'user' || users.length > 1) && (k !== 'group' || groups.length > 1));
+
 function dimensions() {
-  const { dims: allowed, users, groups = [] } = self(), pointless = [users.length < 2 && 'user', groups.length < 2 && 'group'];
-  const dims = Object.entries(DIMS).filter(([k]) => allowed.includes(k) && !pointless.includes(k));
+  const dims = dimsOf(self());
   if (!dims.some(([k]) => k === S.by)) S.by = 'model';
   if (split?.names !== String(dims)) split = Object.assign(seg(dims, S.by, k => { S.by = k; draw(); }, '统计维度'), { names: String(dims) });
   split.show(S.by);
@@ -222,11 +227,20 @@ function filters() {
   return shown.length > 0 && picks;
 }
 
+// layers returns what the columns can be divided by, and what they are. A row is not divided
+// by what it is itself.
+function layers() {
+  const dims = dimsOf(self()).filter(([k]) => !S.across || k !== S.by);
+  return [dims, (dims.find(([k]) => k === S.stack) || dims[0])[0]];
+}
+
 async function usage() {
   const by = dimensions();
   filters(); // drops those that are no longer allowed
-  const u = await getUsage(S.by, S.pick);
-  return [controls(by, u.rows.length > 0 && toCSV, filters()), kpis(u), daily(u), breakdown(u)];
+  const [dims, stack] = layers(), u = await getUsage(S.by, stack, S.pick);
+  return [controls(by, u.rows.length > 0 && toCSV, filters()), kpis(u), chart(u, S.across && DIMS[u.by],
+    seg([[false, '日期'], [true, DIMS[u.by]]], S.across, v => { S.across = v; draw(); }, '横轴'),
+    select(dims.map(([k, name]) => [k, `按${name}叠加`]), stack, v => { S.stack = v; draw(); }, '叠加')), breakdown(u)];
 }
 
 /* ---------- quota ---------- */
@@ -710,6 +724,7 @@ async function draw(quiet) {
   try { kids = await page[1].draw(); } catch (e) {
     if (e.status === 401) { S.me = S.as = null; return signIn(); }
     if (e.status === 403 && await news) return mine === turn && draw();
+    if (outdated && mine === turn && !$('dialog').open) return renew(); // no wonder that it failed
     drawn = Date.now();
     if (quiet) { toast(e.message); return false; }
     kids = [page[1].bar?.(), card(null, null, el('p', { class: 'err' }, e.message))];
@@ -727,7 +742,7 @@ async function draw(quiet) {
   paint(main);
   main.dataset.page = page[0];
   if (open) main.querySelector('details')?.setAttribute('open', '');
-  const id = e => [e.tagName, e.textContent, e.getAttribute('aria-label'), e.type].join('|');
+  const id = e => [e.tagName, e.textContent, e.getAttribute('aria-label'), e.parentElement?.getAttribute('aria-label')].join('|');
   if (was && !main.contains(was)) [...main.querySelectorAll(was.tagName)].find(e => id(e) === id(was))?.focus({ preventScroll: true });
   scrollTo(0, same ? y : 0);
   return true;
@@ -735,8 +750,8 @@ async function draw(quiet) {
 
 // renew loads the page again after an upgrade of the server. What was chosen is kept.
 function renew() {
-  const { only, days, from, to, by, pick, open, user } = S;
-  try { sessionStorage.setItem('view', JSON.stringify({ only, days, from, to, by, pick, open, user, as: S.as?.user.id, me: S.me.user.id })); } catch { /* private mode */ }
+  const { only, days, from, to, by, across, stack, pick, open, user } = S;
+  try { sessionStorage.setItem('view', JSON.stringify({ only, days, from, to, by, across, stack, pick, open, user, as: S.as?.user.id, me: S.me.user.id })); } catch { /* private mode */ }
   location.reload();
   return false;
 }
@@ -772,8 +787,9 @@ async function signOut() {
 }
 
 addEventListener('hashchange', () => S.me && !location.hash.startsWith('#link=') ? draw() : start());
+const LIST_OPEN = CSS.supports('selector(:open)') ? ', select:open' : '';
 function refresh() {
-  const busy = document.hidden || $('dialog').open || detailsOpen() || document.querySelector('.tip:not([hidden])');
+  const busy = document.hidden || $('dialog').open || detailsOpen() || document.querySelector('.tip:not([hidden])' + LIST_OPEN);
   if (S.me && S.auto && !busy && Date.now() - drawn >= 60000 && current()?.[1].live) draw(true);
 }
 setInterval(refresh, 5000);
