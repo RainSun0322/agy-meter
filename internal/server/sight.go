@@ -73,6 +73,7 @@ func (v *Viewer) may(want rights) bool {
 // only place that decides about that.
 type sight struct {
 	admin    bool
+	me       int64
 	family   rights
 	devices  map[int64]*seenDevice
 	accounts map[int64]*account
@@ -107,7 +108,7 @@ type account struct {
 }
 
 func (s *Server) sight(ctx context.Context, v *Viewer) (*sight, error) {
-	g := &sight{admin: v.Admin, family: v.Scopes.Family.with(v.Scopes.All), devices: map[int64]*seenDevice{}, accounts: map[int64]*account{}, group: v.group, user: v.user}
+	g := &sight{admin: v.Admin, me: v.ID, family: v.Scopes.Family.with(v.Scopes.All), devices: map[int64]*seenDevice{}, accounts: map[int64]*account{}, group: v.group, user: v.user}
 	rows, err := s.db.QueryContext(ctx, `SELECT d.id,d.name,d.user_id,o.username,coalesce(d.group_id,o.group_id) FROM devices d JOIN users o ON o.id=d.user_id`)
 	if err != nil {
 		return nil, err

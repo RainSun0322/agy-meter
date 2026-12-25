@@ -79,6 +79,8 @@ CREATE TABLE IF NOT EXISTS usage` + usageColumns + `;
 CREATE INDEX IF NOT EXISTS usage_device ON usage(device_id);
 CREATE TABLE IF NOT EXISTS seen(user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, id BLOB NOT NULL, app INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(user_id, id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS last_call(device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE, account_id INTEGER NOT NULL, at INTEGER NOT NULL,
+  PRIMARY KEY(device_id, account_id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS prices(model TEXT NOT NULL, source TEXT NOT NULL, from_ts INTEGER NOT NULL, over INTEGER NOT NULL,
   input REAL NOT NULL, cache_read REAL NOT NULL, cache_write REAL NOT NULL, output REAL NOT NULL, PRIMARY KEY(model, source, from_ts, over)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS feed(source TEXT NOT NULL, model TEXT NOT NULL, cost TEXT NOT NULL, PRIMARY KEY(source, model)) WITHOUT ROWID;
@@ -193,6 +195,11 @@ func (s *Server) migrate() error {
 		return err
 	}
 	if _, err := s.db.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, len(migrations)+1)); err != nil {
+		return err
+	}
+	// Up to 0.2.5 only the slot of a call was kept. This also makes up for a return to one of those.
+	if _, err := s.db.Exec(`INSERT INTO last_call SELECT device_id,account_id,max(t) FROM usage WHERE account_id>0 AND t<=? GROUP BY 1,2
+		ON CONFLICT DO UPDATE SET at=excluded.at WHERE excluded.at>at`, s.now().Unix()); err != nil {
 		return err
 	}
 	_, err := s.db.Exec(`INSERT INTO groups(name) SELECT '我的设备' WHERE NOT EXISTS (SELECT 1 FROM groups)`)

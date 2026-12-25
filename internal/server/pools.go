@@ -77,6 +77,15 @@ type member struct {
 	Share float64 `json:"share,omitempty"` // of the pool's capacity, when known
 }
 
+// person is what a member is apart from the windows.
+type person struct {
+	Key   string `json:"key"`
+	Name  string `json:"name"`
+	Last  int64  `json:"last,omitempty"`  // time of the latest call
+	User  int64  `json:"user,omitempty"`  // whose account it is, unless that is somebody else and the viewer no administrator
+	Owner string `json:"owner,omitempty"` // name of the user, for administrators
+}
+
 type pool struct {
 	ID       int64         `json:"id"`
 	Name     string        `json:"name"`
@@ -84,6 +93,7 @@ type pool struct {
 	Units    float64       `json:"units"`
 	Shared   bool          `json:"shared"`
 	Gauges   []*gauge      `json:"gauges"`
+	People   []*person     `json:"people,omitempty"` // whose usage may be seen
 	Accounts []poolAccount `json:"accounts,omitempty"`
 	SameAs   int64         `json:"same_as,omitempty"` // seems to be the same quota as this pool
 	Odd      []poolAccount `json:"odd,omitempty"`     // members whose readings do not fit the others
@@ -318,6 +328,12 @@ func (s *Server) poolsFor(ctx context.Context, v *Viewer, breakdown bool) (*pool
 		members[a.Pool] = append(members[a.Pool], a)
 		visible[a.Pool] = visible[a.Pool] || chosen.account(a.ID, rights{Quota: true})
 	}
+	last := lastCalls{}
+	if breakdown {
+		if last, err = s.lastCalls(ctx); err != nil {
+			return nil, err
+		}
+	}
 	totals := map[string]*total{}
 	for _, p := range all {
 		if !visible[p.ID] {
@@ -325,7 +341,7 @@ func (s *Server) poolsFor(ctx context.Context, v *Viewer, breakdown bool) (*pool
 		}
 		p.Name = names[p.ID]
 		if breakdown {
-			if err := s.shares(ctx, g, p, out.Base, members[p.ID]); err != nil {
+			if err := s.shares(ctx, g, p, out.Base, members[p.ID], last); err != nil {
 				return nil, err
 			}
 		}
@@ -414,7 +430,7 @@ func (s *Server) factors(ctx context.Context) (factors, error) {
 // shares works out who used how much of each running window. agy deducts quota in
 // proportion to the cost of the tokens, so usage is compared in US dollars. It takes both to
 // see somebody here: the right to see their usage, and that to see their quota.
-func (s *Server) shares(ctx context.Context, g *sight, p *pool, base map[string]float64, accounts []*account) error {
+func (s *Server) shares(ctx context.Context, g *sight, p *pool, base map[string]float64, accounts []*account, last lastCalls) error {
 	seen, named := rights{Usage: true, Quota: true}, rights{Usage: true, Quota: true, Accounts: true}
 	var ids []int64
 	who := func(account, device int64) (key, name string) {
@@ -423,14 +439,25 @@ func (s *Server) shares(ctx context.Context, g *sight, p *pool, base map[string]
 		}
 		return g.userKey(device), g.devices[device].owner
 	}
-	present := map[string]string{} // everyone who may be seen, even if they used nothing
+	present := map[string]*person{} // everyone who may be seen, even if they used nothing
 	for _, a := range accounts {
 		for _, device := range a.on {
-			if g.cell(a.ID, device, seen) {
-				k, name := who(a.ID, device)
-				present[k] = name
-				ids = append(ids, a.ID)
+			if !g.cell(a.ID, device, seen) {
+				continue
 			}
+			k, name := who(a.ID, device)
+			q := present[k]
+			if q == nil {
+				q = &person{Key: k, Name: name}
+				if g.admin {
+					q.User, q.Owner = a.user, a.Owner
+				} else if a.user == g.me {
+					q.User = a.user
+				}
+				present[k], p.People = q, append(p.People, q)
+			}
+			q.Last = max(q.Last, last[[2]int64{device, a.ID}])
+			ids = append(ids, a.ID)
 		}
 	}
 	if len(ids) == 0 {
@@ -455,8 +482,8 @@ func (s *Server) shares(ctx context.Context, g *sight, p *pool, base map[string]
 			return err
 		}
 		x.OtherUSD = max(0, used-sum)
-		for k, name := range present {
-			m := member{Key: k, Name: name, USD: spent[k]}
+		for k, q := range present {
+			m := member{Key: k, Name: q.Name, USD: spent[k]}
 			if x.CapacityUSD > 0 {
 				m.Share = m.USD / x.CapacityUSD
 			}
@@ -467,6 +494,27 @@ func (s *Server) shares(ctx context.Context, g *sight, p *pool, base map[string]
 		})
 	}
 	return nil
+}
+
+// lastCalls has the time of the latest call by device and account.
+type lastCalls map[[2]int64]int64
+
+func (s *Server) lastCalls(ctx context.Context) (lastCalls, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT device_id,account_id,at FROM last_call`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := lastCalls{}
+	for rows.Next() {
+		var k [2]int64
+		var at int64
+		if err := rows.Scan(&k[0], &k[1], &at); err != nil {
+			return nil, err
+		}
+		out[k] = at
+	}
+	return out, rows.Err()
 }
 
 func (s *Server) pools(w http.ResponseWriter, r *http.Request, v *Viewer) error {
@@ -511,7 +559,7 @@ func (s *Server) estimates(ctx context.Context) (map[string]estimate, error) {
 		if p.Units <= 0 || p.SameAs != 0 || len(members) == 0 {
 			continue
 		}
-		if err := s.shares(ctx, g, p, nil, members); err != nil {
+		if err := s.shares(ctx, g, p, nil, members, nil); err != nil {
 			return nil, err
 		}
 		for _, x := range p.Gauges {

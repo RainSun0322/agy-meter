@@ -265,17 +265,18 @@ const inOrder = (a, b) => place(FAMILY, a.family) - place(FAMILY, b.family) || p
 function poolRows(p, buckets) {
   const at = b => p.gauges.find(g => g.bucket === b.bucket), latest = p.gauges.reduce((a, g) => g.at > (a?.at || 0) ? g : a, null);
   const cells = make => buckets.map(b => el('td', { 'data-label': bucketName(b, '\n') }, at(b) ? make(at(b)) : '–'));
+  const people = p.people || [], used = (g, m) => (g.members || []).find(x => x.key === m.key)?.usd || 0;
   const spent = (g, x) => x > 0 ? [usd(x), g.capacity_usd > 0 && el('span', { class: 'mute' }, ' ', pct(x / g.capacity_usd))] : '–';
-  const people = new Map();
-  for (const g of p.gauges) for (const m of g.members || []) people.set(m.key, { ...m, usd: m.usd + (people.get(m.key)?.usd || 0) });
-  const rows = [...people.values()].filter(m => p.shared || m.usd > 0).sort((a, b) => b.usd - a.usd).map(m =>
-    [people.size > 1 || p.shared ? m.name : '已统计', g => g.members ? spent(g, g.members.find(x => x.key === m.key)?.usd) : '–']);
-  if (people.size && p.gauges.some(g => g.other_usd > g.capacity_usd * .005)) rows.push([admin() ? '未统计' : '其他', g => spent(g, g.other_usd)]);
+  const size = m => p.gauges.reduce((a, g) => a + used(g, m), 0);
+  const several = new Set(people.map(m => m.owner)).size > 1; // whose accounts these are is only told to administrators
+  const rows = people.sort((a, b) => size(b) - size(a) || (b.last || 0) - (a.last || 0)).filter(m => p.shared || m.last).map(m => [
+    [m.name, several && ` · ${m.owner}`, m.last && [' ', el('span', { class: 'ago', title: date(m.last) }, `${ago(m.last)}调用`)]], g => spent(g, used(g, m))]);
+  if (people.length && p.gauges.some(g => g.other_usd > g.capacity_usd * .005)) rows.push([admin() ? '未统计' : '其他', g => spent(g, g.other_usd)]);
   const plan = p.plan === 'custom' ? `自定义 ${p.units}x` : p.plan && PLANS[p.plan];
   return el('tbody', {},
     el('tr', {}, el('th', { scope: 'row' }, el('strong', {}, p.name),
       el('div', { class: 'sm mute' }, plan, admin() && [plan && ' · ', link(plan ? '编辑' : '设置套餐', () => editPool(p))]),
-      !people.size && p.accounts?.length > 1 && sub(p.accounts.map(a => a.name).join('、')),
+      !people.length && p.accounts?.length > 1 && sub(p.accounts.map(a => a.name).join('、')),
       latest && sub([`${ago(latest.at)}更新`, latest.device].filter(Boolean).join(' · '))),
     cells(g => [el('div', { class: 'left' }, el('strong', {}, pct(g.remaining)), warning(g.remaining)), meter(g.remaining, bucketName(g)), sub(reset(g))])),
     rows.map(([name, cell]) => el('tr', { class: 'part sm' }, el('th', { scope: 'row' }, name), cells(cell))));

@@ -270,6 +270,7 @@ func (s *Server) store(ctx context.Context, d *device, in *api.Report, out *api.
 			}
 			accts[a.Key] = id
 		}
+		last := map[int64]int64{} // when each account was used, by what is new in this report
 		for i := range in.Usage {
 			c := &in.Usage[i]
 			raw, err := hex.DecodeString(c.ID)
@@ -288,8 +289,9 @@ func (s *Server) store(ctx context.Context, d *device, in *api.Report, out *api.
 				return err
 			}
 			model, name := canonical(clip(c.Model, 80), clip(c.Label, 80))
+			ts := c.TS + skew
 			if n, _ := res.RowsAffected(); n == 0 {
-				if err := sortAgain(tx, d, raw, app, acct, known, model, c, c.TS+skew); err != nil {
+				if err := sortAgain(tx, d, raw, app, acct, known, model, c, ts, last); err != nil {
 					return err
 				}
 				continue
@@ -301,8 +303,16 @@ func (s *Server) store(ctx context.Context, d *device, in *api.Report, out *api.
 			if n, _ := res.RowsAffected(); n > 0 {
 				fresh = append(fresh, model)
 			}
-			ts := c.TS + skew
 			if err := addCall(tx, ts-ts%slot, d.id, acct, model, app, c); err != nil {
+				return err
+			}
+			last[acct] = max(last[acct], ts)
+		}
+		for acct, at := range last {
+			if acct <= 0 {
+				continue
+			}
+			if _, err := tx.Exec(`INSERT INTO last_call VALUES(?,?,?) ON CONFLICT DO UPDATE SET at=excluded.at WHERE excluded.at>at`, d.id, acct, min(at, now)); err != nil {
 				return err
 			}
 		}
@@ -355,8 +365,8 @@ func addCall(tx *sql.Tx, t, device, acct int64, model string, app int, c *api.Ca
 const unattributed = 100
 
 // sortAgain moves a call that was counted before the device could tell which program made it,
-// or whose it was.
-func sortAgain(tx *sql.Tx, d *device, id []byte, app int, acct int64, known bool, model string, c *api.Call, ts int64) error {
+// or whose it was. If it does, it notes when the account was used.
+func sortAgain(tx *sql.Tx, d *device, id []byte, app int, acct int64, known bool, model string, c *api.Call, ts int64, last map[int64]int64) error {
 	var mark int
 	if err := tx.QueryRow(`SELECT app FROM seen WHERE user_id=? AND id=?`, d.user, id).Scan(&mark); err != nil {
 		return err
@@ -401,6 +411,7 @@ func sortAgain(tx *sql.Tx, d *device, id []byte, app int, acct int64, known bool
 		if err := addCall(tx, was, d.id, to, model, app, c); err != nil {
 			return err
 		}
+		last[to] = max(last[to], ts)
 	}
 	if open && !known {
 		app += unattributed

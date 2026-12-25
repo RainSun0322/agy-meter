@@ -61,7 +61,7 @@ Finally, there is the usage from before the installation. Conversation records d
 
 ## Where the numbers come from
 
-The smallest unit is a single model call. For each one, the client reads the input, cache reads, cache writes and output from agy's conversation database; the output includes thinking. Every call carries a unique id assigned by agy, so copying a conversation, or having the same conversation on several devices, does not count anything twice. The server adds the calls up in five-minute slots and does not keep them individually.
+The smallest unit is a single model call. For each one, the client reads the input, cache reads, cache writes and output from agy's conversation database; the output includes thinking. Every call carries a unique id assigned by agy, so copying a conversation, or having the same conversation on several devices, does not count anything twice. The server adds the calls up in five-minute slots and does not keep them individually; all it notes besides is the time of each account's latest call.
 
 "总 token" (total tokens) in the panel is the sum of those four figures. The total that agy shows leaves out cache reads and is therefore smaller.
 
@@ -77,7 +77,7 @@ Usage is kept until you delete the device or the sub-user in the panel, and with
 
 The overview and the usage page count by calendar day unless you choose otherwise, whereas the quota page only looks at the current quota window, which starts 5 hours or 7 days before the reset time. It is normal for the two to differ. To make them match, choose "当前 5h 周期" (current 5h cycle) or "当前 7d 周期" (current 7d cycle) as the period. Every quota pool has windows of its own, and Gemini and Claude/GPT are timed separately, so each call is judged by the window it belongs to, and the sums are those of the quota page. "个周期" (cycles) next to it lists when each window began and when it resets. After a reset there is no need to wait for a new reading: whatever is used from then on belongs to the new cycle. Some usage belongs to no window that is known, for example that of unknown accounts and API keys, or of an account without a reading for so long that nobody can tell which window it is in now. The panel then says whose usage is not included ("不含").
 
-An account's share is its plan-weighted cost within that window divided by the value of the whole quota. If quota has been used but no matching usage was recorded, the difference appears as "未统计" (not recorded). It usually comes from phones, the web, or devices that are not connected yet. Sub-users see "其他" (others) instead, because it also includes usage that they may not look at.
+On the quota page, the time to the right of each account is that of its latest call. It says when the call was made, not when it was reported, so if a device is offline or reports at long intervals, the time moves on only when the data arrives. An account's share is its plan-weighted cost within that window divided by the value of the whole quota. If quota has been used but no matching usage was recorded, the difference appears as "未统计" (not recorded). It usually comes from phones, the web, or devices that are not connected yet. Sub-users see "其他" (others) instead, because it also includes usage that they may not look at.
 
 ## Model prices
 

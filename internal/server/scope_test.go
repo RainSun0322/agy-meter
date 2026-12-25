@@ -83,7 +83,9 @@ func newTown(t *testing.T) *town {
 		if devs[s.device] == nil {
 			devs[s.device] = w.device(x.users[s.user], s.device)
 		}
-		rep := api.Report{Usage: []api.Call{w.call(100+i, s.account, "gemini-4-neon", s.tokens, 0)}}
+		c := w.call(100+i, s.account, "gemini-4-neon", s.tokens, 0)
+		c.TS = x.at(i)
+		rep := api.Report{Usage: []api.Call{c}}
 		for _, o := range x.spots { // everybody is signed in to all their accounts at once
 			if o.device == s.device && o.account != "" {
 				rep.Accounts = append(rep.Accounts, api.Account{Key: key(o.account), Email: email(o.account), Current: true})
@@ -131,6 +133,9 @@ func newTown(t *testing.T) *town {
 	w.admn.ok("PUT", "/api/admin/settings", `{"pro_base":{"gemini-weekly":100}}`, nil)
 	return x
 }
+
+// at is when something was used at the spot with this number, which nobody used later.
+func (x *town) at(spot int) int64 { return x.now.Unix() - 60 - int64(spot)*7 }
 
 // oracle says what bob may see, straight from the description of the scopes.
 type oracle struct {
@@ -493,6 +498,27 @@ func (o oracle) check(t *testing.T, b *browser, query, where string) {
 			got := map[string]int64{}
 			for _, m := range g.Members {
 				got[m.Name] += int64(m.USD*1e6/3 + .5)
+			}
+			last := map[string]int64{} // when each of them was used
+			for i, s := range o.spots {
+				if s.account == "" || !everyone.may(s, short["uq"]) || everyone.poolName(s.account) != p.Name {
+					continue
+				}
+				name := s.user
+				if everyone.may(s, short["uqa"]) {
+					name = mail(s.account)
+				}
+				last[name] = max(last[name], o.at(i))
+			}
+			people := map[string]int64{}
+			for _, q := range p.People {
+				people[q.Name] = q.Last
+				if q.Owner != "" || q.User != 0 && q.User != o.users["bob"] {
+					t.Fatalf("%s: person %+v", where, q)
+				}
+			}
+			if len(people) != len(got) || !strings.HasPrefix(p.Name, "额度池 ") && !maps.Equal(people, last) {
+				t.Fatalf("%s: people of %s %v, want %v", where, p.Name, people, last)
 			}
 			match := slices.ContainsFunc(slices.Collect(maps.Keys(expected)), func(pool string) bool {
 				i := slices.IndexFunc(o.spots, func(s spot) bool { return s.account != "" && o.pool[s.account] == pool })

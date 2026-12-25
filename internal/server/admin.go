@@ -409,6 +409,10 @@ func (s *Server) saveDevice(w http.ResponseWriter, r *http.Request, v *Viewer) e
 				cache_write=cache_write+excluded.cache_write, output=output+excluded.output, thinking=thinking+excluded.thinking`, *in.Unknown, id); err != nil {
 				return err
 			}
+			if _, err := tx.Exec(`INSERT INTO last_call SELECT device_id,?,max(t) FROM usage WHERE device_id=? AND account_id=0 GROUP BY 1
+				ON CONFLICT DO UPDATE SET at=excluded.at WHERE excluded.at>at`, *in.Unknown, id); err != nil {
+				return err
+			}
 			if _, err := tx.Exec(`DELETE FROM usage WHERE device_id=? AND account_id=0`, id); err != nil {
 				return err
 			}
