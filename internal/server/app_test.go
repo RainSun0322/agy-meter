@@ -258,6 +258,102 @@ func TestCustomDates(t *testing.T) {
 	}
 }
 
+// A device may learn only later who made some calls. It sends them again then.
+func TestCallsWhoseAccountIsKnownLater(t *testing.T) {
+	w := newWorld(t)
+	d, other := w.device(0, "pc"), w.device(0, "copy")
+	main := []api.Account{acct("main", true)}
+	var calls []api.Call
+	for i := range 5 {
+		c := w.call(i+1, "", "gemini-4-neon", int64(100+i), 7) // all in one slot
+		c.App = []string{"t3", "t3", "t3", "app", ""}[i]
+		calls = append(calls, c)
+	}
+	own := w.call(6, "main", "gemini-4-neon", 1000, 0)
+	own.App = "t3"
+	d.send(api.Report{Accounts: main, Usage: append(slices.Clone(calls), own)})
+	sum := func(by string) string {
+		rows, total := w.usage(w.admn, "by="+by)
+		var out []string
+		for name, r := range rows {
+			out = append(out, fmt.Sprintf("%s:%d/%d", name, r.Calls, r.Input))
+		}
+		slices.Sort(out)
+		return fmt.Sprint(total, out)
+	}
+	if got := sum("account"); got != "1510 [m***n@gmail.com:1/1000 未知账号:5/510]" {
+		t.Fatal(got)
+	}
+	named := slices.Clone(calls)
+	for i := range named {
+		named[i].Acct = key("main")
+	}
+	named[4].App = "cli"
+	named[0].App = "vs" // the program that was told first stays
+
+	other.send(api.Report{Accounts: main, Usage: named[:1]}) // has the same conversation, but did not report it
+	d.send(api.Report{Usage: calls})                         // nobody knows more yet
+	d.send(api.Report{Usage: named[:1]})                     // names an account that the report does not describe
+	if got := sum("account"); got != "1510 [m***n@gmail.com:1/1000 未知账号:5/510]" {
+		t.Error("moved without a reason:", got)
+	}
+	w.now = w.now.Add(3 * time.Hour)
+	for range 3 { // an answer may get lost, so that the same report comes again
+		d.send(api.Report{SentAt: w.now.Unix() - 200, Accounts: main, Usage: named[1:2]}) // its clock now seems to be 200 s slow
+		if got := sum("account"); got != "1510 [m***n@gmail.com:2/1101 未知账号:4/409]" {
+			t.Fatal(got)
+		}
+	}
+	half := calls[4]
+	half.App = "cli" // the program is known first
+	d.send(api.Report{Usage: []api.Call{half}})
+	if got, by := sum("account"), sum("app"); got != "1510 [m***n@gmail.com:2/1101 未知账号:4/409]" || by != "1510 [App / IDE:1/103 T3 Code:4/1303 终端:1/104]" {
+		t.Error(got, by)
+	}
+	d.send(api.Report{Accounts: main, Usage: append(slices.Clone(named), own)})
+	if got, by := sum("account"), sum("app"); got != "1510 [m***n@gmail.com:6/1510]" || by != "1510 [App / IDE:1/103 T3 Code:4/1303 终端:1/104]" {
+		t.Error(got, by)
+	}
+	d.send(api.Report{Accounts: main, Usage: calls}) // an old report that comes late takes nothing back
+	if got := sum("account"); got != "1510 [m***n@gmail.com:6/1510]" {
+		t.Error(got)
+	}
+	var rows, zero int
+	w.s.db.QueryRow(`SELECT count(*), sum(calls=0) FROM usage`).Scan(&rows, &zero)
+	if rows != 3 || zero != 0 {
+		t.Errorf("%d rows, %d of them empty", rows, zero)
+	}
+}
+
+// What an administrator has decided about unknown usage stays.
+func TestAssignedCallsStay(t *testing.T) {
+	w := newWorld(t)
+	d := w.device(0, "pc")
+	both := []api.Account{acct("main", true), acct("spare", true)}
+	first, later, old := w.call(1, "", "gemini-4-neon", 1, 0), w.call(2, "", "gemini-4-neon", 20, 0), w.call(3, "", "gemini-4-neon", 300, 0)
+	d.send(api.Report{Accounts: both, Usage: []api.Call{first}})
+	var ds []deviceView
+	w.admn.ok("GET", "/api/devices", "", &ds)
+	i := slices.IndexFunc(ds[0].Accounts, func(a choice) bool { return a.Name == "s***e@gmail.com" })
+	w.admn.ok("PUT", fmt.Sprintf("/api/admin/devices/%d", ds[0].ID), fmt.Sprintf(`{"unknown":%d}`, ds[0].Accounts[i].ID), nil)
+	d.send(api.Report{Usage: []api.Call{later}}) // follows that decision
+	first.Acct, later.Acct = key("main"), key("main")
+	d.send(api.Report{Accounts: both, Usage: []api.Call{first, later}})
+	rows, _ := w.usage(w.admn, "by=account")
+	if len(rows) != 1 || rows["s***e@gmail.com"].Input != 21 {
+		t.Errorf("%+v", rows)
+	}
+	// Up to 0.2.4 the server did not remember which calls had no account.
+	w.admn.ok("PUT", fmt.Sprintf("/api/admin/devices/%d", ds[0].ID), `{"unknown":0}`, nil)
+	d.send(api.Report{Usage: []api.Call{old}})
+	w.s.db.Exec(`UPDATE seen SET app=0 WHERE id=?`, []byte{15: 3})
+	old.Acct = key("main")
+	d.send(api.Report{Accounts: both, Usage: []api.Call{old}})
+	if rows, _ := w.usage(w.admn, "by=account"); rows["未知账号"].Input != 300 {
+		t.Errorf("%+v", rows)
+	}
+}
+
 // Agy explains some failures at length, and what matters may come last.
 func TestLongProblems(t *testing.T) {
 	w := newWorld(t)

@@ -41,6 +41,13 @@ func httpClient() *http.Client {
 
 func (u *uploader) wake() { u.woken = true }
 
+// soon has the server contacted at once, unless it cannot be reached.
+func (u *uploader) soon(now time.Time) {
+	if u.delay == 0 {
+		u.next = now
+	}
+}
+
 // due reports whether to contact the server now, and whether with all that is waiting. New
 // data goes out as often as the server wishes, a heartbeat in between says that the device is
 // still there, and nothing happens before a failure's delay has passed.

@@ -1,6 +1,7 @@
 package client
 
 import (
+	"cmp"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"agy-meter/internal/agydb"
 	"agy-meter/internal/api"
@@ -104,6 +106,17 @@ func (q *Queue) stamps() (map[string]string, error) {
 
 func stampText(s agydb.Stamp) string { return fmt.Sprint(s) }
 
+// unseen reports whether there is any call that the ledger does not have yet.
+func (q *Queue) unseen(cfg *Config, calls []agydb.Call) bool {
+	for _, c := range calls {
+		var n int
+		if q.db.QueryRow(`SELECT 1 FROM calls WHERE id=?`, cfg.callID(c.ID)).Scan(&n) != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // addCalls stores the calls of one database together with its stamp, and returns the accounts
 // of those that have to be sent. acct decides whom a call belongs to by its time, app which
 // program made it. Calls that were sent without the program go out again.
@@ -152,23 +165,44 @@ func (q *Queue) lastUsed() (map[string]int64, error) {
 	return out, rows.Err()
 }
 
+// login is an entry of the ledger: who is signed in to a home from some time on. The key is
+// empty from when on nobody knows.
 type login struct {
 	ts               int64
 	key, email, plan string
 }
 
-// setLogin records who is signed in to a home from ts on; nothing is written while it stays
-// the same.
-func (q *Queue) setLogin(home string, l login) error {
-	last, err := q.lastLogin(home)
-	if err != nil || (last.key == l.key && (l.plan == "" || last.plan == l.plan)) {
-		return err
+// waiting starts what calls get instead of an account while nobody knows that of their home.
+// Once it is known they get the right one, and those that were sent already go out again.
+// Until then the server counts them as unattributed; it is never told of this.
+const waiting = "?"
+
+// attributeFor is how far that goes back. After a longer time somebody else may well have been
+// signed in.
+const attributeFor = 24 * time.Hour
+
+// setLogin adds an entry to the ledger, unless it says nothing new, and returns the one before.
+func (q *Queue) setLogin(home string, l login) (last login, err error) {
+	last, err = q.lastLogin(home)
+	if err != nil || last.ts > 0 && l.key == last.key && (l.plan == "" || l.plan == last.plan) {
+		return last, err
 	}
-	if l.plan == "" && last.key == l.key {
-		l.plan = last.plan
+	tx, err := q.db.Begin()
+	if err != nil {
+		return last, err
 	}
-	_, err = q.db.Exec(`INSERT OR REPLACE INTO signins VALUES(?,?,?,?,?)`, home, max(l.ts, last.ts), l.key, l.email, l.plan)
-	return err
+	defer tx.Rollback()
+	from := max(l.ts, last.ts)
+	if l.key != "" && last.key == "" && last.ts > 0 {
+		from = max(last.ts, l.ts-int64(attributeFor/time.Second))
+		if _, err := tx.Exec(`UPDATE calls SET acct=?, sent=0 WHERE acct=? AND ts>=?`, l.key, waiting+home, from); err != nil {
+			return last, err
+		}
+	}
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO signins VALUES(?,?,?,?,?)`, home, from, l.key, l.email, l.plan); err != nil {
+		return last, err
+	}
+	return last, tx.Commit()
 }
 
 func (q *Queue) lastLogin(home string) (l login, err error) {
@@ -198,8 +232,8 @@ func (q *Queue) homes() (out []string, err error) {
 
 const signedInNow = `SELECT home,key FROM signins s WHERE key<>'' AND ts=(SELECT max(ts) FROM signins WHERE home=s.home)`
 
-// loginAt returns a lookup of the account that was signed in to a home at a given time.
-// Calls from before the first record stay unattributed.
+// loginAt returns a lookup of the account that was signed in to a home at a given time, or of
+// what to put down while that is not known. Calls from before the first entry stay unattributed.
 func (q *Queue) loginAt(home string) (func(ts int64) string, error) {
 	rows, err := q.db.Query(`SELECT ts,key FROM signins WHERE home=? ORDER BY ts DESC`, home)
 	if err != nil {
@@ -217,7 +251,7 @@ func (q *Queue) loginAt(home string) (func(ts int64) string, error) {
 	return func(ts int64) string {
 		for _, l := range all {
 			if l.ts <= ts {
-				return l.key
+				return cmp.Or(l.key, waiting+home)
 			}
 		}
 		return ""
@@ -286,11 +320,16 @@ func (q *Queue) batch(rep *api.Report) (done func() error, err error) {
 	if err != nil {
 		return nil, err
 	}
+	var accts []string
 	for rows.Next() {
 		var c api.Call
 		if err := rows.Scan(&c.ID, &c.TS, &c.Acct, &c.Model, &c.Label, &c.Input, &c.CacheRead, &c.CacheWrite, &c.Output, &c.Thinking, &c.App); err != nil {
 			rows.Close()
 			return nil, err
+		}
+		accts = append(accts, c.Acct)
+		if strings.HasPrefix(c.Acct, waiting) {
+			c.Acct = ""
 		}
 		rep.Usage = append(rep.Usage, c)
 	}
@@ -320,8 +359,8 @@ func (q *Queue) batch(rep *api.Report) (done func() error, err error) {
 			return err
 		}
 		defer tx.Rollback()
-		for _, c := range calls {
-			if _, err := tx.Exec(`UPDATE calls SET sent=1 WHERE id=?`, c.ID); err != nil {
+		for i, c := range calls { // more may have become known since
+			if _, err := tx.Exec(`UPDATE calls SET sent=1 WHERE id=? AND acct=? AND app=?`, c.ID, accts[i], c.App); err != nil {
 				return err
 			}
 		}

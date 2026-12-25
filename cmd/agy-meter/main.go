@@ -188,7 +188,7 @@ func status() error {
 		fmt.Printf("最近错误  %s（%s）\n", s.Error, at(s.LastTry))
 	}
 	if s.Problem != "" {
-		fmt.Printf("需要注意  %s\n", s.Problem)
+		fmt.Printf("需要注意  %s\n", strings.ReplaceAll(s.Problem, "\n", "\n          "))
 	}
 	return nil
 }

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"agy-meter/internal/agycli"
 	"agy-meter/internal/client"
 )
 
@@ -36,5 +37,26 @@ func TestAskWhatToDo(t *testing.T) {
 	openTerminal = func() *os.File { return nil }
 	if got := ask(io.Discard); got != "" {
 		t.Error("nobody was there to answer, but got", got)
+	}
+}
+
+// The client may come first and agy later.
+func TestNoAgyYet(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("LOCALAPPDATA", home)
+	t.Setenv("AGY_METER_HOME", home)
+	t.Setenv("PATH", home)
+	defer func(old func() []string) { agycli.System = old }(agycli.System)
+	agycli.System = func() []string { return nil }
+	if err := new(client.Config).Save(); err != nil {
+		t.Fatal(err)
+	}
+	for _, quiet := range []bool{true, false} {
+		var out strings.Builder
+		if err := Agy(t.Context(), "", quiet, &out); err != nil || !strings.Contains(out.String(), "还没有找到 agy") {
+			t.Errorf("%v, %q", err, out.String())
+		}
 	}
 }

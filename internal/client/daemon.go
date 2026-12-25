@@ -13,7 +13,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"agy-meter/internal/agycli"
 	"agy-meter/internal/agydb"
 	"agy-meter/internal/api"
 )
@@ -30,6 +29,9 @@ const (
 	quotaRetry    = 30 * time.Minute // after a question without an answer; then ever longer
 	quotaMemoryMB = 600              // agy usage was seen to need almost 300 MB
 )
+
+// lateTimes is set where the time of a file may not change until its writer closes it.
+var lateTimes = runtime.GOOS == "windows"
 
 type watched struct {
 	home     *home
@@ -58,6 +60,7 @@ type Daemon struct {
 	statusMod  time.Time
 	kickMod    time.Time
 	agyVersion string
+	wrong      string // what the server was last told to be wrong
 
 	spare *spare
 
@@ -76,11 +79,14 @@ type Daemon struct {
 }
 
 type pollResult struct {
-	home  *home
-	email string
-	at    time.Time
-	rs    []api.Reading
-	err   error
+	home    *home
+	at      time.Time
+	version string // of agy, if that was not known
+	email   string
+	err     error // about the account
+	quota   bool  // was asked for, too
+	rs      []api.Reading
+	failure error // to get that
 }
 
 func newDaemon(cfg *Config, q *Queue, out io.Writer) (*Daemon, error) {
@@ -170,17 +176,21 @@ func (d *Daemon) step(ctx context.Context, now time.Time) {
 	d.scan(ctx, now, kicked)
 	select {
 	case r := <-d.pollDone:
-		d.takePoll(now, r)
+		d.takePoll(ctx, now, r)
 	default:
 	}
 	d.maybePoll(ctx, now)
-	d.sync(ctx, now)
 	if d.changed {
 		d.changed = false
 		s := ReadState()
 		s.Accounts, s.Problem = d.accounts(), d.problem()
 		s.save()
+		if s.Problem != d.wrong {
+			d.wrong = s.Problem
+			d.up.soon(now)
+		}
 	}
+	d.sync(ctx, now)
 }
 
 func (d *Daemon) takeKick() (session, kicked bool) {
@@ -245,19 +255,16 @@ func (d *Daemon) readFile(ctx context.Context, now time.Time, path string, w *wa
 	if err != nil {
 		return
 	}
-	if stampText(s) == w.stamp {
-		// Windows may not update the time of a file until its writer closes it, so
-		// conversations that are open are read now and then even if they look the same.
-		open := s.WalSize > 0 && (force || (runtime.GOOS == "windows" && now.Sub(w.forced) > 20*time.Second))
+	same := stampText(s) == w.stamp
+	if same {
+		// Conversations that are open are read now and then even if they look the same.
+		open := s.WalSize > 0 && (force || lateTimes && now.Sub(w.forced) > 20*time.Second)
 		if !open {
 			return
 		}
 		w.forced = now
 	}
-	if h := w.home; now.Sub(h.changed) > quiet && now.Sub(h.asked) > quiet {
-		d.checkAccount(ctx, now, h) // before anything is attributed
-	}
-	w.changed, w.home.changed = now, now
+	w.changed = now
 	if now.Sub(w.redecode) > redecodeEvery {
 		d.rd.Forget(path) // catches a rewound row replaced by one of the same size
 		w.redecode = now
@@ -281,9 +288,15 @@ func (d *Daemon) readFile(ctx context.Context, now time.Time, path string, w *wa
 	if note != "" {
 		d.problems[path] = note
 	}
+	if h := w.home; !same || d.q.unseen(d.cfg, calls) { // being open is not being used
+		if h.again.IsZero() && now.Sub(h.changed) > quiet && now.Sub(h.asked) > quiet {
+			d.checkAccount(ctx, now, h) // somebody else may have signed in
+		}
+		h.changed = now
+	}
 	acct, err := d.q.loginAt(w.home.id)
 	if err == nil {
-		if w.home.apiKey && strings.Contains(filepath.ToSlash(path), "/antigravity-cli/") {
+		if w.home.apiKey && (w.home.id != "" || strings.Contains(filepath.ToSlash(path), "/antigravity-cli/")) {
 			acct = func(int64) string { return api.AcctAPIKey }
 		}
 		var used map[string]bool
@@ -296,6 +309,9 @@ func (d *Daemon) readFile(ctx context.Context, now time.Time, path string, w *wa
 			}
 			d.up.wake()
 		}
+		if h := w.home; used[waiting+h.id] && h.note == "" && h.again.IsZero() {
+			h.again = h.asked.Add(h.wait(now)) // somebody must have signed in after all
+		}
 	}
 	if err != nil {
 		d.rd.Forget(path)
@@ -305,15 +321,36 @@ func (d *Daemon) readFile(ctx context.Context, now time.Time, path string, w *wa
 	w.stamp = stampText(s)
 }
 
-// maybePoll asks agy for the quota where the last reading is old, one home at a time. Before
-// the server has answered it is not known whether that is wanted, or what others have read.
+// maybePoll asks agy in the background, one home at a time: who is signed in, where the last
+// answer did not help, and for the quota, where the last reading is old. Before the server has
+// answered it is not known whether that is wanted, or what others have read.
 func (d *Daemon) maybePoll(ctx context.Context, now time.Time) {
 	for _, h := range d.homes {
-		if d.polling || d.pace.NoPoll || !d.told {
+		if d.polling {
 			return
 		}
-		d.poll(ctx, now, h)
+		if now.Before(h.again) {
+			continue
+		}
+		quota := d.told && !d.pace.NoPoll && d.wantsQuota(now, h)
+		if quota || !h.again.IsZero() && d.uses(h) {
+			d.poll(ctx, now, h, quota)
+		}
 	}
+}
+
+func (d *Daemon) wantsQuota(now time.Time, h *home) bool {
+	cur, err := d.q.lastLogin(h.id)
+	if err != nil || cur.key == "" || h.pollNext.After(now) || !d.quotaIsOld(now, h, cur.key) {
+		return false
+	}
+	h.pollNext = now.Add(5 * time.Minute)
+	return enoughMemory()
+}
+
+func enoughMemory() bool {
+	mb := freeMemoryMB()
+	return mb < 0 || mb >= quotaMemoryMB
 }
 
 // quotaIsOld reports whether the last reading of an account says too little: it was used
@@ -328,22 +365,17 @@ func (d *Daemon) quotaIsOld(now time.Time, h *home, acct string) bool {
 	return last == 0 && h.failed == 0 || d.usedAt[acct] > last && age >= every || idle > 0 && age >= max(idle, d.up.every)
 }
 
-func (d *Daemon) poll(ctx context.Context, now time.Time, h *home) {
-	cur, err := d.q.lastLogin(h.id)
-	if err != nil || cur.key == "" || h.pollNext.After(now) || !d.quotaIsOld(now, h, cur.key) {
-		return
-	}
-	h.pollNext = now.Add(5 * time.Minute)
-	if mb := freeMemoryMB(); mb >= 0 && mb < quotaMemoryMB {
-		return
-	}
+func (d *Daemon) poll(ctx context.Context, now time.Time, h *home, quota bool) {
 	d.polling = true
+	r, unknown := pollResult{home: h, at: now, quota: quota}, d.agyVersion == ""
 	go func() {
 		ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 		defer cancel()
-		r := pollResult{home: h, at: now}
-		if r.email, r.err = h.account(ctx); r.err == nil {
-			r.rs, r.err = h.usage(ctx)
+		if unknown {
+			r.version = h.version(ctx)
+		}
+		if r.email, r.err = h.account(ctx, true); r.err == nil && quota {
+			r.rs, r.failure = h.usage(ctx)
 		}
 		for i := range r.rs {
 			r.rs[i].At = now.Unix() // what is used from here on may be missing
@@ -352,21 +384,30 @@ func (d *Daemon) poll(ctx context.Context, now time.Time, h *home) {
 	}()
 }
 
-func (d *Daemon) takePoll(now time.Time, r pollResult) {
+func (d *Daemon) takePoll(ctx context.Context, now time.Time, r pollResult) {
+	h, key := r.home, ""
 	d.polling = false
-	if r.err != nil {
-		r.home.pollNext = now.Add(min(quotaRetry<<r.home.failed, 24*time.Hour))
-		r.home.failed = min(r.home.failed+1, 6)
-		d.log.Print(r.err)
-		if !errors.Is(r.err, agycli.ErrSignedOut) {
-			return
-		}
-	} else {
-		r.home.failed = 0
+	if d.agyVersion == "" {
+		d.agyVersion = r.version
 	}
-	r.home.asked = now
-	key := d.signedIn(r.at, r.home, r.email, "")
-	d.addReadings(key, r.rs)
+	switch {
+	case !h.asked.After(r.at):
+		key = d.learn(ctx, now, r.at, h, r.email, r.err)
+	case r.err == nil: // in the meantime the status line has told, for example
+		key = d.cfg.AccountKey(r.email)
+	}
+	switch {
+	case !r.quota || !h.again.IsZero(): // the account comes first
+	case r.err != nil || r.failure != nil:
+		h.pollNext = now.Add(min(quotaRetry<<h.failed, 24*time.Hour))
+		h.failed = min(h.failed+1, 6)
+		if r.failure != nil {
+			d.log.Printf("%s：%v", h.name, r.failure)
+		}
+	default:
+		h.failed = 0
+		d.addReadings(key, r.rs)
+	}
 }
 
 // addReadings queues gauges that moved, and unchanged ones every few minutes so the
@@ -488,19 +529,44 @@ func sendAll(ctx context.Context, q *Queue, cfg *Config, base api.Report, all bo
 	}
 }
 
+// problem tells the server what needs attention, one thing per line. A question that went
+// without an answer only once does not.
 func (d *Daemon) problem() string {
+	var out []string
 	for _, h := range d.homes {
-		if h.note != "" && d.uses(h) && !(h.stale && d.spare.busy()) {
-			return "无法识别" + h.name + "里登录的账号：" + d.noteOf(h)
+		if h.note == "" || !h.again.IsZero() && h.tries < 2 || !d.uses(h) || h.stale && d.spare.busy() {
+			continue
+		}
+		l, _ := d.q.lastLogin(h.id)
+		if l.key != "" && !h.again.IsZero() && d.lastFull.Sub(h.changed) > time.Hour {
+			continue // matters only once it is used again
+		}
+		name := h.name
+		if name[0] < 0x80 { // Latin letters stand apart
+			name = " " + name + " "
+		}
+		if l.key != "" {
+			out = append(out, "没能确认"+name+"里登录的账号，仍按原来的统计："+d.noteOf(h))
+		} else {
+			out = append(out, "无法识别"+name+"里登录的账号："+d.noteOf(h))
 		}
 	}
 	for _, p := range d.problems {
-		if len(d.problems) > 1 {
-			return p + "（共 " + itoa(len(d.problems)) + " 个文件）"
+		if n := len(d.problems); n > 1 {
+			p += "（共 " + itoa(n) + " 个文件）"
 		}
-		return p
+		out = append(out, p)
+		break
 	}
-	return ""
+	return anonymous(strings.Join(out, "\n"))
+}
+
+// anonymous leaves out the user's directory, which often has their name.
+func anonymous(s string) string {
+	if dir, err := os.UserHomeDir(); err == nil && len(dir) > 3 {
+		s = strings.ReplaceAll(strings.ReplaceAll(s, dir, "~"), filepath.ToSlash(dir), "~")
+	}
+	return s
 }
 
 func jitter(t time.Duration) time.Duration {

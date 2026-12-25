@@ -46,15 +46,32 @@ func Doctor(ctx context.Context, w io.Writer) error {
 	if base == "" {
 		base = filepath.Join(user, ".t3")
 	}
-	for _, p := range [][2]string{{"命令行", agycli.Find(cfg.Agy)}, {"IDE 自带", agycli.Bundled()}, {"T3 Code 自带", t3Agy(base)}, {"客户端自备", spareAgy()}} {
-		if p[1] == "" {
-			fmt.Fprintf(w, "agy（%s）：没有\n", p[0])
+	homes := findHomes(cfg, file("agy.log"))
+	for _, p := range []struct {
+		name  string
+		paths []string
+	}{{"命令行", agycli.All(cfg.Agy)}, {"IDE 自带", []string{agycli.Bundled()}}, {"T3 Code 自带", []string{t3Agy(base)}}, {"客户端自备", []string{spareAgy()}}} {
+		if len(p.paths) == 0 || p.paths[0] == "" {
+			fmt.Fprintf(w, "agy（%s）：没有\n", p.name)
 			continue
 		}
-		fmt.Fprintf(w, "agy（%s）：%s，%s\n", p[0], agycli.CLI{Path: p[1]}.Version(ctx), short(p[1]))
+		for _, path := range p.paths {
+			version, foreign := agycli.CLI{Path: path}.Identify(ctx)
+			if foreign {
+				version = "不是命令行版"
+			}
+			fmt.Fprintf(w, "agy（%s）：%s，%s\n", p.name, version, short(path))
+		}
+	}
+	var q *Queue
+	if exists(file("queue.db")) {
+		if q, err = OpenQueue(); err != nil {
+			return err
+		}
+		defer q.Close()
 	}
 
-	for _, h := range findHomes(cfg, file("agy.log")) {
+	for _, h := range homes {
 		count, newest := 0, time.Time{}
 		for _, dir := range h.dirs {
 			es, _ := os.ReadDir(dir)
@@ -71,9 +88,18 @@ func Doctor(ctx context.Context, w io.Writer) error {
 		if count > 0 {
 			fmt.Fprintf(w, "，最近 %s", newest.Format("2006-01-02 15:04"))
 		}
+		if q != nil {
+			if l, err := q.lastLogin(h.id); err == nil && l.ts > 0 {
+				who := l.email
+				if who == "" {
+					who = "没有账号"
+				}
+				fmt.Fprintf(w, "\n  后台记录：%s 起 %s", time.Unix(l.ts, 0).Format("2006-01-02 15:04"), who)
+			}
+		}
 		began := time.Now()
 		took := func() string { return fmt.Sprintf("（%.1f 秒）", time.Since(began).Seconds()) }
-		email, err := h.account(ctx)
+		email, err := h.account(ctx, true)
 		switch {
 		case errors.Is(err, agycli.ErrSignedOut):
 			reason := agycli.SignedOut{}

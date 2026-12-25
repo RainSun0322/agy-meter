@@ -4,6 +4,7 @@ package setup
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"agy-meter/internal/agycli"
 	"agy-meter/internal/api"
 	"agy-meter/internal/client"
 )
@@ -233,8 +235,10 @@ func Setup(ctx context.Context, server, code, name string, allowHTTP bool, agy s
 		cfg = next
 		fmt.Fprintf(out, "已注册为「%s」，归属 %s。\n", cfg.Device, cfg.Owner)
 	}
-	if v := os.Getenv("T3CODE_HOME"); v != "" && v != cfg.T3Home { // the background process will not see it
-		cfg.T3Home = v
+	// The background process will see neither this variable nor the PATH of the terminal.
+	t3, agyPath := cmp.Or(os.Getenv("T3CODE_HOME"), cfg.T3Home), cmp.Or(agycli.OnlyOnPath(ctx), cfg.Agy)
+	if t3 != cfg.T3Home || agyPath != cfg.Agy {
+		cfg.T3Home, cfg.Agy = t3, agyPath
 		if err := cfg.Save(); err != nil {
 			return err
 		}

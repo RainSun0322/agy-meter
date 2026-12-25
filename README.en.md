@@ -37,7 +37,7 @@ To keep the server running, use the [systemd unit](deploy/agy-meter-server.servi
 
 ## Connecting devices
 
-Sign in to the panel, open "设备与账号" (devices and accounts) and click "添加设备" (add device) to get a command. Run it on the device as the system user who normally runs agy; no administrator rights are needed. The installer makes the client start with the system and along with agy, and then reports the usage history found on the device in one go, which usually takes well under half a minute for a few hundred conversations. You can install the client before agy is installed or signed in. It starts counting once agy is in use.
+Sign in to the panel, open "设备与账号" (devices and accounts) and click "添加设备" (add device) to get a command. Run it on the device as the system user who normally runs agy; no administrator rights are needed. The installer makes the client start with the system and along with agy, and then reports the usage history found on the device in one go, which usually takes well under half a minute for a few hundred conversations. You can install the client before agy is installed or signed in. It starts counting once agy is in use. When you install or update agy later, there is no need to restart the client either; it notices within a minute. On Windows, the same goes for environment variables that you change in the system settings.
 
 agy in the terminal, the Antigravity desktop app, the IDE, the editor extensions and agy inside T3 Code are all counted. Each of them may be signed in to a different account, and the client tells them apart. If your T3 Code data is not in the default `~/.t3`, set the environment variable `T3CODE_HOME` before installing.
 
@@ -57,7 +57,7 @@ Next, check the plan of each pool. Pro and free plans are usually recognised; fo
 
 Then look at "AI Pro 基准用量" (AI Pro baseline) under "设置" (settings). It says roughly how many US dollars one Pro plan is worth in each window. The panel needs this to work out each account's share, and since Google does not publish the figure, it is up to you. The weekly Gemini window starts at 120 dollars. Windows you leave empty show amounts but no percentages. The value next to it, "推算" (estimate), is worked out from the data collected so far, and it gets better the more of your devices are connected.
 
-Finally, there is the usage from before the installation. Conversation records do not say which account was signed in, so this part is first listed as an unknown account. On the devices page, click "token 未识别" (unattributed tokens) next to the device and choose the account it belongs to.
+Finally, there is the usage from before the installation. Conversation records do not say which account was signed in, so this part is first listed as an unknown account. On the devices page, click "token 未识别" (unattributed tokens) next to the device and choose the account it belongs to. After the installation, too, the account can be unknown for a while, for example when a computer has just started and cannot reach Google yet. Usage from that time is also listed under the unknown account at first. The client keeps trying, and as soon as it knows the account it moves this usage there by itself. Only what is more than a day old by then stays behind.
 
 ## Where the numbers come from
 
@@ -115,7 +115,7 @@ agy-meter update      # update to the version offered by the server
 agy-meter uninstall   # send what is left, then remove everything it changed
 ```
 
-If an account is not recognised, start with `agy-meter doctor`, which lists the agy programs it found and what each of them answered. The most common reason is an old agy, and `agy-meter agy` lets you choose what to do about it. If nothing helps, you can assign the usage of the device to an account by hand in the panel.
+If an account is not recognised, start with `agy-meter doctor`, which lists the agy programs it found and what each of them answered. The most common reason is an old agy, and `agy-meter agy` lets you choose what to do about it. If Google cannot be reached at the moment, or agy itself does not know the address yet, this passes after a while. The devices page of the panel shows the same messages; click "展开" (unfold) to read a long one in full. On Linux and macOS, if agy is installed in an unusual directory, run the deploy command again in a terminal where agy can be started, and the client will remember the place. If nothing helps, you can assign the usage of the device to an account by hand in the panel.
 
 When the server moves to a new address, run the deploy command on the device again, and it carries on with its existing record. To hand a device over to another user, uninstall the client first, install it again with the new user's command, and then delete the old device's data in the panel. Otherwise its history would be counted twice.
 

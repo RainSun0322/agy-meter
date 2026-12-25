@@ -278,20 +278,19 @@ func (s *Server) store(ctx context.Context, d *device, in *api.Report, out *api.
 				continue
 			}
 			app := appCode(c.App)
-			res, err := tx.Exec(`INSERT OR IGNORE INTO seen VALUES(?,?,?)`, d.user, raw, app)
+			mark := app
+			acct, known := accts[c.Acct]
+			if known = known && c.Acct != ""; !known {
+				acct, mark = accts[""], app+unattributed
+			}
+			res, err := tx.Exec(`INSERT OR IGNORE INTO seen VALUES(?,?,?)`, d.user, raw, mark)
 			if err != nil {
 				return err
 			}
-			acct, ok := accts[c.Acct]
-			if !ok {
-				acct = accts[""]
-			}
 			model, name := canonical(clip(c.Model, 80), clip(c.Label, 80))
 			if n, _ := res.RowsAffected(); n == 0 {
-				if app != 0 {
-					if err := sortByApp(tx, d, raw, app, acct, model, c, c.TS+skew); err != nil {
-						return err
-					}
+				if err := sortAgain(tx, d, raw, app, acct, known, model, c, c.TS+skew); err != nil {
+					return err
 				}
 				continue
 			}
@@ -351,35 +350,60 @@ func addCall(tx *sql.Tx, t, device, acct int64, model string, app int, c *api.Ca
 	return err
 }
 
-// sortByApp moves a call that was counted before anybody asked which program made it.
-func sortByApp(tx *sql.Tx, d *device, id []byte, app int, acct int64, model string, c *api.Call, ts int64) error {
-	var known int
-	if err := tx.QueryRow(`SELECT app FROM seen WHERE user_id=? AND id=?`, d.user, id).Scan(&known); err != nil || known != 0 {
+// unattributed is added to the program of a call in the table of those seen, as long as the
+// device has not said whose it is. It sends the call again when it knows.
+const unattributed = 100
+
+// sortAgain moves a call that was counted before the device could tell which program made it,
+// or whose it was.
+func sortAgain(tx *sql.Tx, d *device, id []byte, app int, acct int64, known bool, model string, c *api.Call, ts int64) error {
+	var mark int
+	if err := tx.QueryRow(`SELECT app FROM seen WHERE user_id=? AND id=?`, d.user, id).Scan(&mark); err != nil {
 		return err
 	}
+	had, open := mark%unattributed, mark >= unattributed
+	if had != 0 {
+		app = had
+	}
+	if app == had && !(open && known) {
+		return nil
+	}
+	from := acct // where it probably is
+	if open {
+		from = acctNone
+	}
 	// Clocks are compared with every report, so the call may have been put into the slot next
-	// to this one. An administrator may have given it to another account since.
+	// to this one. An administrator may have given it to another account since; it stays there.
 	t, tier := ts-ts%slot, tierOf(c.Input+c.CacheRead+c.CacheWrite)
 	var was, owner int64
-	err := tx.QueryRow(`SELECT t,account_id FROM usage WHERE t BETWEEN ? AND ? AND device_id=? AND model=? AND tier=? AND app=0 AND calls>0
+	err := tx.QueryRow(`SELECT t,account_id FROM usage WHERE t BETWEEN ? AND ? AND device_id=? AND model=? AND tier=? AND app=? AND calls>0
 		AND input>=? AND cache_read>=? AND cache_write>=? AND output>=? AND thinking>=? ORDER BY account_id<>?, abs(t-?) LIMIT 1`,
-		t-slot, t+slot, d.id, model, tier, c.Input, c.CacheRead, c.CacheWrite, c.Output, c.Thinking, acct, t).Scan(&was, &owner)
+		t-slot, t+slot, d.id, model, tier, had, c.Input, c.CacheRead, c.CacheWrite, c.Output, c.Thinking, from, t).Scan(&was, &owner)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil // reported by another device, or deleted
 	}
 	if err != nil {
 		return err
 	}
-	const row = ` WHERE t=? AND device_id=? AND account_id=? AND model=? AND tier=? AND app=0`
-	if _, err := tx.Exec(`UPDATE usage SET calls=calls-1, input=input-?, cache_read=cache_read-?, cache_write=cache_write-?, output=output-?, thinking=thinking-?`+row,
-		c.Input, c.CacheRead, c.CacheWrite, c.Output, c.Thinking, was, d.id, owner, model, tier); err != nil {
-		return err
+	to := owner
+	if open && known && owner == acctNone {
+		to = acct
 	}
-	if _, err := tx.Exec(`DELETE FROM usage`+row+` AND calls=0 AND input+cache_read+cache_write+output=0`, was, d.id, owner, model, tier); err != nil {
-		return err
+	if to != owner || app != had {
+		const row = ` WHERE t=? AND device_id=? AND account_id=? AND model=? AND tier=? AND app=?`
+		if _, err := tx.Exec(`UPDATE usage SET calls=calls-1, input=input-?, cache_read=cache_read-?, cache_write=cache_write-?, output=output-?, thinking=thinking-?`+row,
+			c.Input, c.CacheRead, c.CacheWrite, c.Output, c.Thinking, was, d.id, owner, model, tier, had); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM usage`+row+` AND calls=0 AND input+cache_read+cache_write+output=0`, was, d.id, owner, model, tier, had); err != nil {
+			return err
+		}
+		if err := addCall(tx, was, d.id, to, model, app, c); err != nil {
+			return err
+		}
 	}
-	if err := addCall(tx, was, d.id, owner, model, app, c); err != nil {
-		return err
+	if open && !known {
+		app += unattributed
 	}
 	_, err = tx.Exec(`UPDATE seen SET app=? WHERE user_id=? AND id=?`, app, d.user, id)
 	return err

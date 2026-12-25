@@ -119,6 +119,7 @@ func newRig(t *testing.T) *rig {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
+	t.Setenv("LOCALAPPDATA", filepath.Join(home, "local"))
 	t.Setenv("AGY_METER_HOME", filepath.Join(home, "meter"))
 	t.Setenv("PATH", "") // no agy
 	dir := filepath.Join(home, ".gemini", "antigravity-cli", "conversations")
@@ -184,7 +185,7 @@ func TestDaemonReportsOnceAndSurvivesOutage(t *testing.T) {
 	r.run(2)
 	r.srv.down = false
 	r.now = r.now.Add(20 * time.Minute)
-	r.run(4)
+	r.run(10) // the answer to the last attempt may only come now
 	c := r.srv.calls()
 	if len(c) != 3 {
 		t.Fatalf("want 3 calls in total, got %+v", c)
@@ -213,9 +214,9 @@ func TestDaemonReportsOnceAndSurvivesOutage(t *testing.T) {
 func TestAccountSwitchAttribution(t *testing.T) {
 	r := newRig(t)
 	at := time.Now().Truncate(time.Second)
-	r.d.setLogin("", login{ts: at.Unix(), key: "A"})
-	r.d.setLogin("", login{ts: at.Unix() + 100, key: "B"})
-	r.d.setLogin("", login{ts: at.Unix() + 200, key: ""}) // signed out
+	r.d.setLogin(r.d.homes[0], login{ts: at.Unix(), key: "A"})
+	r.d.setLogin(r.d.homes[0], login{ts: at.Unix() + 100, key: "B"})
+	r.d.setLogin(r.d.homes[0], login{ts: at.Unix() + 200, key: ""}) // signed out
 	db := agydbtest.Create(t, filepath.Join(r.dir, "x.db"))
 	defer db.Close()
 	for i, off := range []int{-1, 0, 99, 100, 199, 200} {
@@ -370,17 +371,32 @@ func TestMain(m *testing.M) {
 		standIn(dir, os.Args[1:])
 		return
 	}
-	agycli.Releases = "http://127.0.0.1:1" // no test may download the real one
+	agycli.Releases = "http://127.0.0.1:1"         // no test may download the real one,
+	agycli.System = func() []string { return nil } // or find it
 	spareDiskMB = 0
 	os.Exit(m.Run())
 }
 
 // standIn answers from files named after the data directory that is asked about. A copy of
 // the program called "old..." behaves like agy 1.5.24, and so does the one of T3 Code if
-// there is a file called "old-t3".
+// there is a file called "old-t3", or one in the directory that "older" names. With "offline"
+// Google cannot be reached, and with "nameless" the address is not known, until the sign-in is
+// renewed because it has "expired". The directory in "launcher" has something else.
 func standIn(dir string, args []string) {
 	who := "own"
 	old := strings.HasPrefix(filepath.Base(os.Args[0]), "old") || exists(filepath.Join(dir, "old-t3")) && strings.Contains(os.Args[0], "antigravity-acp")
+	in := func(name string) bool {
+		b, _ := os.ReadFile(filepath.Join(dir, name))
+		return len(b) > 0 && strings.HasPrefix(os.Args[0], string(b))
+	}
+	if in("launcher") {
+		if args[len(args)-1] != "--version" {
+			os.WriteFile(filepath.Join(dir, "window"), nil, 0o600)
+		}
+		os.Stdout.WriteString("1.11.2\n9d7a1c1c3a\nx64\n")
+		return
+	}
+	old = old || in("older")
 	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
 		if v, ok := strings.CutPrefix(args[0], "--gemini_dir="); ok {
 			if who = filepath.Base(v); os.Getenv("SSH_CONNECTION") == "" {
@@ -396,12 +412,13 @@ func standIn(dir string, args []string) {
 		args = args[1:]
 	}
 	email, err := os.ReadFile(filepath.Join(dir, who))
-	if len(args) > 0 && args[0] == "usage" {
-		if f, err := os.OpenFile(filepath.Join(dir, "asked"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+	if log := map[string]string{"usage": "asked", "login": "status"}[strings.Join(args[:min(1, len(args))], "")]; log != "" {
+		if f, err := os.OpenFile(filepath.Join(dir, log), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
 			f.WriteString("x")
 			f.Close()
 		}
 	}
+	nameless := filepath.Join(dir, "nameless")
 	switch cmd := strings.Join(args, " "); {
 	case cmd == "--version" || len(args) == 0:
 		os.Stdout.WriteString(map[bool]string{true: "1.5.24\n", false: "1.6.3\n"}[old])
@@ -414,12 +431,24 @@ func standIn(dir string, args []string) {
 	case err != nil:
 		os.Stderr.WriteString("Error: not signed in; run 'agy login' to sign in\n")
 		os.Exit(1)
+	case cmd == "login --status" && exists(filepath.Join(dir, "offline")):
+		os.Stderr.WriteString("W1225 04:29:03.708586 1 composite_token_storage.go:987] something else\nError: could not verify saved credentials: " +
+			`Post "https://oauth2.googleapis.com/token": dial tcp 198.18.0.1:443: connectex: No connection could be made because the target machine actively refused it.` + "\n")
+		os.Exit(1)
+	case cmd == "login --status" && exists(nameless):
+		os.Stdout.WriteString("Signed in (Google OAuth).\n")
 	case cmd == "login --status":
 		os.Stdout.WriteString("Signed in as " + string(email) + " (Google OAuth).\n")
+	case cmd == "usage --json" && exists(filepath.Join(dir, "refused")):
+		os.Stderr.WriteString("Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.\n")
+		os.Exit(1)
 	case cmd == "usage --json" && exists(filepath.Join(dir, "broken")):
 		os.Stderr.WriteString("Error: something went wrong\n")
 		os.Exit(1)
 	case cmd == "usage --json":
+		if exists(filepath.Join(dir, "expired")) {
+			os.Remove(nameless)
+		}
 		b, _ := os.ReadFile(filepath.Join("..", "agycli", "testdata", "usage_family.json"))
 		if b == nil {
 			b, _ = os.ReadFile(os.Getenv("AGY_STANDIN_USAGE"))
@@ -844,7 +873,7 @@ func TestAppWithAnOldAgyOnly(t *testing.T) {
 	r.now = r.now.Add(time.Hour)
 	r.start(r.d.cfg)
 	r.run(3)
-	if s := ReadState(); !strings.Contains(s.Problem, "App、IDE里登录的账号：应用把登录存在单独的文件里") {
+	if s := ReadState(); !strings.Contains(s.Problem, " App、IDE 里登录的账号，仍按原来的统计：应用把登录存在单独的文件里") {
 		t.Errorf("%+v", s)
 	}
 }

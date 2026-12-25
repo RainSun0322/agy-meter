@@ -55,7 +55,7 @@ func Preview(ctx context.Context) (*api.Report, error) {
 	sort.Slice(rep.Usage, func(i, j int) bool { return rep.Usage[i].TS < rep.Usage[j].TS })
 	asked := map[string]bool{}
 	for _, h := range homes {
-		email, err := h.account(ctx)
+		email, err := h.account(ctx, true)
 		if err != nil {
 			continue
 		}

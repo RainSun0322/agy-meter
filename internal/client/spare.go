@@ -119,13 +119,16 @@ func OldAgy(ctx context.Context, cfg *Config) (out []AccountState) {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(ctx, time.Minute)
-		if _, err := h.account(ctx); h.needsNewer(err) {
+		if _, err := h.account(ctx, false); h.needsNewer(err) {
 			out = append(out, AccountState{Name: h.name, Note: err.Error()})
 		}
 		cancel()
 	}
 	return
 }
+
+// AnyAgy reports whether there is any agy on this machine.
+func AnyAgy(cfg *Config) bool { return len(findHomes(cfg, file("agy.log"))[0].programs()) > 0 }
 
 func (s *spare) busy() bool {
 	s.mu.Lock()
@@ -154,7 +157,7 @@ func (s *spare) get(ctx context.Context, now time.Time, cfg *Config, log *log.Lo
 		if how == AgyPrivate {
 			_, err = FetchAgy(ctx, progress)
 		} else {
-			err = agycli.Upgrade(ctx, agycli.Find(cfg.Agy), io.Discard, progress)
+			err = agycli.Upgrade(ctx, agycli.Installed(ctx, cfg.Agy), io.Discard, progress)
 		}
 		s.mu.Lock()
 		s.running, s.err = "", err

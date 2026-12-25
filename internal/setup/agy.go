@@ -29,7 +29,10 @@ func Agy(ctx context.Context, choice string, quiet bool, out io.Writer) error {
 	}
 	old := client.OldAgy(ctx, cfg)
 	if len(old) == 0 {
-		if !quiet {
+		switch {
+		case !client.AnyAgy(cfg):
+			fmt.Fprintln(out, "还没有找到 agy。装好之后客户端会自己发现，不需要重启。")
+		case !quiet:
 			fmt.Fprintln(out, "本机的 agy 可以正常查询，不需要处理。")
 		}
 		return nil
@@ -69,12 +72,13 @@ func Agy(ctx context.Context, choice string, quiet bool, out io.Writer) error {
 		restart(ctx) // the background process may still act on the earlier choice
 		return nil
 	case client.AgyUpdate:
-		if path := agycli.Find(cfg.Agy); path != "" {
+		path := agycli.Installed(ctx, cfg.Agy)
+		if path != "" {
 			fmt.Fprintf(out, "正在更新 %s\n", path)
 		} else {
 			fmt.Fprintf(out, "正在安装 agy 命令行到 %s\n", agycli.Place())
 		}
-		err = agycli.Upgrade(ctx, agycli.Find(cfg.Agy), out, progress)
+		err = agycli.Upgrade(ctx, path, out, progress)
 	case client.AgyPrivate:
 		fmt.Fprintln(out, "正在从 Google 官方地址下载，只用于查询：")
 		_, err = client.FetchAgy(ctx, progress)

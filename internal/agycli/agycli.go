@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,7 +30,15 @@ type CLI struct {
 // ErrSignedOut is what a SignedOut with any reason counts as.
 var ErrSignedOut = errors.New("agy is not signed in")
 
-// SignedOut means that nobody is signed in, with the reason if agy gives one.
+// ErrAPIKey means that agy uses a personal Gemini API key instead of an account.
+var ErrAPIKey = SignedOut{"（使用 Gemini API key）"}
+
+// ErrNoAddress means that somebody is signed in, but agy does not know the address. It only
+// looks into what was stored at the sign-in, and there the address may be missing. It is added
+// when agy renews the sign-in, which it does in use, about once an hour.
+var ErrNoAddress = errors.New("已登录，但 agy 还不知道邮箱，通常在使用后一小时内恢复")
+
+// SignedOut means that no account is signed in, with the reason if agy gives one.
 type SignedOut struct{ Reason string }
 
 func (e SignedOut) Error() string   { return "没有登录" + e.Reason }
@@ -63,62 +72,107 @@ func (c CLI) signedOut(ctx context.Context, reason string) error {
 	case strings.Contains(reason, "onboarding"):
 		return SignedOut{"（企业版登录还没有完成）"}
 	}
-	return SignedOut{"（" + address.ReplaceAllString(reason, "***") + "）"}
+	return SignedOut{"（" + presentable(reason) + "）"}
 }
 
-// failed turns the failure of a command into something that helps. Addresses are left out,
-// because the text may end up on the server.
+// failed turns the failure of a command into something that helps.
 func (c CLI) failed(ctx context.Context, command, errout string, err error) error {
 	if strings.Contains(errout, `unexpected argument "`+command+`"`) {
 		return TooOld{Version: c.Version(ctx)}
 	}
-	for _, line := range strings.Split(errout, "\n") {
-		if line = strings.TrimSpace(address.ReplaceAllString(line, "***")); strings.HasPrefix(line, "Error") || strings.HasPrefix(line, "flag") {
-			if r := []rune(line); len(r) > 160 {
-				line = string(r[:160]) + "…"
-			}
-			return fmt.Errorf("agy %s: %w（%s）", command, err, line)
-		}
+	if strings.Contains(errout, `modelProvider is set to "gemini"`) { // but the key is only set in the terminal
+		return ErrAPIKey
 	}
-	return fmt.Errorf("agy %s: %w", command, err)
+	at := complaint.FindStringIndex(errout)
+	if at == nil || errors.Is(err, errSlow) {
+		return fmt.Errorf("agy %s：%w", command, err)
+	}
+	why := presentable(errout[at[0]:])
+	why = strings.TrimPrefix(strings.TrimPrefix(why, "Error: "), "error: ")
+	if rest, ok := strings.CutPrefix(why, "could not verify saved credentials: "); ok {
+		return errors.New("没能向 Google 验证登录：" + rest)
+	}
+	return fmt.Errorf("agy %s：%s", command, why)
+}
+
+var (
+	complaint = regexp.MustCompile(`(?m)^([Ee]rror: |flag )`)
+	errSlow   = errors.New("等了太久，没有回答")
+)
+
+// presentable prepares what agy has written for people to read. Addresses are left out, because
+// the text may end up on the server.
+func presentable(s string) string {
+	s = strings.Join(strings.Fields(address.ReplaceAllString(s, "***")), " ")
+	if r := []rune(s); len(r) > 1000 {
+		s = string(r[:1000]) + "…"
+	}
+	return s
 }
 
 var address = regexp.MustCompile(`[^\s<>"'(]+@[^\s<>"')]+`)
 
-// Find returns the agy executable, or "" when it is not installed.
-func Find(explicit string) string {
-	name := "agy"
+func program() string {
 	if runtime.GOOS == "windows" {
-		name = "agy.exe"
+		return "agy.exe"
 	}
-	if explicit != "" {
-		return explicit
-	}
-	if p, err := exec.LookPath(name); err == nil {
-		if abs, err := filepath.Abs(p); err == nil {
-			return abs
+	return "agy"
+}
+
+// places are the directories that installers use. Services often run with a minimal PATH.
+func places() []string {
+	home, _ := os.UserHomeDir()
+	return []string{filepath.Join(home, ".local", "bin"), filepath.Join(os.Getenv("LOCALAPPDATA"), "agy", "bin"),
+		"/usr/local/bin", "/opt/homebrew/bin", "/usr/bin"}
+}
+
+// All returns every agy executable on this machine, in the order in which a terminal finds
+// them. An old one may well come before the one that was just installed.
+func All(explicit string) (out []string) {
+	var known []os.FileInfo
+	add := func(p string) {
+		st, err := os.Stat(p)
+		if err != nil || st.IsDir() || runtime.GOOS != "windows" && st.Mode()&0o111 == 0 {
+			return
+		}
+		if !slices.ContainsFunc(known, func(k os.FileInfo) bool { return os.SameFile(k, st) }) {
+			known, out = append(known, st), append(out, p)
 		}
 	}
-	home, _ := os.UserHomeDir() // services often run with a minimal PATH
-	for _, dir := range []string{filepath.Join(home, ".local", "bin"), filepath.Join(os.Getenv("LOCALAPPDATA"), "agy", "bin"),
-		"/usr/local/bin", "/opt/homebrew/bin", "/usr/bin"} {
-		p := filepath.Join(dir, name)
-		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+	add(explicit)
+	for _, dir := range append(filepath.SplitList(os.Getenv("PATH")), places()...) {
+		if filepath.IsAbs(dir) && !strings.HasPrefix(dir, `\\`) { // a share that is away would hold up everything
+			add(filepath.Join(dir, program()))
+		}
+	}
+	return out
+}
+
+// Installed returns the first of them that really is the command line version, or "".
+func Installed(ctx context.Context, explicit string) string {
+	for _, p := range All(explicit) {
+		if _, foreign := (CLI{Path: p}).Identify(ctx); !foreign {
 			return p
 		}
 	}
 	return ""
 }
 
+// OnlyOnPath returns the agy that a terminal finds although it is in none of the usual places,
+// or "". Except on Windows, a service would not find that one.
+func OnlyOnPath(ctx context.Context) string {
+	p := Installed(ctx, "")
+	if p == "" || runtime.GOOS == "windows" || slices.Contains(places(), filepath.Dir(p)) {
+		return ""
+	}
+	return p
+}
+
 // Bundled returns the agy that the IDE and the editor extensions download for themselves
 // and keep up to date, or "". Who uses only those has no other one.
 func Bundled() string {
-	name := "agy"
-	if runtime.GOOS == "windows" {
-		name = "agy.exe"
-	}
 	home, _ := os.UserHomeDir()
-	p := filepath.Join(home, ".gemini", "bin", name)
+	p := filepath.Join(home, ".gemini", "bin", program())
 	if st, err := os.Stat(p); err != nil || st.IsDir() {
 		return ""
 	}
@@ -152,19 +206,36 @@ func (c CLI) run(ctx context.Context, args ...string) (stdout, stderr string, er
 	hide(cmd)
 	out, errb := &capped{max: 1 << 20}, &capped{max: 1 << 16}
 	cmd.Stdout, cmd.Stderr = out, errb
-	err = cmd.Run()
+	if err = cmd.Run(); err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		err = errSlow
+	}
 	return out.String(), errb.String(), err
 }
 
 func (c CLI) Version(ctx context.Context) string {
-	out, _, err := c.run(ctx, "--version")
-	if err != nil || len(out) > 40 {
-		return ""
-	}
-	return strings.TrimSpace(out)
+	v, _ := c.Identify(ctx)
+	return v
 }
 
-var signedIn = regexp.MustCompile(`(?m)^Signed in as ([^\s@]+@[^\s@()]+?)(?:[.\s(]*$|\s+\()`)
+var versionNumber = regexp.MustCompile(`^\d+(\.\d+)+\S*$`)
+
+// Identify returns the version of the program, and whether it is another one with the same
+// name. The command that starts an editor, for example, may open a window whatever it is asked.
+func (c CLI) Identify(ctx context.Context) (version string, foreign bool) {
+	out, _, err := CLI{Path: c.Path}.run(ctx, "--version")
+	if out = strings.TrimSpace(out); err != nil || out == "" {
+		return "", false
+	}
+	if !versionNumber.MatchString(out) {
+		return "", true
+	}
+	return out, false
+}
+
+var (
+	signedIn = regexp.MustCompile(`(?m)^Signed in as ([^\s@]+@[^\s@()]+?)(?:[.\s(]*$|\s+\()`)
+	nameless = regexp.MustCompile(`(?m)^Signed in\b(?: via (.+?)(?: \(|\.?\s*$))?`)
+)
 
 // Account returns the address of the signed-in Google account.
 func (c CLI) Account(ctx context.Context) (string, error) {
@@ -182,7 +253,16 @@ func parseAccount(out string) (string, error) {
 	if m := signedIn.FindStringSubmatch(out); m != nil {
 		return m[1], nil
 	}
-	return "", errors.New("agy login --status: 无法识别的输出")
+	switch m := nameless.FindStringSubmatch(out); {
+	case m == nil:
+		return "", fmt.Errorf("agy login：无法识别的输出（%s）", presentable(out))
+	case m[1] == "":
+		return "", ErrNoAddress
+	case strings.Contains(m[1], "API key"):
+		return "", ErrAPIKey
+	default:
+		return "", SignedOut{"（使用 " + presentable(m[1]) + "）"}
+	}
 }
 
 // Usage reads the quota gauges of the signed-in account.

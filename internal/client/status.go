@@ -51,9 +51,10 @@ func (d *Daemon) takeStatus(now time.Time) {
 		return
 	}
 	own := d.homes[0]
-	own.asked, own.apiKey, own.note = now, usesAPIKey(), ""
+	own.asked, own.again, own.tries, own.note, own.out = now, time.Time{}, 0, "", ""
+	own.apiKey, own.stale = usesAPIKey(), false
 	d.agyVersion = s.Agy
-	d.setLogin(own.id, login{ts: s.At, key: s.Key, email: s.Email, plan: s.Plan})
+	d.setLogin(own, login{ts: s.At, key: s.Key, email: s.Email, plan: s.Plan})
 	d.addReadings(s.Key, s.Quota)
 }
 
