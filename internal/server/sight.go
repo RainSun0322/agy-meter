@@ -269,12 +269,12 @@ func (s *Server) poolNames(ctx context.Context, g *sight) (map[int64]string, err
 	for id, name := range out {
 		known, hidden := "", false
 		for _, a := range g.sorted {
-			if a.Pool != id {
-				continue
-			}
 			named := name == a.Email || name == a.Alias || strings.HasPrefix(a.Name, name+" #")
 			if !g.account(a.ID, rights{Accounts: true}) {
-				hidden = hidden || named
+				hidden = hidden || named // up to 0.2.5 a pool kept the name of an account that had left
+				continue
+			}
+			if a.Pool != id {
 				continue
 			}
 			if named {

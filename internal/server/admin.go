@@ -439,7 +439,11 @@ func (s *Server) deleteDevice(w http.ResponseWriter, r *http.Request, v *Viewer)
 		if err := must(tx.Exec(`DELETE FROM devices WHERE id=? AND token IS NULL`, id)); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`DELETE FROM accounts WHERE id NOT IN (SELECT account_id FROM device_accounts) AND id NOT IN (SELECT account_id FROM usage)`); err != nil {
+		const gone = `id NOT IN (SELECT account_id FROM device_accounts) AND id NOT IN (SELECT account_id FROM usage)`
+		if err := renamePools(tx, gone); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM accounts WHERE ` + gone); err != nil {
 			return err
 		}
 		return removeEmptyPools(tx)
@@ -462,13 +466,12 @@ func (s *Server) saveAccount(w http.ResponseWriter, r *http.Request, v *Viewer) 
 	err := s.tx(r.Context(), func(tx *sql.Tx) error {
 		if in.Alias != nil {
 			alias := clip(*in.Alias, 40)
+			if _, err := tx.Exec(`UPDATE pools SET name=(SELECT iif(?<>'',?,email) FROM accounts WHERE id=?)
+				WHERE EXISTS(SELECT 1 FROM accounts a WHERE a.id=? AND a.pool_id=pools.id AND pools.name IN (a.email,a.alias))`, alias, alias, id, id); err != nil {
+				return err // a pool that is named after the account follows along
+			}
 			if err := must(tx.Exec(`UPDATE accounts SET alias=? WHERE id=?`, alias, id)); err != nil {
 				return err
-			}
-			if alias != "" { // a pool still named after its only account follows along
-				if _, err := tx.Exec(`UPDATE pools SET name=? WHERE id=(SELECT pool_id FROM accounts WHERE id=?) AND name=(SELECT email FROM accounts WHERE id=?)`, alias, id, id); err != nil {
-					return err
-				}
 			}
 		}
 		if in.Pool != nil {
@@ -483,6 +486,11 @@ func (s *Server) saveAccount(w http.ResponseWriter, r *http.Request, v *Viewer) 
 					return err
 				}
 				pool, _ = res.LastInsertId()
+			}
+			if pool != from {
+				if err := renamePools(tx, `id=?`, id); err != nil {
+					return err
+				}
 			}
 			if err := must(tx.Exec(`UPDATE accounts SET pool_id=? WHERE id=?`, pool, id)); err != nil {
 				return err

@@ -594,6 +594,16 @@ func removeEmptyPools(q *sql.Tx) error {
 	return err
 }
 
+// renamePools gives pools that are named after an account which is about to leave them the name of
+// one that stays.
+func renamePools(tx *sql.Tx, leaving string, args ...any) error {
+	_, err := tx.Exec(`WITH gone AS (SELECT id,pool_id,email,alias FROM accounts WHERE `+leaving+`)
+		UPDATE pools SET name=(SELECT iif(alias<>'',alias,email) FROM accounts WHERE pool_id=pools.id AND id NOT IN (SELECT id FROM gone) ORDER BY id LIMIT 1)
+		WHERE EXISTS(SELECT 1 FROM gone WHERE pool_id=pools.id AND pools.name IN (email,alias))
+		AND EXISTS(SELECT 1 FROM accounts WHERE pool_id=pools.id AND id NOT IN (SELECT id FROM gone))`, args...)
+	return err
+}
+
 // mergePools moves every account of one pool into another.
 func (s *Server) mergePools(ctx context.Context, from, into int64) error {
 	if from == into {

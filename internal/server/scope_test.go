@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"agy-meter/internal/api"
 )
@@ -813,5 +814,59 @@ func TestScopesAndGroups(t *testing.T) {
 	x.admn.ok("PUT", path, `{"scopes":{"family":{"usage":true}}}`, nil)
 	if s := stored(); len(s.Groups) != 0 || s.Group != (rights{}) || s.Own != (rights{}) || s.Family != (rights{Usage: true}) {
 		t.Errorf("rights that were not sent are still there: %+v", s)
+	}
+}
+
+// A pool is first named after an account. Once that one is called differently or has left, the pool
+// must not go on telling its name to those who may not know it.
+func TestPoolsForgetNames(t *testing.T) {
+	h := newHome(t)
+	var as []account
+	h.admn.ok("GET", "/api/accounts", "", &as)
+	own := as[slices.IndexFunc(as, func(a account) bool { return a.Name == "own***@gmail.com" })].ID
+	pool := h.pool("own")
+	h.admn.ok("PUT", fmt.Sprintf("/api/admin/pools/%d", h.pool("solo")), fmt.Sprintf(`{"into":%d}`, pool), nil)
+	check := func(when, want string) {
+		t.Helper()
+		for _, p := range h.pools(h.admn, "").Pools {
+			if p.ID == pool && p.Name != want {
+				t.Errorf("%s: %q, want %q", when, p.Name, want)
+			}
+		}
+		for _, path := range []string{"/api/pools", "/api/accounts", "/api/usage?by=pool&cycle=weekly"} {
+			_, text := h.bob.do("GET", path, "")
+			for _, name := range []string{"own***", "office", "study"} {
+				if strings.Contains(text, name) {
+					t.Errorf("%s: bob sees %s in %s", when, name, path)
+				}
+			}
+		}
+	}
+	change := func(body string) { h.admn.ok("PUT", fmt.Sprintf("/api/admin/accounts/%d", own), body, nil) }
+	check("together", "own***@gmail.com")
+	change(`{"alias":"office"}`)
+	check("with an alias", "office")
+	change(`{"alias":"study"}`)
+	check("with another one", "study")
+	change(`{"alias":""}`)
+	check("without", "own***@gmail.com")
+	change(`{"alias":"study"}`)
+	change(`{"pool":0}`)
+	check("moved out", "solo***@gmail.com")
+	h.s.db.Exec(`UPDATE pools SET name='study' WHERE id=?`, pool)
+	check("moved out by 0.2.5", "study")
+
+	mac := h.device(0, "mac") // the only one that knows this account
+	mac.send(api.Report{Accounts: []api.Account{{Key: key("aunt"), Email: "aunt***@gmail.com", Current: true}}, Quota: []api.Reading{
+		{Acct: key("aunt"), Bucket: "gemini-weekly", Window: "weekly", Remaining: .5, ResetAt: h.now.Add(time.Hour).Unix(), At: h.now.Unix()}}})
+	aunt := h.pool("aunt")
+	h.admn.ok("PUT", fmt.Sprintf("/api/admin/pools/%d", pool), fmt.Sprintf(`{"into":%d}`, aunt), nil)
+	var ds []deviceView
+	h.admn.ok("GET", "/api/devices", "", &ds)
+	for _, query := range []string{"", "?data=1"} {
+		h.admn.ok("DELETE", fmt.Sprintf("/api/admin/devices/%d%s", ds[2].ID, query), "", nil)
+	}
+	if pool = aunt; h.pool("solo") != aunt {
+		t.Error("deleted with its device")
 	}
 }
