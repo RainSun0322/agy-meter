@@ -57,7 +57,9 @@ type gauge struct {
 	Device    string  `json:"device,omitempty"`
 	// Assumed is set when the reset time has passed without a new reading.
 	Assumed bool `json:"assumed,omitempty"`
-	// From is when the running window began. Members and OtherUSD cover the time since then.
+	// From is when the running window began. Without a reading since, it is when the last one ended
+	// or none had begun. It is missing if there may have been others in the meantime. Members and
+	// OtherUSD cover the time since then.
 	From int64 `json:"from,omitempty"`
 
 	CapacityUSD float64  `json:"capacity_usd,omitempty"`
@@ -184,9 +186,19 @@ func (s *Server) loadPools(ctx context.Context) ([]*pool, error) {
 		p.raw[g.account][g.Bucket] = g
 		// All members read the same gauge, so the latest reading is the pool's: readings
 		// are never added up. They arrive in order of time.
-		shown := *g
-		if g.ResetAt > 0 && g.ResetAt <= now {
-			shown.Remaining, shown.ResetAt, shown.Assumed = 1, 0, true
+		shown, length := *g, int64(windowLength(g.Window)/time.Second)
+		switch {
+		case g.ResetAt > now:
+			shown.From = g.ResetAt - length
+		case g.ResetAt > 0:
+			shown.Remaining, shown.ResetAt, shown.Assumed, shown.From = 1, 0, true, g.ResetAt
+		case g.Remaining >= 1: // it had not started
+			shown.From = g.At
+		}
+		// A window begins with the first use. So whatever is used after one has ended belongs to
+		// the next, for as long as that must last.
+		if now >= shown.From+length {
+			shown.From = 0
 		}
 		if old := p.gauge(g.Bucket); old != nil {
 			*old = shown
@@ -425,19 +437,14 @@ func (s *Server) shares(ctx context.Context, g *sight, p *pool, base map[string]
 		return nil
 	}
 	for _, x := range p.Gauges {
-		length := windowLength(x.Window)
-		if length == 0 {
-			continue
-		}
 		x.CapacityUSD = base[x.Bucket] * p.Units
 		used := x.CapacityUSD * (1 - x.Remaining)
-		if x.ResetAt == 0 {
+		if x.From == 0 {
 			continue
 		}
-		x.From = x.ResetAt - int64(length/time.Second)
 		spent := map[string]float64{}
 		sum := 0.0
-		err := s.cells(ctx, g, seen, x.From-x.From%slot, s.now().Unix()+slot, "0", ids, func(c cell) {
+		err := s.cells(ctx, g, seen, x.From-x.From%slot, s.now().Unix()+slot, nil, "0", ids, func(c cell) {
 			if family(c.model) == x.Family {
 				k, _ := who(c.who[0], c.who[1])
 				spent[k] += c.weighted()

@@ -127,7 +127,8 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request, v *Viewer) error {
 	}
 	slices.SortFunc(users, func(a, b choice) int { return cmp.Compare(a.ID, b.ID) })
 	out := map[string]any{"version": api.Version, "user": map[string]any{"id": v.ID, "username": v.Name, "admin": v.Admin}, "users": users, "dims": v.dims(),
-		"can": rights{v.may(rights{Usage: true}), v.may(rights{Quota: true}), v.may(rights{Accounts: true}), v.may(rights{Devices: true})}}
+		"cycles": v.may(rights{Usage: true, Quota: true}),
+		"can":    rights{v.may(rights{Usage: true}), v.may(rights{Quota: true}), v.may(rights{Accounts: true}), v.may(rights{Devices: true})}}
 	if v.Admin {
 		if out["groups"], err = s.groups(r.Context()); err != nil {
 			return err

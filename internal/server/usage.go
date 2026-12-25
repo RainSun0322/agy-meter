@@ -76,6 +76,7 @@ func appCode(key string) int {
 type cell struct {
 	key    int64
 	who    [3]int64 // account, device and program
+	cycle  *cycle   // that it was used in, if that was asked for and is known
 	model  string
 	id     string // under which the model was recorded
 	tokens tokens
@@ -90,14 +91,20 @@ func (c *cell) weighted() float64 { return c.usd * c.factor }
 // cells sums up the usage in [from, to) that may be seen with the given rights, and passes it
 // on piece by piece, because there can be many. The key is an expression over the usage table,
 // such as one for the day, or "0". Usage is always split by model and price, so that costs add
-// up exactly. A nil accounts slice means all of them.
-func (s *Server) cells(ctx context.Context, g *sight, want rights, from, to int64, key string, accounts []int64, each func(cell)) error {
+// up exactly. A nil accounts slice means all of them. What was used before a running cycle began is
+// left out.
+func (s *Server) cells(ctx context.Context, g *sight, want rights, from, to int64, running cycles, key string, accounts []int64, each func(cell)) error {
 	factor, err := s.factors(ctx)
 	if err != nil {
 		return err
 	}
 	epoch, args := "0", []any{}
 	bounds := append([]int64{from}, s.prices.changes(from, to)...)
+	for _, x := range running {
+		bounds = append(bounds, max(from, x.start()))
+	}
+	slices.Sort(bounds)
+	bounds = slices.Compact(bounds)
 	for _, b := range bounds[1:] {
 		epoch += "+(t>=?)"
 		args = append(args, b)
@@ -127,6 +134,9 @@ func (s *Server) cells(ctx context.Context, g *sight, want rights, from, to int6
 			continue // the device was added a moment ago; the next answer will have it
 		}
 		c.model = s.mainModel(c.id)
+		if c.cycle = running[spender{c.who[0], family(c.model)}]; c.cycle != nil && bounds[ep] < c.cycle.start() {
+			continue
+		}
 		p, priced := s.prices.at(c.model, bounds[ep], tier)
 		c.usd, c.factor, c.priced = p.cost(*t), factor.of(c.model), priced
 		each(c)
@@ -135,11 +145,11 @@ func (s *Server) cells(ctx context.Context, g *sight, want rights, from, to int6
 }
 
 // barKey returns an expression for the bar of a chart that usage belongs to, together with a
-// function that names the bar of a key. Bars stand for local days, or for the hours of one.
-func barKey(from, to time.Time, hourly bool) (expr string, bar func(key int64) string) {
+// function that names the bar of a key.
+func barKey(from, to time.Time, unit string) (expr string, bar func(key int64) string) {
 	loc := from.Location()
-	if hourly { // no offset is finer than a quarter
-		return `t/900`, func(k int64) string { return time.Unix(k*900, 0).In(loc).Format(hourOf) }
+	if unit != byDay { // no offset is finer than a quarter
+		return `t/900`, func(k int64) string { return time.Unix(k*900, 0).In(loc).Format(unit) }
 	}
 	_, off := from.Zone()
 	for t := from; !t.After(to); t = t.AddDate(0, 0, 1) {
@@ -150,7 +160,13 @@ func barKey(from, to time.Time, hourly bool) (expr string, bar func(key int64) s
 	return fmt.Sprintf(`(t+%d)/86400`, off), func(k int64) string { return time.Unix(k*86400, 0).UTC().Format(time.DateOnly) }
 }
 
-const hourOf = "2006-01-02 15 -0700" // an hour can come twice when the clocks change
+// What the bars of a chart stand for, as the layout of their names. An hour can come twice when
+// the clocks change.
+const (
+	byDay     = time.DateOnly
+	byHour    = "2006-01-02 15 -0700"
+	byQuarter = "2006-01-02 15:04 -0700"
+)
 
 func (s *Server) location(ctx context.Context) *time.Location {
 	var name string
@@ -202,7 +218,7 @@ func (x *column) add(part string, c cell) {
 	x.USD += c.usd
 }
 
-// timeRow is the column of a day, or of an hour if it says which.
+// timeRow is the column of a day, or of an hour or a quarter if it says which.
 type timeRow struct {
 	Day   string `json:"day"`
 	Hour  string `json:"hour,omitempty"`
@@ -211,20 +227,23 @@ type timeRow struct {
 }
 
 // calendar returns the columns of a chart, and a function that adds usage to them. That one
-// reports whether the column is there. Days are left out until they begin, while the hours of
-// a day are always complete.
-func calendar(from, to, now time.Time, hourly bool) (rows []*timeRow, add func(bar, part string, c cell) bool) {
+// reports whether the column is there. Days and quarters are left out until they begin, while the
+// hours of a day are always complete.
+func calendar(from, to, now time.Time, unit string) (rows []*timeRow, add func(bar, part string, c cell) bool) {
 	rows = []*timeRow{} // there are none in the future
 	index := map[string]*timeRow{}
-	for t := from; t.Before(to) && (hourly || !t.After(now)); {
+	for t := from; t.Before(to) && (unit == byHour || !t.After(now)); {
 		row := &timeRow{Day: t.Format(time.DateOnly), column: newColumn()}
-		if hourly {
-			row.Hour, row.Later = t.Format("15:00"), t.After(now)
-			index[t.Format(hourOf)] = row
-			t = t.Add(time.Hour)
-		} else {
-			index[row.Day] = row
+		index[t.Format(unit)] = row
+		switch unit {
+		case byDay:
 			t = t.AddDate(0, 0, 1)
+		case byHour:
+			row.Hour, row.Later = t.Format("15:00"), t.After(now)
+			t = t.Add(time.Hour)
+		case byQuarter:
+			row.Hour = t.Format("15:04")
+			t = t.Add(15 * time.Minute)
 		}
 		rows = append(rows, row)
 	}
@@ -270,7 +289,7 @@ func (v *Viewer) dims() []string {
 	return out
 }
 
-// usage sums up the calls of some days by one dimension, the rows. The charts show the days, the
+// usage sums up the calls of some time by one dimension, the rows. The charts show the days, the
 // hours of a single day or the rows as columns, and what those are divided by is a second
 // dimension.
 func (s *Server) usage(w http.ResponseWriter, r *http.Request, v *Viewer) error {
@@ -283,30 +302,26 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request, v *Viewer) error 
 	if err != nil {
 		return err
 	}
-	from, to, chart, err := period(r, now.In(loc))
+	at, err := s.period(r, v, g, now.In(loc))
 	if err != nil {
 		return err
 	}
-	filters, err := s.filters(ctx, g, dims, r.Form)
+	filters, err := s.filters(ctx, g, dims, at.want, r.Form)
 	if err != nil {
 		return err
 	}
-	split, err := s.axis(ctx, g, by)
-	if err != nil {
-		return err
+	axes := map[string]*axis{}
+	for _, d := range []string{by, stack, "model", "account"} {
+		if axes[d], err = s.axis(ctx, g, d, at.want); err != nil {
+			return err
+		}
 	}
-	divide, err := s.axis(ctx, g, stack)
-	if err != nil {
-		return err
-	}
-	model, err := s.axis(ctx, g, "model")
-	if err != nil {
-		return err
-	}
+	split, divide, model := axes[by], axes[stack], axes["model"]
 	var total sum
-	partOf := g.parts(by)
+	partOf := g.parts(by, at.want)
 	rows, series := map[string]*usageRow{}, map[string]*usageRow{}
 	missing := map[string]bool{}
+	used, outside := map[*cycle]bool{}, map[string]bool{} // and whose usage belongs to no cycle that is known
 	place := func(in map[string]*usageRow, a *axis, c cell) *usageRow {
 		k := a.key(c)
 		if in[k] == nil {
@@ -318,9 +333,16 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request, v *Viewer) error 
 		return in[k]
 	}
 	count := func(c cell) {
+		if at.cycles && c.cycle == nil {
+			if filters.wanted(c) {
+				outside[axes["account"].name(axes["account"].key(c))] = true
+			}
+			return
+		}
 		if !filters.pass(c) {
 			return
 		}
+		used[c.cycle] = true
 		row := place(rows, split, c)
 		if row.Column == nil {
 			x := newColumn()
@@ -340,15 +362,15 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request, v *Viewer) error 
 			missing[model.name(c.model)] = true
 		}
 	}
-	hourly := from.AddDate(0, 0, 1).Equal(to)
-	expr, barOf := barKey(chart, to, hourly)
-	daily, add := calendar(chart, to, now, hourly)
+	var daily []*timeRow
+	var barOf func(int64) string
+	var add func(bar, part string, c cell) bool
 	open := map[string]func(bar, part string, c cell) bool{} // rows that want a chart, too; made when needed
 	for _, k := range r.Form["open"] {
 		open[k] = nil
 	}
 	draw := func(c cell) {
-		if !filters.pass(c) {
+		if at.cycles && c.cycle == nil || !filters.pass(c) {
 			return
 		}
 		bar, part := barOf(c.key), place(series, divide, c)
@@ -359,20 +381,26 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request, v *Viewer) error 
 		k := split.key(c)
 		if add, wanted := open[k]; wanted && rows[k] != nil {
 			if add == nil {
-				rows[k].Daily, add = calendar(chart, to, now, hourly)
+				rows[k].Daily, add = calendar(at.chart, at.to, now, at.unit)
 				open[k] = add
 			}
 			add(bar, part.Key, c)
 		}
 	}
-	seen, each := rights{Usage: true}, func(c cell) { count(c); draw(c) }
-	if chart.Before(from) { // the chart has days that do not count
-		if err := s.cells(ctx, g, seen, from.Unix(), to.Unix(), "0", nil, count); err != nil {
+	each := func(c cell) { count(c); draw(c) }
+	if at.cycles || at.chart.Before(at.from) { // the chart does not show just what counts
+		if err := s.cells(ctx, g, at.want, at.from.Unix(), at.to.Unix(), at.running, "0", nil, count); err != nil {
 			return err
 		}
 		each = draw
 	}
-	if err := s.cells(ctx, g, seen, chart.Unix(), to.Unix(), expr, nil, each); err != nil {
+	if at.cycles {
+		at.fit(used, now.In(loc))
+	}
+	expr, name := barKey(at.chart, at.to, at.unit)
+	barOf = name
+	daily, add = calendar(at.chart, at.to, now, at.unit)
+	if err := s.cells(ctx, g, at.want, at.chart.Unix(), at.to.Unix(), at.running, expr, nil, each); err != nil {
 		return err
 	}
 	bySize := func(a, b *usageRow) int {
@@ -396,44 +424,102 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request, v *Viewer) error 
 		layers, names[x.Key] = append(layers, layer{x.Key, x.Name, x.Factor}), x.Name
 	}
 	date := func(t time.Time) string { return t.In(loc).Format(time.DateOnly) }
-	return reply(w, map[string]any{"by": by, "stack": stack, "from": date(from), "to": date(to.Add(-time.Second)), "today": date(now),
+	out := map[string]any{"by": by, "stack": stack, "bar": map[string]string{byDay: "day", byHour: "hour", byQuarter: "quarter"}[at.unit],
+		"from": date(at.from), "to": date(at.to.Add(-time.Second)), "today": date(now),
 		"total": total, "rows": list, "daily": daily, "series": layers, "unpriced": slices.Sorted(maps.Keys(missing)),
 		"choices": filters.choices(), "timezone": loc.String(),
-		"models": names}) // pages of 0.2.3 that are still open need these to draw, and only then load the new files
+		"models": names} // pages of 0.2.3 that are still open need these to draw, and only then load the new files
+	if at.cycles {
+		names := slices.AppendSeq([]string{}, maps.Keys(outside))
+		slices.Sort(names)
+		out["cycles"], out["outside"], out["to"] = inOrder(used, loc), names, date(now)
+	}
+	return reply(w, out)
 }
 
 const maxDays = 3660
 
-// period reads the dates to sum up: the last few days, or from one date to another. The chart
-// starts earlier when there are only a few days, because so few columns say little. A single day
-// is shown by the hour instead.
-func period(r *http.Request, now time.Time) (from, to, chart time.Time, err error) {
+// times says which usage counts, and how charts show it.
+type times struct {
+	from, to time.Time
+	chart    time.Time // where the charts begin
+	unit     string    // what their bars stand for
+	cycles   bool      // only what was used in the running ones counts
+	running  cycles
+	want     rights // that it takes
+}
+
+// fit makes the charts begin with the first cycle in which something was used.
+func (at *times) fit(used map[*cycle]bool, now time.Time) {
+	loc := now.Location()
+	at.from = now
+	for x := range used {
+		if t := time.Unix(x.start(), 0).In(loc); t.Before(at.from) {
+			at.from = t
+		}
+	}
+	if at.unit == byQuarter {
+		at.chart = time.Unix(at.from.Unix()/900*900, 0).In(loc)
+		return
+	}
+	y, m, d := at.from.Date()
+	at.chart = time.Date(y, m, d, 0, 0, 0, 0, loc)
+	if tomorrow := at.chart.AddDate(0, 0, 1); now.Before(tomorrow) {
+		at.unit, at.to = byHour, tomorrow
+	}
+}
+
+// period reads what to sum up: the last few days, from one date to another, or the running quota
+// windows of one length. The chart starts earlier when there are only a few days, because so few
+// columns say little. A single day is shown by the hour instead.
+func (s *Server) period(r *http.Request, v *Viewer, g *sight, now time.Time) (at times, err error) {
 	loc := now.Location()
 	y, m, d := now.Date()
 	midnight := func(day int) time.Time { return time.Date(y, m, day, 0, 0, 0, 0, loc) }
+	at.want, at.unit = rights{Usage: true}, byDay
+	if window := r.FormValue("cycle"); window != "" {
+		if window != "5h" && window != "weekly" {
+			return at, bad("未知的周期")
+		}
+		at.cycles, at.want.Quota = true, true // when a window began tells something about the quota
+		if !v.may(at.want) {
+			return at, errForbidden
+		}
+		if window == "5h" {
+			at.unit = byQuarter
+		}
+		at.from, at.to = now.Add(-windowLength(window)-slot*time.Second), now.Add(slot*time.Second) // a window can begin within a slot
+		at.running, err = s.running(r.Context(), g, window)
+		return at, err
+	}
 	if a, b := r.FormValue("from"), r.FormValue("to"); a != "" || b != "" {
-		from, err = time.ParseInLocation(time.DateOnly, a, loc)
+		at.from, err = time.ParseInLocation(time.DateOnly, a, loc)
 		if err == nil {
-			to, err = time.ParseInLocation(time.DateOnly, b, loc)
+			at.to, err = time.ParseInLocation(time.DateOnly, b, loc)
 		}
-		if err != nil || to.Before(from) || to.Sub(from) > maxDays*24*time.Hour {
-			return from, to, chart, bad("日期范围无效")
+		if err != nil || at.to.Before(at.from) || at.to.Sub(at.from) > maxDays*24*time.Hour {
+			return at, bad("日期范围无效")
 		}
-		return from, to.AddDate(0, 0, 1), from, nil
+		at.to, at.chart = at.to.AddDate(0, 0, 1), at.from
+	} else {
+		days, _ := strconv.Atoi(r.FormValue("days"))
+		if days < 1 || days > maxDays {
+			days = 7
+		}
+		at.from, at.to, at.chart = midnight(d-days+1), midnight(d+1), midnight(d-max(days, 7)+1)
+		if days == 1 {
+			at.chart = at.from
+		}
 	}
-	days, _ := strconv.Atoi(r.FormValue("days"))
-	if days < 1 || days > maxDays {
-		days = 7
+	if at.from.AddDate(0, 0, 1).Equal(at.to) {
+		at.unit = byHour
 	}
-	if days == 1 {
-		return midnight(d), midnight(d + 1), midnight(d), nil
-	}
-	return midnight(d - days + 1), midnight(d + 1), midnight(d - max(days, 7) + 1), nil
+	return at, nil
 }
 
 // parts returns how a row is split further. Nothing appears there that the viewer may not
-// see, or that the row already says.
-func (g *sight) parts(by string) func(cell) usageRow {
+// see, or that the row already says. want is what it takes to see the usage at all.
+func (g *sight) parts(by string, want rights) func(cell) usageRow {
 	mixed := by != "user" && by != "account" && by != "device" && len(g.users(rights{Usage: true})) > 1 // rows with more than one user
 	return func(c cell) usageRow {
 		if by == "model" {
@@ -443,10 +529,10 @@ func (g *sight) parts(by string) func(cell) usageRow {
 		if mixed {
 			p.User = g.devices[device].owner
 		}
-		if by != "account" && g.cell(account, device, rights{Usage: true, Accounts: true}) {
+		if by != "account" && g.cell(account, device, want.with(rights{Accounts: true})) {
 			p.Account = g.accountName(account)
 		}
-		if by != "device" && g.cell(account, device, rights{Usage: true, Devices: true}) {
+		if by != "device" && g.cell(account, device, want.with(rights{Devices: true})) {
 			p.Device = g.devices[device].name
 		}
 		if by != "app" {
@@ -495,7 +581,8 @@ func (a *axis) name(key string) string {
 	return cmp.Or(a.names[key], key)
 }
 
-func (s *Server) axis(ctx context.Context, g *sight, by string) (*axis, error) {
+// axis finds the rows of a dimension. want is what it takes to see the usage at all.
+func (s *Server) axis(ctx context.Context, g *sight, by string, want rights) (*axis, error) {
 	if by == "model" {
 		names, err := s.modelNames(ctx)
 		return &axis{by, func(c cell) string { return c.model }, names}, err
@@ -543,7 +630,7 @@ func (s *Server) axis(ctx context.Context, g *sight, by string) (*axis, error) {
 			return number(g.devices[device].group, groups[g.devices[device].group])
 		}
 	}
-	want := dimensions[slices.IndexFunc(dimensions, func(d dimension) bool { return d.by == by })].want
+	want = want.with(dimensions[slices.IndexFunc(dimensions, func(d dimension) bool { return d.by == by })].want)
 	return &axis{by, func(c cell) string {
 		account, device, app := c.who[0], c.who[1], c.who[2]
 		if !g.cell(account, device, want) {

@@ -14,11 +14,12 @@ const bucketName = (b, gap = ' ') => (FAMILY[b.family] || b.family) + gap + (WIN
 // "as" is what a sub-user is told about themselves, while an administrator looks through their
 // eyes. "only" is the filter in the header: a group like g3, or a user like u5. get applies
 // both, so it is only for the pages that show the filter. Without days, usage is shown for the
-// dates from "from" to "to"; "seen" is the usage shown last. "pick" has what the usage page is
-// narrowed to, by dimension, and "open" the rows with a chart, as [dimension, key]. The columns
-// of the usage page are days, or the rows if "across" is set, and divided by "stack". "unfolded"
-// has the devices whose trouble is shown in full.
-const S = { me: null, as: null, only: '', days: 7, from: '', to: '', seen: {}, by: 'model', across: false, stack: 'model', pick: {}, open: [], unfolded: new Set(), user: 0, code: null, os: 'unix', auto: true };
+// dates from "from" to "to"; with "cycle", like 5h, it is that of the running quota windows of this
+// length instead. "seen" is the usage shown last. "pick" has what the usage page is narrowed to,
+// by dimension, and "open" the rows with a chart, as [dimension, key]. The columns of the usage
+// page are days, or the rows if "across" is set, and divided by "stack". "unfolded" has the
+// devices whose trouble is shown in full.
+const S = { me: null, as: null, only: '', days: 7, cycle: '', from: '', to: '', seen: {}, by: 'model', across: false, stack: 'model', pick: {}, open: [], unfolded: new Set(), user: 0, code: null, os: 'unix', auto: true };
 try { S.auto = localStorage.getItem('auto') !== 'off'; } catch { /* private mode */ }
 const self = () => S.as || S.me, can = () => self().can;
 const admin = () => !S.as && S.me.user.admin;
@@ -65,10 +66,11 @@ const settings = values => api('PUT', '/api/admin/settings', values);
 // The bar above the numbers is made once and stays in the page while they are replaced.
 const bar = el('div', { class: 'bar' });
 const periods = seg([[1, '今天'], [7, '7 天'], [30, '30 天'], [90, '90 天'], [0, '自定义']], S.days, k => {
-  if (!k && S.days) [S.from, S.to] = [from.value, to.value] = [S.seen.from, S.seen.to];
-  S.days = k;
+  if (!k && (S.days || S.cycle)) [S.from, S.to] = [from.value, to.value] = [S.seen.from, S.seen.to];
+  Object.assign(S, { days: k, cycle: '' });
   draw();
 }, '时间范围');
+const windows = seg([['5h', '当前 5h 周期'], ['weekly', '当前 7d 周期']], S.cycle, k => { S.cycle = k; draw(); }, '额度周期');
 const from = dateInput('from', '开始日期'), to = dateInput('to', '结束日期'), dates = el('div', { class: 'dates' }, from, '至', to);
 
 // Every digit of a year that is being typed makes a complete date: 0002, 0020, 0202, 2026.
@@ -88,16 +90,27 @@ function dateInput(key, label) {
   return input;
 }
 
+// counted lists the quota windows that were summed up, as every pool has its own, and whose usage
+// belongs to none that is known.
+function counted({ cycles = [], outside = [] }) {
+  return S.cycle && [cycles.length > 0 && details(`${cycles.length} 个周期`, () => table(cycles, [
+    ['额度池', c => c.pool], ['', c => FAMILY[c.family] || c.family], ['开始', c => c.from], ['重置', c => c.to || '–'],
+  ])), outside.length > 0 && el('span', { class: 'mute', title: outside.join('、') }, `不含 ${outside.length > 1 ? `${outside.length} 个账号` : outside[0]}`)];
+}
+
 function controls(...more) {
-  periods.show(S.days);
+  if (!self().cycles) S.cycle = ''; // no longer allowed
+  periods.show(S.cycle ? null : S.days);
+  windows.show(S.cycle);
   from.max = to.max = S.seen.today || '';
-  swap(bar, [periods, !S.days && dates, ...more].filter(Boolean));
+  swap(bar, [periods, !S.days && !S.cycle && dates, self().cycles && windows, counted(S.seen), ...more].flat().filter(Boolean));
   return bar;
 }
 
 async function getUsage(by, stack, pick = {}) {
   const [first, last] = [S.from, S.to].sort(); // they may be entered in any order
-  return S.seen = await get('/api/usage', [['by', by], ['stack', stack], ...S.days ? [['days', S.days]] : [['from', first], ['to', last]],
+  if (!self().cycles) S.cycle = '';
+  return S.seen = await get('/api/usage', [['by', by], ['stack', stack], ...S.cycle ? [['cycle', S.cycle]] : S.days ? [['days', S.days]] : [['from', first], ['to', last]],
     ...S.open.filter(([dim]) => dim === by).map(([, key]) => ['open', key]), ...Object.entries(pick).map(([dim, x]) => [dim, x.key])]);
 }
 
@@ -767,8 +780,8 @@ async function draw(quiet) {
 
 // renew loads the page again after an upgrade of the server. What was chosen is kept.
 function renew() {
-  const { only, days, from, to, by, across, stack, pick, open, user } = S;
-  try { sessionStorage.setItem('view', JSON.stringify({ only, days, from, to, by, across, stack, pick, open, user, as: S.as?.user.id, me: S.me.user.id })); } catch { /* private mode */ }
+  const { only, days, cycle, from, to, by, across, stack, pick, open, user } = S;
+  try { sessionStorage.setItem('view', JSON.stringify({ only, days, cycle, from, to, by, across, stack, pick, open, user, as: S.as?.user.id, me: S.me.user.id })); } catch { /* private mode */ }
   location.reload();
   return false;
 }

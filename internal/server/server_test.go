@@ -504,7 +504,7 @@ func TestUsageIsCountedInTheRunningWindow(t *testing.T) {
 		got := -1.0 // nothing is shown
 		if len(g.Members) == 1 {
 			got = g.Members[0].USD
-			if length := g.ResetAt - g.From; length != int64(windowLength(g.Window)/time.Second) {
+			if length := g.ResetAt - g.From; g.ResetAt != 0 && length != int64(windowLength(g.Window)/time.Second) {
 				t.Errorf("%s, %s: the window is %d s long", when, bucket, length)
 			}
 		}
@@ -529,15 +529,35 @@ func TestUsageIsCountedInTheRunningWindow(t *testing.T) {
 	want("running", "3p-5h", 4)
 	want("running", "3p-weekly", 12)
 
-	// The five hours are over. Until agy tells when the next ones began, nothing is claimed.
+	// The five hours are over. Agy has not told yet when the next ones began, but whatever was used
+	// since then belongs to them.
 	w.now = start.Add(3 * time.Hour)
 	d.send(api.Report{Usage: []api.Call{use("gemini-4-neon", 8, w.now)}, Accounts: []api.Account{acct("main", true)}}) // $24
-	want("over", "gemini-5h", -1)
+	want("over", "gemini-5h", 24)
 	want("over", "gemini-weekly", 33)
 
 	d.send(api.Report{Accounts: []api.Account{acct("main", true)}, Quota: []api.Reading{reading("gemini-5h", "5h", .9, w.now.Add(5*time.Hour))}})
 	want("next window", "gemini-5h", 24)
 	want("next window", "gemini-weekly", 33)
+
+	// Five hours after that, there may have been several windows since.
+	w.now = start.Add(8*time.Hour + 5*time.Minute)
+	d.send(api.Report{Usage: []api.Call{use("gemini-4-neon", 1, w.now)}, Accounts: []api.Account{acct("main", true)}}) // $3
+	want("over again", "gemini-5h", 3)
+	w.now = start.Add(13 * time.Hour)
+	want("long ago", "gemini-5h", -1)
+	want("long ago", "gemini-weekly", 36)
+
+	// A window that had not begun begins with what is used next.
+	d.send(api.Report{Accounts: []api.Account{acct("main", true)}, Quota: []api.Reading{reading("gemini-5h", "5h", 1, time.Unix(0, 0))}})
+	want("not begun", "gemini-5h", 0)
+	w.now = w.now.Add(4 * time.Hour)
+	d.send(api.Report{Usage: []api.Call{use("gemini-4-neon", 2, w.now.Add(-3*time.Hour))}, Accounts: []api.Account{acct("main", true)}}) // $6
+	want("begun since", "gemini-5h", 6)
+	w.now = w.now.Add(time.Hour)
+	want("perhaps over", "gemini-5h", -1)
+	d.send(api.Report{Usage: []api.Call{use("gemini-4-neon", 2, w.now)}, Accounts: []api.Account{acct("main", true)}, Quota: []api.Reading{reading("gemini-5h", "5h", .7, time.Unix(0, 0))}})
+	want("nobody says until when", "gemini-5h", -1)
 }
 
 // The ids are those a real device reported.

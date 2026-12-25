@@ -182,8 +182,11 @@ func TestUsageFilters(t *testing.T) {
 // The panel counts on lists, even if they are empty.
 func TestUsageWithoutAny(t *testing.T) {
 	w := newWorld(t)
-	for _, q := range []string{"", "by=account&open=1", "from=2027-01-01&to=2027-01-31"} {
+	for _, q := range []string{"", "by=account&open=1", "from=2027-01-01&to=2027-01-31", "cycle=5h", "cycle=weekly&by=account"} {
 		_, text := w.admn.do("GET", "/api/usage?"+q, "")
+		if strings.Contains(q, "cycle") && !strings.Contains(text, `"cycles":[]`) || strings.Contains(text, `"outside":null`) {
+			t.Errorf("%s: %s", q, text)
+		}
 		for _, want := range []string{`"rows":[]`, `"daily":[`, `"series":[]`, `"models":{}`, `"choices":{"account":[],"app":[],"device":[],"model":[],"pool":[]}`} {
 			if !strings.Contains(text, want) {
 				t.Errorf("%s: no %s in %s", q, want, text)

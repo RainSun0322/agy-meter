@@ -24,9 +24,10 @@ let what = 'tokens', asTable = false;
 const show = v => what === 'cost' ? usd(v) : fmt(v);
 
 // bins sums up long periods by week or by month, so that the columns stay wide enough. A single
-// day comes as hours. It also returns how a title begins, and what the times are.
-function bins(daily) {
-  if (daily[0]?.hour) return [daily.map(d => ({ ...d, name: d.hour })), '每小时', '时间'];
+// day comes as hours, and less as quarters. It also returns how a title begins, and what the
+// times are.
+function bins(u, daily) {
+  if (daily[0]?.hour) return [daily.map(d => ({ ...d, name: d.hour })), u.bar === 'quarter' ? '每 15 分钟' : '每小时', '时间'];
   const by = daily.length > 800 ? 'month' : daily.length > 120 ? 'week' : 'day', years = new Set(daily.map(d => d.day.slice(0, 4))).size > 1, out = [];
   for (const d of daily) {
     const [y, m, day] = d.day.split('-').map(Number), monday = new Date(Date.UTC(y, m - 1, day)).getUTCDay() === 1;
@@ -68,7 +69,7 @@ function view(u, bars, head, draw, title) {
 
 // chart is the card with the days or hours, or with the rows if it is told what they are.
 export function chart(u, rows, ...controls) {
-  const [days, each, head] = bins(u.daily), h2 = el('h2');
+  const [days, each, head] = bins(u, u.daily), h2 = el('h2');
   const bars = rows ? u.rows.map(r => ({ ...r.column, name: r.name, factor: r.factor, unpriced: r.unpriced })) : days;
   const title = () => h2.textContent = (rows ? `各${rows}` : each) + (what === 'cost' ? WEIGHTED : ' token');
   title();
@@ -81,7 +82,7 @@ export function chart(u, rows, ...controls) {
 
 // dailyOf shows the days or hours of one row.
 export function dailyOf(u, row) {
-  const [days, , head] = bins(row.daily);
+  const [days, , head] = bins(u, row.daily);
   return view(u, days, head, columns);
 }
 
@@ -160,8 +161,9 @@ function columns(bars) {
     const width = box.clientWidth;
     if (!width || width === painted) return;
     painted = width;
-    const slotWidth = (width - LEFT) / bars.length, small = width < 480, hours = !!bars[0].hour;
+    const slotWidth = (width - LEFT) / bars.length, small = width < 480, hours = !!bars[0].hour, full = b => b.name.endsWith(':00');
     const every = hours ? small ? 6 : 3 : Math.ceil(bars.length / (small ? 5 : 8)); // days are counted from the last one
+    const named = bars.every(full) || !hours ? i => (hours ? i : bars.length - 1 - i) % every === 0 : i => bars.some(full) ? full(bars[i]) : !i;
     const g = svg('svg', { role: 'img', 'aria-label': '用量' }), tip = el('div', { class: 'tip', hidden: true });
     for (let v = 0; v <= top * 1.001; v += step) {
       g.append(svg('line', { x1: LEFT, x2: width, y1: y(v), y2: y(v), stroke: 'var(--bd)' }), svg('text', { x: LEFT - 6, y: y(v) + 4, 'text-anchor': 'end' }, tick(v)));
@@ -170,7 +172,7 @@ function columns(bars) {
       const [col, middle] = column(b, i, slotWidth, width, tip);
       g.append(col);
       const room = width - b.name.length * 3.2; // keeps the last date inside
-      if ((hours ? i : bars.length - 1 - i) % every === 0) g.append(svg('text', { x: Math.min(middle, room), y: HEIGHT - 6, 'text-anchor': 'middle' }, b.name));
+      if (named(i)) g.append(svg('text', { x: Math.min(middle, room), y: HEIGHT - 6, 'text-anchor': 'middle' }, b.name));
     });
     box.replaceChildren(g, tip);
   }

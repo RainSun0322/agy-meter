@@ -188,7 +188,7 @@ func (o oracle) poolName(account string) string {
 }
 
 var short = map[string]rights{"u": {Usage: true}, "q": {Quota: true}, "a": {Accounts: true}, "d": {Devices: true},
-	"ua": {Usage: true, Accounts: true}, "ud": {Usage: true, Devices: true}, "uq": {Usage: true, Quota: true}, "ad": {Accounts: true, Devices: true},
+	"ua": {Usage: true, Accounts: true}, "ud": {Usage: true, Devices: true}, "uq": {Usage: true, Quota: true}, "ad": {Accounts: true, Devices: true}, "uqd": {Usage: true, Quota: true, Devices: true},
 	"qa": {Quota: true, Accounts: true}, "uqa": {Usage: true, Quota: true, Accounts: true}}
 
 func mail(account string) string {
@@ -196,6 +196,15 @@ func mail(account string) string {
 		return "未知账号"
 	}
 	return account + "***@gmail.com"
+}
+
+// without drops a part of an answer.
+func without(text, part string) string {
+	var all map[string]json.RawMessage
+	json.Unmarshal([]byte(text), &all)
+	delete(all, part)
+	b, _ := json.Marshal(all)
+	return string(b)
 }
 
 // check asks for every page and compares it with what the oracle expects.
@@ -359,11 +368,7 @@ func (o oracle) check(t *testing.T, b *browser, query, where string) {
 		if !maps.Equal(shown, offered) {
 			t.Fatalf("%s: %s: choices %v, want %v", where, path, shown, offered)
 		}
-		var rest map[string]json.RawMessage // the choices were compared one by one
-		json.Unmarshal([]byte(text), &rest)
-		delete(rest, "choices")
-		b, _ := json.Marshal(rest)
-		quiet(path, string(b), names)
+		quiet(path, without(text, "choices"), names) // those were compared one by one
 		return u.Choices
 	}
 	for _, w := range wants {
@@ -501,6 +506,45 @@ func (o oracle) check(t *testing.T, b *browser, query, where string) {
 		quiet("/api/pools", text, names)
 	}
 
+	// The running windows tell about the quota, so that all names take the right to see it.
+	for _, by := range []dim{{"model", "u"}, {"account", "uqa"}, {"device", "uqd"}, {"pool", "uqa"}, {"user", "u"}} {
+		var u struct {
+			Total   sum
+			Rows    []usageRow
+			Cycles  []cycle
+			Outside []string
+		}
+		path := "/api/usage?cycle=weekly&by=" + by.by + "&stack=" + by.by
+		old := map[string]string{"account": "ua", "device": "ud", "pool": "uqa"}[by.by] // that of the page as a whole
+		text, ok := get(path, o.anywhere(short["uq"], false) && (by.by != "user" || o.anywhere(short["u"], true)) && (old == "" || o.anywhere(short[old], false)), &u)
+		if !ok {
+			continue
+		}
+		names, rows, outside, total := map[string]bool{}, map[string]int64{}, map[string]bool{}, int64(0)
+		for _, s := range o.spots {
+			if !o.may(s, short["uq"]) {
+				continue
+			}
+			names[s.device], names[mail(s.account)] = names[s.device] || o.may(s, short["uqd"]), names[mail(s.account)] || o.may(s, short["uqa"])
+			names[s.user] = true // sums, and rows with several users
+			if s.account == "" {
+				outside[map[bool]string{true: mail(""), false: s.user}[o.may(s, short["uqa"])]] = true
+				continue
+			}
+			names[o.poolName(s.account)] = true
+			total += s.tokens
+			rows[row(by.by, by.want, s)] += s.tokens
+		}
+		got := map[string]int64{}
+		for _, r := range u.Rows {
+			got[plain(r.Name)] += r.Input
+		}
+		if u.Total.Input != total || !maps.Equal(got, rows) || (len(u.Cycles) == 0) != (total == 0) || !slices.Equal(u.Outside, slices.Sorted(maps.Keys(outside))) {
+			t.Fatalf("%s: %s: %d in %v and %v, without %v, want %d in %v, without %v", where, path, u.Total.Input, got, u.Cycles, u.Outside, total, rows, outside)
+		}
+		quiet(path, text, names)
+	}
+
 	var me struct {
 		Can   rights
 		Dims  []string
@@ -635,16 +679,16 @@ func TestNewDeviceDuringARequest(t *testing.T) {
 	late, now := x.device(0, "late"), x.now.Unix()
 	late.send(api.Report{Accounts: []api.Account{acct("new", true)}, Usage: []api.Call{x.call(999, "new", "gemini-4-neon", 5, 0)}})
 	for _, by := range x.admn.dims(t) {
-		a, err := x.s.axis(ctx, g, by)
+		a, err := x.s.axis(ctx, g, by, rights{Usage: true})
 		if err != nil {
 			t.Fatal(err)
 		}
 		n := 0
-		err = x.s.cells(ctx, g, rights{Usage: true}, now-86400, now+300, "0", nil, func(c cell) {
+		err = x.s.cells(ctx, g, rights{Usage: true}, now-86400, now+300, nil, "0", nil, func(c cell) {
 			if k := a.key(c); a.names[k] == "" {
 				t.Errorf("%s: no name for %s", by, k)
 			}
-			g.parts(by)(c)
+			g.parts(by, rights{Usage: true})(c)
 			n++
 		})
 		if err != nil || n != len(x.spots) {

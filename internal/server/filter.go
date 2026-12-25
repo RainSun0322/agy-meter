@@ -35,7 +35,8 @@ type origin struct {
 }
 
 // filters reads what a request asks for. The parameters are called like the dimensions.
-func (s *Server) filters(ctx context.Context, g *sight, dims []string, form url.Values) (*filters, error) {
+// want is what it takes to see the usage at all.
+func (s *Server) filters(ctx context.Context, g *sight, dims []string, want rights, form url.Values) (*filters, error) {
 	f := &filters{passed: map[origin]bool{}}
 	for _, d := range dimensions {
 		if d.by == "user" || d.by == "group" {
@@ -47,7 +48,7 @@ func (s *Server) filters(ctx context.Context, g *sight, dims []string, form url.
 			}
 			continue
 		}
-		a, err := s.axis(ctx, g, d.by)
+		a, err := s.axis(ctx, g, d.by, want)
 		if err != nil {
 			return nil, err
 		}
@@ -56,7 +57,12 @@ func (s *Server) filters(ctx context.Context, g *sight, dims []string, form url.
 	return f, nil
 }
 
-// pass reports whether the calls of a cell are wanted.
+// wanted reports whether the calls of a cell are.
+func (f *filters) wanted(c cell) bool {
+	return !slices.ContainsFunc(f.list, func(x *filter) bool { return len(x.only) > 0 && !slices.Contains(x.only, x.key(c)) })
+}
+
+// pass is the same, and takes the cell into account for what there is to choose from.
 func (f *filters) pass(c cell) bool {
 	at := origin{c.who, c.model}
 	ok, known := f.passed[at]
