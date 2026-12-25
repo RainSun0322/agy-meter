@@ -13,7 +13,7 @@ import (
 type usagePage struct {
 	Total    sum
 	Rows     []usageRow
-	Daily    []dayRow
+	Daily    []timeRow
 	Series   []layer
 	Unpriced []string
 	Choices  map[string][]option
@@ -43,7 +43,7 @@ func (u usagePage) choice(dim string) string {
 }
 
 // chart sums up the days of a chart by model, as "days: day/model=tokens".
-func chart(days []dayRow) string {
+func chart(days []timeRow) string {
 	out := fmt.Sprint(len(days), ":")
 	for _, d := range days {
 		for _, m := range []string{"gemini-4-neon", "claude-opus-5-5"} {
@@ -99,9 +99,10 @@ func TestUsageFilters(t *testing.T) {
 		{"app=" + key("app", "T3 Code"), "Gemini 4 Neon=20 Claude Opus 5.5=50300", "7: 22/gem=20 22/cla=300 23/cla=50000", main + " " + spare, "pc vps", "T3 Code 终端", "Claude Opus 5.5 Gemini 4 Neon"},
 		{"model=" + opus, "Claude Opus 5.5=50300", "7: 22/cla=300 23/cla=50000", main + " " + spare, "pc vps", "T3 Code 终端(-)", "Claude Opus 5.5 Gemini 4 Neon"},
 		{"pool=" + key("pool", spare), "Gemini 4 Neon=4000 Claude Opus 5.5=50000", "7: 20/gem=4000 23/cla=50000", main + "(-) " + spare, "pc vps", "T3 Code 终端", "Claude Opus 5.5 Gemini 4 Neon"},
-		{"account=" + two + "&days=1", "Claude Opus 5.5=50000", "7: 20/gem=4000 23/cla=50000", main + " " + spare, "pc vps", "T3 Code 终端", "Claude Opus 5.5 Gemini 4 Neon"}, // the chart starts earlier
+		{"account=" + two + "&days=1", "Claude Opus 5.5=50000", "24: 23/cla=50000", main + " " + spare, "pc(-) vps", "T3 Code 终端(-)", "Claude Opus 5.5 Gemini 4 Neon(-)"},   // hours
+		{"account=" + two + "&days=2", "Claude Opus 5.5=50000", "7: 20/gem=4000 23/cla=50000", main + " " + spare, "pc vps", "T3 Code 终端", "Claude Opus 5.5 Gemini 4 Neon"}, // the chart starts earlier
 		{"account=" + two + "&days=30", "Gemini 4 Neon=604000 Claude Opus 5.5=50000", "30: 03/gem=600000 20/gem=4000 23/cla=50000", main + " " + spare, "pc vps", "T3 Code 终端", "Claude Opus 5.5 Gemini 4 Neon"},
-		{"account=" + one + "&model=" + opus + "&days=1", "", "7: 22/cla=300", main + " " + spare, "pc vps(-)", "T3 Code 终端(-)", "Claude Opus 5.5 Gemini 4 Neon"},
+		{"account=" + one + "&model=" + opus + "&days=1", "", "24:", main + "(-) " + spare, "pc(-) vps(-)", "T3 Code(-) 终端(-)", "Claude Opus 5.5(-) Gemini 4 Neon"},
 		{"account=999", "", "7:", main + " " + spare, "pc(-) vps(-)", "T3 Code(-) 终端(-)", "Claude Opus 5.5(-) Gemini 4 Neon(-)"},
 	} {
 		u := w.page(w.admn, x.query)
@@ -191,7 +192,7 @@ func TestUsageWithoutAny(t *testing.T) {
 	}
 }
 
-func deref(days []*dayRow) (out []dayRow) {
+func deref(days []*timeRow) (out []timeRow) {
 	for _, d := range days {
 		out = append(out, *d)
 	}

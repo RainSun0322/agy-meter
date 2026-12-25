@@ -285,7 +285,7 @@ func TestDailyUsesLocalDaysAndPriceDates(t *testing.T) {
 	d.send(api.Report{Usage: []api.Call{before, after, late}})
 	var u struct {
 		Total sum
-		Daily []dayRow
+		Daily []timeRow
 	}
 	w.admn.ok("GET", "/api/usage?days=2", "", &u)
 	if !near(u.Total.USD, .75+1.5+.75) {
@@ -571,7 +571,7 @@ func TestOneModelWithSeveralIds(t *testing.T) {
 	usage := func() (out map[string]row, daily map[string]int64) {
 		var u struct {
 			Rows  []row
-			Daily []dayRow
+			Daily []timeRow
 		}
 		w.admn.ok("GET", "/api/usage", "", &u)
 		out, daily = map[string]row{}, map[string]int64{}

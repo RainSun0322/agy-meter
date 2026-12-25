@@ -239,7 +239,7 @@ async function usage() {
   filters(); // drops those that are no longer allowed
   const [dims, stack] = layers(), u = await getUsage(S.by, stack, S.pick);
   return [controls(by, u.rows.length > 0 && toCSV, filters()), kpis(u), chart(u, S.across && DIMS[u.by],
-    seg([[false, '日期'], [true, DIMS[u.by]]], S.across, v => { S.across = v; draw(); }, '横轴'),
+    seg([[false, u.daily[0]?.hour ? '时间' : '日期'], [true, DIMS[u.by]]], S.across, v => { S.across = v; draw(); }, '横轴'),
     select(dims.map(([k, name]) => [k, `按${name}叠加`]), stack, v => { S.stack = v; draw(); }, '叠加')), breakdown(u)];
 }
 

@@ -23,9 +23,10 @@ export function slots(u) {
 let what = 'tokens', asTable = false;
 const show = v => what === 'cost' ? usd(v) : fmt(v);
 
-// bins sums up long periods by week or by month, so that the columns stay wide enough. It also
-// returns how a title begins, and what the dates are.
+// bins sums up long periods by week or by month, so that the columns stay wide enough. A single
+// day comes as hours. It also returns how a title begins, and what the times are.
 function bins(daily) {
+  if (daily[0]?.hour) return [daily.map(d => ({ ...d, name: d.hour })), '每小时', '时间'];
   const by = daily.length > 800 ? 'month' : daily.length > 120 ? 'week' : 'day', years = new Set(daily.map(d => d.day.slice(0, 4))).size > 1, out = [];
   for (const d of daily) {
     const [y, m, day] = d.day.split('-').map(Number), monday = new Date(Date.UTC(y, m - 1, day)).getUTCDay() === 1;
@@ -56,7 +57,7 @@ function view(u, bars, head, draw, title) {
     const list = bars.map(b => ({ ...b, total: add(b.tokens), weighted: add(b.cost), sum: add(b[what]),
       parts: series.map(s => ({ ...s, colour: `var(--s${s.slot})`, v: b[what][s.key] || 0 })) }));
     title?.();
-    if (asTable) return box.replaceChildren(sheet(draw === columns ? list.reverse() : list, head));
+    if (asTable) return box.replaceChildren(sheet(draw === columns ? list.filter(b => !b.later).reverse() : list, head));
     if (!series.length) return box.replaceChildren(none('没有数据'));
     const legend = together(list[0].parts).map(s => el('span', {}, el('i', { class: 'key', style: `background:${s.colour}` }), s.name, factor(s)));
     box.replaceChildren(...legend.length > 1 ? [el('div', { class: 'legend sm' }, legend)] : [], draw(list));
@@ -65,7 +66,7 @@ function view(u, bars, head, draw, title) {
   return box;
 }
 
-// chart is the card with the days, or with the rows if it is told what they are.
+// chart is the card with the days or hours, or with the rows if it is told what they are.
 export function chart(u, rows, ...controls) {
   const [days, each, head] = bins(u.daily), h2 = el('h2');
   const bars = rows ? u.rows.map(r => ({ ...r.column, name: r.name, factor: r.factor, unpriced: r.unpriced })) : days;
@@ -78,7 +79,7 @@ export function chart(u, rows, ...controls) {
   ])), any ? view(u, bars, rows || head, rows ? lanes : columns, title) : none('没有用量'));
 }
 
-// dailyOf shows the days of one row.
+// dailyOf shows the days or hours of one row.
 export function dailyOf(u, row) {
   const [days, , head] = bins(row.daily);
   return view(u, days, head, columns);
@@ -159,7 +160,8 @@ function columns(bars) {
     const width = box.clientWidth;
     if (!width || width === painted) return;
     painted = width;
-    const slotWidth = (width - LEFT) / bars.length, every = Math.ceil(bars.length / (width < 480 ? 5 : 8));
+    const slotWidth = (width - LEFT) / bars.length, small = width < 480, hours = !!bars[0].hour;
+    const every = hours ? small ? 6 : 3 : Math.ceil(bars.length / (small ? 5 : 8)); // days are counted from the last one
     const g = svg('svg', { role: 'img', 'aria-label': '用量' }), tip = el('div', { class: 'tip', hidden: true });
     for (let v = 0; v <= top * 1.001; v += step) {
       g.append(svg('line', { x1: LEFT, x2: width, y1: y(v), y2: y(v), stroke: 'var(--bd)' }), svg('text', { x: LEFT - 6, y: y(v) + 4, 'text-anchor': 'end' }, tick(v)));
@@ -168,7 +170,7 @@ function columns(bars) {
       const [col, middle] = column(b, i, slotWidth, width, tip);
       g.append(col);
       const room = width - b.name.length * 3.2; // keeps the last date inside
-      if ((bars.length - 1 - i) % every === 0) g.append(svg('text', { x: Math.min(middle, room), y: HEIGHT - 6, 'text-anchor': 'middle' }, b.name));
+      if ((hours ? i : bars.length - 1 - i) % every === 0) g.append(svg('text', { x: Math.min(middle, room), y: HEIGHT - 6, 'text-anchor': 'middle' }, b.name));
     });
     box.replaceChildren(g, tip);
   }

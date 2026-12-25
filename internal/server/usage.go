@@ -134,10 +134,13 @@ func (s *Server) cells(ctx context.Context, g *sight, want rights, from, to int6
 	return rows.Err()
 }
 
-// dayKey returns an expression for the local day, or for half hours where the offset
-// changes within the range, together with a function that names the day of a key.
-func dayKey(from, to time.Time) (expr string, day func(key int64) string) {
+// barKey returns an expression for the bar of a chart that usage belongs to, together with a
+// function that names the bar of a key. Bars stand for local days, or for the hours of one.
+func barKey(from, to time.Time, hourly bool) (expr string, bar func(key int64) string) {
 	loc := from.Location()
+	if hourly { // no offset is finer than a quarter
+		return `t/900`, func(k int64) string { return time.Unix(k*900, 0).In(loc).Format(hourOf) }
+	}
 	_, off := from.Zone()
 	for t := from; !t.After(to); t = t.AddDate(0, 0, 1) {
 		if _, o := t.Zone(); o != off {
@@ -146,6 +149,8 @@ func dayKey(from, to time.Time) (expr string, day func(key int64) string) {
 	}
 	return fmt.Sprintf(`(t+%d)/86400`, off), func(k int64) string { return time.Unix(k*86400, 0).UTC().Format(time.DateOnly) }
 }
+
+const hourOf = "2006-01-02 15 -0700" // an hour can come twice when the clocks change
 
 func (s *Server) location(ctx context.Context) *time.Location {
 	var name string
@@ -166,7 +171,7 @@ type usageRow struct {
 	// anything else by account, device and program.
 	Parts  []*usageRow `json:"parts,omitempty"`
 	Column *column     `json:"column,omitempty"`
-	Daily  []*dayRow   `json:"daily,omitempty"` // for the rows that a request names as open
+	Daily  []*timeRow  `json:"daily,omitempty"` // for the rows that a request names as open
 
 	User    string `json:"user,omitempty"`
 	Account string `json:"account,omitempty"`
@@ -174,7 +179,7 @@ type usageRow struct {
 	App     string `json:"app,omitempty"`
 }
 
-// column is one bar of a chart, which stands for a day or for a row. It is divided by the
+// column is one bar of a chart, which stands for some time or for a row. It is divided by the
 // dimension that a request asks for.
 type column struct {
 	Tokens map[string]int64   `json:"tokens"`
@@ -197,23 +202,34 @@ func (x *column) add(part string, c cell) {
 	x.USD += c.usd
 }
 
-type dayRow struct {
-	Day string `json:"day"`
+// timeRow is the column of a day, or of an hour if it says which.
+type timeRow struct {
+	Day   string `json:"day"`
+	Hour  string `json:"hour,omitempty"`
+	Later bool   `json:"later,omitempty"` // it has not begun yet
 	column
 }
 
-// calendar returns an entry for each day of a chart up to now, and a function that adds usage
-// to them. That one reports whether the day is there.
-func calendar(from, to, now time.Time) (days []*dayRow, add func(day, part string, c cell) bool) {
-	days = []*dayRow{} // there are none in the future
-	index := map[string]*dayRow{}
-	for t := from; t.Before(to) && !t.After(now); t = t.AddDate(0, 0, 1) {
-		row := &dayRow{t.Format(time.DateOnly), newColumn()}
-		index[row.Day] = row
-		days = append(days, row)
+// calendar returns the columns of a chart, and a function that adds usage to them. That one
+// reports whether the column is there. Days are left out until they begin, while the hours of
+// a day are always complete.
+func calendar(from, to, now time.Time, hourly bool) (rows []*timeRow, add func(bar, part string, c cell) bool) {
+	rows = []*timeRow{} // there are none in the future
+	index := map[string]*timeRow{}
+	for t := from; t.Before(to) && (hourly || !t.After(now)); {
+		row := &timeRow{Day: t.Format(time.DateOnly), column: newColumn()}
+		if hourly {
+			row.Hour, row.Later = t.Format("15:00"), t.After(now)
+			index[t.Format(hourOf)] = row
+			t = t.Add(time.Hour)
+		} else {
+			index[row.Day] = row
+			t = t.AddDate(0, 0, 1)
+		}
+		rows = append(rows, row)
 	}
-	return days, func(day, part string, c cell) bool {
-		row := index[day]
+	return rows, func(bar, part string, c cell) bool {
+		row := index[bar]
 		if row != nil {
 			row.add(part, c)
 		}
@@ -254,8 +270,9 @@ func (v *Viewer) dims() []string {
 	return out
 }
 
-// usage sums up the calls of some days by one dimension, the rows. The charts show the days or
-// the rows as columns, and what those are divided by is a second dimension.
+// usage sums up the calls of some days by one dimension, the rows. The charts show the days, the
+// hours of a single day or the rows as columns, and what those are divided by is a second
+// dimension.
 func (s *Server) usage(w http.ResponseWriter, r *http.Request, v *Viewer) error {
 	by, stack, dims := cmp.Or(r.FormValue("by"), "model"), cmp.Or(r.FormValue("stack"), "model"), v.dims()
 	if !slices.Contains(dims, by) || !slices.Contains(dims, stack) {
@@ -323,9 +340,10 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request, v *Viewer) error 
 			missing[model.name(c.model)] = true
 		}
 	}
-	expr, dayOf := dayKey(chart, to)
-	daily, add := calendar(chart, to, now)
-	open := map[string]func(day, part string, c cell) bool{} // rows that want a chart, too; made when needed
+	hourly := from.AddDate(0, 0, 1).Equal(to)
+	expr, barOf := barKey(chart, to, hourly)
+	daily, add := calendar(chart, to, now, hourly)
+	open := map[string]func(bar, part string, c cell) bool{} // rows that want a chart, too; made when needed
 	for _, k := range r.Form["open"] {
 		open[k] = nil
 	}
@@ -333,18 +351,18 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request, v *Viewer) error 
 		if !filters.pass(c) {
 			return
 		}
-		day, part := dayOf(c.key), place(series, divide, c)
-		if !add(day, part.Key, c) {
+		bar, part := barOf(c.key), place(series, divide, c)
+		if !add(bar, part.Key, c) {
 			return
 		}
 		part.add(c)
 		k := split.key(c)
 		if add, wanted := open[k]; wanted && rows[k] != nil {
 			if add == nil {
-				rows[k].Daily, add = calendar(chart, to, now)
+				rows[k].Daily, add = calendar(chart, to, now, hourly)
 				open[k] = add
 			}
-			add(day, part.Key, c)
+			add(bar, part.Key, c)
 		}
 	}
 	seen, each := rights{Usage: true}, func(c cell) { count(c); draw(c) }
@@ -386,8 +404,9 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request, v *Viewer) error 
 
 const maxDays = 3660
 
-// period reads the dates to sum up: the last few days, or from one date to another. The
-// chart starts earlier when there are only a few days, because a single column says little.
+// period reads the dates to sum up: the last few days, or from one date to another. The chart
+// starts earlier when there are only a few days, because so few columns say little. A single day
+// is shown by the hour instead.
 func period(r *http.Request, now time.Time) (from, to, chart time.Time, err error) {
 	loc := now.Location()
 	y, m, d := now.Date()
@@ -405,6 +424,9 @@ func period(r *http.Request, now time.Time) (from, to, chart time.Time, err erro
 	days, _ := strconv.Atoi(r.FormValue("days"))
 	if days < 1 || days > maxDays {
 		days = 7
+	}
+	if days == 1 {
+		return midnight(d), midnight(d + 1), midnight(d), nil
 	}
 	return midnight(d - days + 1), midnight(d + 1), midnight(d - max(days, 7) + 1), nil
 }

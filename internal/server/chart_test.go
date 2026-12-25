@@ -2,9 +2,11 @@ package server
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"agy-meter/internal/api"
 )
@@ -26,7 +28,7 @@ func (u usagePage) parts(c *column) string {
 	return strings.Join(out, " ")
 }
 
-func (u usagePage) days(days []dayRow) string {
+func (u usagePage) days(days []timeRow) string {
 	var out []string
 	for _, d := range days {
 		if s := u.parts(&d.column); s != "" {
@@ -66,7 +68,8 @@ func TestDividedColumns(t *testing.T) {
 		{"by=account&stack=app", "s: T3 Code=13/$16 终端=4/$12 | m: T3 Code=3/$8 终端=1/$3", "20: 终端=4/$12, 22: T3 Code=3/$8, 23: T3 Code=13/$16 终端=1/$3"},
 		{"by=device&stack=account&model=" + neon, "pc: s=4/$12 m=3/$9", "20: s=4/$12, 22: m=2/$6, 23: m=1/$3"},
 		// The rows are those of today, while the days start earlier.
-		{"by=model&stack=account&days=1", "Claude Opus 5.5: s=8/$16 | Gemini 4 Neon: m=1/$3 | Gemini 7 Xenon: s=5/$0", "20: s=4/$12, 22: m=3/$8, 23: s=13/$16 m=1/$3"},
+		{"by=model&stack=account&days=2", "Claude Opus 5.5: s=8/$16 m=1/$2 | Gemini 4 Neon: m=3/$9 | Gemini 7 Xenon: s=5/$0", "20: s=4/$12, 22: m=3/$8, 23: s=13/$16 m=1/$3"},
+		{"by=model&stack=account&days=1", "Claude Opus 5.5: s=8/$16 | Gemini 4 Neon: m=1/$3 | Gemini 7 Xenon: s=5/$0", "23: s=13/$16 m=1/$3"},
 	} {
 		u := w.page(w.admn, x.query)
 		var rows []string
@@ -168,5 +171,71 @@ func TestWeightedCost(t *testing.T) {
 	eve, _ := w.sub("eve", ","+see("all=u"))
 	if u := w.page(eve, ""); !near(u.Total.USD, 14) || !near(u.Total.Weighted, 18) || !slices.Equal(u.Unpriced, []string{"Gemini 7 Xenon"}) {
 		t.Errorf("%+v", u.Total)
+	}
+}
+
+// A single day is shown by the hour, whatever its hours are like.
+func TestHoursOfADay(t *testing.T) {
+	type u struct{ Daily []timeRow }
+	for _, x := range []struct {
+		zone, day string
+		bars      int
+		odd       string // hours that are not twelve slots long
+	}{
+		{"Asia/Shanghai", "2026-12-22", 24, ""},
+		{"Asia/Kathmandu", "2026-12-22", 24, ""},             // a quarter to the hour of UTC
+		{"Europe/Berlin", "2026-10-25", 25, ""},              // 02:00 comes twice
+		{"Europe/Berlin", "2026-03-29", 23, ""},              // and not at all
+		{"Australia/Lord_Howe", "2026-04-05", 25, "01:00=6"}, // clocks change by half an hour
+		{"Australia/Lord_Howe", "2026-10-04", 24, "02:00=6"},
+	} {
+		w := newWorld(t)
+		w.admn.ok("PUT", "/api/admin/settings", `{"timezone":"`+x.zone+`"}`, nil)
+		d := w.device(0, "pc")
+		loc, _ := time.LoadLocation(x.zone)
+		day, _ := time.ParseInLocation(time.DateOnly, x.day, loc)
+		var calls []api.Call
+		hours := map[string]int64{}
+		for at := day; at.Before(day.AddDate(0, 0, 1)); at = at.Add(5 * time.Minute) {
+			c := w.call(len(calls)+1, "main", "gemini-4-neon", 1, 0)
+			c.TS = at.Unix()
+			calls = append(calls, c)
+			hours[at.Format("15:00")]++
+		}
+		edge := w.call(1000, "main", "gemini-4-neon", 1000, 0) // these belong to the days next to it
+		edge.TS = day.Unix() - 1
+		after := edge
+		after.ID, after.TS = id(1001), day.AddDate(0, 0, 1).Unix()
+		d.send(api.Report{Accounts: []api.Account{acct("main", true)}, Usage: append(calls, edge, after)})
+		var page u
+		w.admn.ok("GET", "/api/usage?from="+x.day+"&to="+x.day, "", &page)
+		got, odd := map[string]int64{}, ""
+		for i, r := range page.Daily {
+			n := r.Tokens["gemini-4-neon"]
+			got[r.Hour] += n
+			if n != 12 {
+				odd += fmt.Sprintf("%s=%d", r.Hour, n)
+			}
+			if r.Day != x.day || r.Later || i > 0 && r.Hour < page.Daily[i-1].Hour {
+				t.Errorf("%s %s: %+v", x.zone, x.day, r)
+			}
+		}
+		if len(page.Daily) != x.bars || odd != x.odd || !maps.Equal(got, hours) {
+			t.Errorf("%s %s: %d bars, %q, %v, want %v", x.zone, x.day, len(page.Daily), odd, got, hours)
+		}
+	}
+
+	// Today is complete, too, but the hours to come are marked.
+	w := newWorld(t) // 20:00 in Shanghai
+	d := w.device(0, "pc")
+	d.send(api.Report{Accounts: []api.Account{acct("main", true)}, Usage: []api.Call{w.call(1, "main", "gemini-4-neon", 7, 0)}})
+	var page u
+	w.admn.ok("GET", "/api/usage?days=1", "", &page)
+	s := ""
+	for _, r := range page.Daily {
+		s += map[bool]string{true: "?", false: fmt.Sprint(r.Tokens["gemini-4-neon"])}[r.Later]
+	}
+	if s != strings.Repeat("0", 19)+"70???" || page.Daily[19].Hour != "19:00" {
+		t.Error(s)
 	}
 }
