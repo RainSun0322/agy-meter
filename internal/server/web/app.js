@@ -2,7 +2,7 @@ import {
   $, API_COST, WEIGHTED, ago, apiCost, ask, button, card, closeDetails, code, copyable, date, details, detailsOpen, el, factor,
   fmt, level, link, meter, none, now, pct, seg, select, show, span, sub, swap, table, toast, total, unpriced, usd, weightedCost,
 } from './ui.js';
-import { chart, dailyOf, paint, slots } from './charts.js';
+import { chart, dailyOf, paint, ranking, slots } from './charts.js';
 
 const FAMILY = { gemini: 'Gemini', '3p': 'Claude/GPT' };
 const WINDOW = { '5h': '5 小时', daily: '每日', weekly: '每周' };
@@ -95,7 +95,14 @@ function dateInput(key, label) {
 function counted({ cycles = [], outside = [] }) {
   return S.cycle && [cycles.length > 0 && details(`${cycles.length} 个周期`, () => table(cycles, [
     ['额度池', c => c.pool], ['', c => FAMILY[c.family] || c.family], ['开始', c => c.from], ['重置', c => c.to || '–'],
-  ])), outside.length > 0 && el('span', { class: 'mute', title: outside.join('、') }, `不含 ${outside.length > 1 ? `${outside.length} 个账号` : outside[0]}`)];
+  ])), without(outside, '账号')];
+}
+
+// without says what a sum leaves out: accounts, or models that nobody knows a price for.
+function without(names, what) {
+  if (!names?.length) return null;
+  const text = `不含 ${names.length > 1 ? `${names.length} 个${what}` : names[0]}`, title = names.join('、');
+  return what === '模型' && admin() ? el('a', { href: '#/settings', title }, text) : el('span', { class: 'mute', title }, text);
 }
 
 function controls(...more) {
@@ -124,37 +131,72 @@ function reset(g) {
   return g.reset_at ? [span(g.reset_at - now()), el('span', { class: 'long' }, '后重置')] : '未开始';
 }
 
-function remaining(v) {
-  const gauge = (b, left, ...more) => tile(bucketName(b), [pct(left), warning(left)], meter(left, bucketName(b)), more);
-  const low = v.pools.filter(p => !p.same_as).flatMap(p => p.gauges.filter(g => level(g.remaining)).map(g => ({ p, g })));
-  low.sort((a, b) => a.g.remaining - b.g.remaining);
-  const tiles = v.pools.length === 1 ? v.pools[0].gauges.map(g => gauge(g, g.remaining, sub(reset(g))))
-    : v.totals.map(t => gauge(t, t.have / t.units, t.usd > 0 && sub(`${usd(t.have_usd)} / ${usd(t.usd)}`)));
-  const to = text => el('a', { href: '#/quota', class: 'sm' }, text);
-  const all = v.pools.length === 1 || v.counted === v.pools.length;
-  return card('剩余额度', !all && to(v.counted ? `${v.counted} / ${v.pools.length} 个额度池` : admin() ? '设置套餐' : '查看'),
-    tiles.length > 0 && el('div', { class: 'tiles' }, tiles), !v.pools.some(p => p.gauges.length) && none('没有数据'),
-    v.pools.length > 1 && low.length > 0 && el('ul', { class: 'low' }, low.slice(0, 5).map(({ p, g }) =>
-      el('li', {}, warning(g.remaining), el('strong', {}, p.name), bucketName(g), el('strong', {}, pct(g.remaining)), el('span', { class: 'mute' }, reset(g))))));
+// mine is how much of a window the viewer has used, and how much they may.
+function mine(p, g, limits = []) {
+  const id = self().user.id, own = (p.people || []).filter(m => m.user === id);
+  if (!own.length || !(g.capacity_usd > 0)) return null;
+  const l = limits.find(l => l.pool === p.id && l.user === id && l.bucket === g.bucket);
+  return el('div', { class: l?.over ? 'sm err' : 'sm' }, dotted(`我已用 ${l ? usedOf(l) : pct(usedBy(own, g) / g.capacity_usd)}`, l && `上限 ${l.limit}%`));
 }
 
+// remaining has a row for each pool, or larger figures if there is just one. Accounts that share a
+// quota are one pool. One that only seems to belong to another is left out until an administrator
+// has decided, because the same quota would be there twice.
+function remaining(v) {
+  const pools = v.pools.filter(p => !p.same_as), buckets = bucketsOf(pools), to = el('a', { href: '#/quota', class: 'sm' }, '查看');
+  if (!buckets.length) return card('剩余额度', null, none('没有数据'));
+  if (pools.length === 1) {
+    return card(['剩余额度', unit(updated(pools[0]))], to, el('div', { class: 'tiles' }, pools[0].gauges.map(g =>
+      tile(bucketName(g), [pct(g.remaining), warning(g.remaining)], meter(g.remaining, bucketName(g)), sub(reset(g)), mine(pools[0], g, v.limits)))));
+  }
+  const others = p => (p.people || []).some(m => m.user === self().user.id) ? [] : new Set((p.people || []).map(m => m.owner));
+  const row = (name, about, cell) => el('tr', {}, el('th', { scope: 'row' }, el('strong', {}, name), sub(dotted(...about))), buckets.map(b => el('td', {}, cell(b) || '–')));
+  return card('剩余额度', to, el('table', { class: 'quota brief', style: `--n:${buckets.length}` },
+    el('thead', {}, el('tr', {}, el('th'), buckets.map(b => el('th', { scope: 'col' }, bucketName(b, '\n'))))),
+    pools.map(p => el('tbody', {}, row(p.name, [admin() && !p.plan && link('设置套餐', () => editPool(p)), ...others(p), updated(p)], b => {
+      const g = p.gauges.find(g => g.bucket === b.bucket);
+      return g && gaugeCell(g);
+    }))),
+    v.counted > 1 && el('tbody', { class: 'sum' }, row('合计', [v.counted < pools.length && `${v.counted} / ${pools.length} 个额度池`], b => {
+      const t = v.totals.find(t => t.bucket === b.bucket);
+      return t && el('strong', {}, pct(t.have / t.units));
+    }))));
+}
+
+// spending is the usage of the running weeks, or of the last seven days if nothing is known about
+// those: by user if there are several, else by account, else by model.
+async function spending() {
+  const dims = dimsOf(self()).map(([k]) => k), week = { cycle: 'weekly' }, days = { days: 7 };
+  const by = dims.includes('user') && S.only[0] !== 'u' ? 'user' : dims.includes('account') ? 'account' : 'model';
+  const load = async (by, time) => ({ ...await get('/api/usage', { by, stack: 'model', ...time }), cycle: time.cycle });
+  let u = await load(by, self().cycles ? week : days);
+  if (u.cycle && !u.cycles.length && u.outside.length) u = await load(by, days);
+  return by === 'account' && u.rows.length < 2 ? load('model', u.cycle ? week : days) : u;
+}
+
+function spent(u) {
+  const to = el('a', { href: '#/usage', class: 'sm', onclick: () => Object.assign(S, { by: u.by, stack: 'model', cycle: u.cycle || '', days: 7, pick: {} }) }, '查看');
+  return card([u.cycle ? '当前 7d 周期用量' : '7 天用量', unit(WEIGHTED)], to, !u.rows.length ? none('没有用量')
+    : ranking(u, el('span', {}, dotted(el('strong', {}, usd(u.total.weighted)), `${fmt(total(u.total))} token`, without(u.unpriced, '模型'), without(u.outside, '账号')))));
+}
+
+async function overview() {
+  const p = can(), [v, u] = await Promise.all([p.quota && get('/api/pools'), p.usage && spending()]);
+  if (admin() && !S.only && !v.pools.length && !u.rows.length) {
+    return card(null, null, el('div', { class: 'empty' }, none('没有数据'), button('添加设备', addDevice, 'primary')));
+  }
+  return [v && remaining(v), u && spent(u)];
+}
+
+/* ---------- usage ---------- */
 function kpis(u) {
-  const t = u.total, missing = u.unpriced || [], left = missing.length > 1 ? `不含 ${missing.length} 个模型` : `不含 ${missing[0]}`;
+  const t = u.total, left = without(u.unpriced, '模型');
   return card(null, null, el('div', { class: 'tiles sums' },
-    tile(WEIGHTED, usd(t.weighted), missing.length > 0 && el('div', { class: 'sm mute note' }, admin() ? el('a', { href: '#/settings', title: missing.join('、') }, left) : left)),
+    tile(WEIGHTED, usd(t.weighted), left && el('div', { class: 'sm mute note' }, left)),
     tile(API_COST, usd(t.usd)), tile('总 token', fmt(total(t))), tile('调用', fmt(t.calls)), tile('输入', fmt(t.input)),
     tile('缓存读取', fmt(t.cache_read)), tile('缓存写入', fmt(t.cache_write)), tile('输出', fmt(t.output))));
 }
 
-async function overview() {
-  const p = can(), [v, u] = await Promise.all([p.quota && get('/api/pools'), p.usage && getUsage('model', 'model')]);
-  if (admin() && !S.only && !v.pools.length && !u.rows.length) {
-    return card(null, null, el('div', { class: 'empty' }, none('没有数据'), button('添加设备', addDevice, 'primary')));
-  }
-  return [v && remaining(v), u && [controls(), kpis(u), chart(u), breakdown(u)]];
-}
-
-/* ---------- usage ---------- */
 const figure = (name, key) => [name, r => r[key] ? fmt(r[key]) : '–', 'num'];
 const figures = rows => [figure('输入', 'input'), figure('缓存读取', 'cache_read'), rows.some(r => r.cache_write) && figure('缓存写入', 'cache_write'), // few models have any
   figure('输出', 'output'), figure('调用', 'calls'), [API_COST, apiCost, 'num'], [WEIGHTED, weightedCost, 'num']];
@@ -261,40 +303,48 @@ async function usage() {
 const place = (names, x) => Object.keys(names).indexOf(x) + 1 || 99;
 const inOrder = (a, b) => place(FAMILY, a.family) - place(FAMILY, b.family) || place(WINDOW, a.window) - place(WINDOW, b.window) || a.bucket.localeCompare(b.bucket);
 
-// What somebody used of the week, and how much they may. It takes more digits to see that they
-// have just exceeded it.
-function ofLimit(l) {
+const bucketsOf = pools => [...new Map(pools.flatMap(p => p.gauges).map(g => [g.bucket, g])).values()].sort(inOrder);
+const latest = p => p.gauges.reduce((a, g) => g.at > (a?.at || 0) ? g : a, null);
+const updated = p => latest(p) && `${ago(latest(p).at)}更新`;
+const usedBy = (people, g) => (g.members || []).filter(m => people.some(x => x.key === m.key)).reduce((a, m) => a + m.usd, 0);
+const gaugeCell = g => [el('div', { class: 'left' }, el('strong', {}, pct(g.remaining)), warning(g.remaining)), meter(g.remaining, bucketName(g)), sub(reset(g))];
+const dotted = (...parts) => parts.filter(Boolean).flatMap((x, i) => i ? [' · ', x] : [x]);
+
+// What somebody used of the week. It takes more digits to see that they have just exceeded their
+// limit.
+function usedOf(l) {
   let digits = 1;
   while (l.over && digits < 5 && +(l.used * 100).toFixed(digits) <= l.limit) digits++;
-  return `${+(l.used * 100).toFixed(digits)}% / ${l.limit}%`;
+  return `${+(l.used * 100).toFixed(digits)}%`;
 }
+const ofLimit = l => `${usedOf(l)} / ${l.limit}%`;
 
 // One block of rows per pool: what is left of each window, then who used how much of it.
 function poolRows(p, buckets, limits) {
-  const at = b => p.gauges.find(g => g.bucket === b.bucket), latest = p.gauges.reduce((a, g) => g.at > (a?.at || 0) ? g : a, null);
+  const at = b => p.gauges.find(g => g.bucket === b.bucket);
   const cells = make => buckets.map(b => el('td', { 'data-label': bucketName(b, '\n') }, at(b) ? make(at(b)) : '–'));
-  const people = p.people || [], used = (g, who) => (g.members || []).filter(m => who.some(x => x.key === m.key)).reduce((a, m) => a + m.usd, 0);
-  const spent = (g, x, user) => {
+  const people = p.people || [];
+  const share = (g, x, user) => {
     const l = limits.find(l => l.user === user && l.bucket === g.bucket);
     if (!x && !l) return '–';
-    const share = !(g.capacity_usd > 0) ? l && `上限 ${l.limit}%` : l ? ofLimit(l) : pct(x / g.capacity_usd);
-    return [usd(x), ' ', share && el('span', { class: l?.over ? 'err' : 'mute' }, share), l?.over && [' ', state('超出', 'var(--des)')]];
+    const text = !(g.capacity_usd > 0) ? l && `上限 ${l.limit}%` : l ? ofLimit(l) : pct(x / g.capacity_usd);
+    return [usd(x), ' ', text && el('span', { class: l?.over ? 'err' : 'mute' }, text), l?.over && [' ', state('超出', 'var(--des)')]];
   };
-  const of = user => people.filter(m => m.user === user), size = m => p.gauges.reduce((a, g) => a + used(g, [m]), 0);
+  const of = user => people.filter(m => m.user === user), size = m => p.gauges.reduce((a, g) => a + usedBy([m], g), 0);
   const several = new Set(people.map(m => m.owner)).size > 1; // whose accounts these are is only told to administrators
   const rows = people.sort((a, b) => size(b) - size(a) || (b.last || 0) - (a.last || 0)).filter(m => p.shared || m.last || limits.length).map(m => [
-    [m.name, several && ` · ${m.owner}`, m.last && [' ', el('span', { class: 'ago', title: date(m.last) }, `${ago(m.last)}调用`)]], g => spent(g, used(g, [m]), of(m.user).length === 1 && m.user)]);
+    [m.name, several && ` · ${m.owner}`, m.last && [' ', el('span', { class: 'ago', title: date(m.last) }, `${ago(m.last)}调用`)]], g => share(g, usedBy([m], g), of(m.user).length === 1 && m.user)]);
   for (const l of new Map(limits.map(l => [l.user, l])).values()) { // a limit is for all accounts of somebody
-    if (of(l.user).length > 1) rows.push([`${l.name} 合计`, g => spent(g, used(g, of(l.user)), l.user)]);
+    if (of(l.user).length > 1) rows.push([`${l.name} 合计`, g => share(g, usedBy(of(l.user), g), l.user)]);
   }
-  if (people.length && p.gauges.some(g => g.other_usd > g.capacity_usd * .005)) rows.push([admin() ? '未统计' : '其他', g => spent(g, g.other_usd)]);
+  if (people.length && p.gauges.some(g => g.other_usd > g.capacity_usd * .005)) rows.push([admin() ? '未统计' : '其他', g => share(g, g.other_usd)]);
   const plan = p.plan === 'custom' ? `自定义 ${p.units}x` : p.plan && PLANS[p.plan];
   return el('tbody', {},
     el('tr', {}, el('th', { scope: 'row' }, el('strong', {}, p.name),
       el('div', { class: 'sm mute' }, plan, admin() && [plan && ' · ', link(plan ? '编辑' : '设置套餐', () => editPool(p)), people.length > 0 && p.gauges.some(weekly) && [' · ', link('上限', () => editLimits(p, limits))]]),
       !people.length && p.accounts?.length > 1 && sub(p.accounts.map(a => a.name).join('、')),
-      latest && sub([`${ago(latest.at)}更新`, latest.device].filter(Boolean).join(' · '))),
-    cells(g => [el('div', { class: 'left' }, el('strong', {}, pct(g.remaining)), warning(g.remaining)), meter(g.remaining, bucketName(g)), sub(reset(g))])),
+      latest(p) && sub(dotted(updated(p), latest(p).device))),
+    cells(gaugeCell)),
     rows.map(([name, cell]) => el('tr', { class: 'part sm' }, el('th', { scope: 'row' }, name), cells(cell))));
 }
 
@@ -321,7 +371,7 @@ function editLimits(p, limits) {
 async function quota() {
   const v = await get('/api/pools'), pool = id => v.pools.find(p => p.id === id)?.name;
   if (!v.pools.length) return [card('额度', null, none('没有数据'))];
-  const buckets = [...new Map(v.pools.flatMap(p => p.gauges).map(g => [g.bucket, g])).values()].sort(inOrder);
+  const buckets = bucketsOf(v.pools);
   const put = (id, body) => () => api('PUT', `/api/admin/pools/${id}`, body);
   const notice = (text, ...buttons) => el('div', { class: 'card notice' }, el('span', {}, text), el('div', { class: 'acts' }, buttons));
   return [
@@ -758,7 +808,7 @@ async function choosePassword(token) {
 
 /* ---------- drawing ---------- */
 const PAGES = {
-  over: { name: '总览', show: p => p.usage || p.quota, draw: overview, live: true, bar: () => controls() },
+  over: { name: '总览', show: p => p.usage || p.quota, draw: overview, live: true },
   quota: { name: '额度', show: p => p.quota, draw: quota, live: true },
   usage: { name: '用量', show: p => p.usage, draw: usage, live: true, bar: () => controls(dimensions(), filters()) },
   devices: { name: '设备与账号', show: p => p.devices || p.accounts, draw: devices, live: true },

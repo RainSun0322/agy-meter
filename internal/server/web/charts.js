@@ -19,9 +19,10 @@ export function slots(u) {
   return key => FIXED[id(key)] || kept[id(key)] || GREY;
 }
 
-// What the charts show, and whether they are tables. Both hold for all of them.
+// What the charts of the usage page show, and whether they are tables. Both hold for all of them.
+// Every bar says in "kind" what it stands for.
 let what = 'tokens', asTable = false;
-const show = v => what === 'cost' ? usd(v) : fmt(v);
+const show = (v, kind) => kind === 'cost' ? usd(v) : fmt(v);
 
 // bins sums up long periods by week or by month, so that the columns stay wide enough. A single
 // day comes as hours, and less as quarters. It also returns how a title begins, and what the
@@ -49,28 +50,42 @@ function together(parts) {
   return rest.length < 2 ? parts : [...parts.filter(p => p.slot !== GREY), { name: `其他（${rest.length}）`, colour: rest[0].colour, v: add(rest.map(p => p.v)) }];
 }
 
-// view draws bars, each divided in the order of the colours, or lists them in a table.
+// divided splits bars up in the order of the colours.
+function divided(u, bars, kind) {
+  const slot = slots(u), series = u.series.filter(s => bars.some(b => b[kind][s.key] > 0)).map(s => ({ ...s, slot: slot(s.key) }));
+  series.sort((a, b) => a.slot - b.slot || a.name.localeCompare(b.name));
+  return bars.map(b => ({ ...b, kind, total: add(b.tokens), weighted: add(b.cost), sum: add(b[kind]),
+    parts: series.map(s => ({ ...s, colour: `var(--s${s.slot})`, v: b[kind][s.key] || 0 })) }));
+}
+
+const key = colour => el('i', { class: 'key', style: `background:${colour}` });
+
+// legend names the colours if there are several.
+function legend(bars) {
+  const names = together(bars[0].parts).map(s => el('span', {}, key(s.colour), s.name, factor(s)));
+  return names.length > 1 && el('div', { class: 'legend sm' }, names);
+}
+
+// view draws bars, or lists them in a table.
 function view(u, bars, head, draw, title) {
-  const slot = slots(u), box = el('div', { class: 'view' });
-  const all = u.series.map(s => ({ ...s, slot: slot(s.key) })).sort((a, b) => a.slot - b.slot || a.name.localeCompare(b.name));
+  const box = el('div', { class: 'view' });
   box.fill = () => {
-    const series = all.filter(s => bars.some(b => b[what][s.key] > 0));
-    const list = bars.map(b => ({ ...b, total: add(b.tokens), weighted: add(b.cost), sum: add(b[what]),
-      parts: series.map(s => ({ ...s, colour: `var(--s${s.slot})`, v: b[what][s.key] || 0 })) }));
+    const list = divided(u, bars, what);
     title?.();
     if (asTable) return box.replaceChildren(sheet(draw === columns ? list.filter(b => !b.later).reverse() : list, head));
-    if (!series.length) return box.replaceChildren(none('没有数据'));
-    const legend = together(list[0].parts).map(s => el('span', {}, el('i', { class: 'key', style: `background:${s.colour}` }), s.name, factor(s)));
-    box.replaceChildren(...legend.length > 1 ? [el('div', { class: 'legend sm' }, legend)] : [], draw(list));
+    if (!list[0].parts.length) return box.replaceChildren(none('没有数据'));
+    box.replaceChildren(...[legend(list), draw(list)].filter(Boolean));
   };
   box.fill();
   return box;
 }
 
+const barsOf = u => u.rows.map(r => ({ ...r.column, name: r.name, factor: r.factor, unpriced: r.unpriced }));
+
 // chart is the card with the days or hours, or with the rows if it is told what they are.
 export function chart(u, rows, ...controls) {
   const [days, each, head] = bins(u, u.daily), h2 = el('h2');
-  const bars = rows ? u.rows.map(r => ({ ...r.column, name: r.name, factor: r.factor, unpriced: r.unpriced })) : days;
+  const bars = rows ? barsOf(u) : days;
   const title = () => h2.textContent = (rows ? `各${rows}` : each) + (what === 'cost' ? WEIGHTED : ' token');
   title();
   const any = bars.some(b => add(b.tokens) > 0), fill = () => document.querySelectorAll('.view').forEach(x => x.fill());
@@ -78,6 +93,14 @@ export function chart(u, rows, ...controls) {
     seg([['tokens', 'token'], ['cost', WEIGHTED]], what, v => { what = v; fill(); }, '指标'),
     seg([[false, '图表'], [true, '表格']], asTable, v => { asTable = v; fill(); }, '显示方式'),
   ])), any ? view(u, bars, rows || head, rows ? lanes : columns, title) : none('没有用量'));
+}
+
+// ranking compares the rows by their cost and puts the sum below them.
+export function ranking(u, sum) {
+  const bars = divided(u, barsOf(u), 'cost'), alone = u.by === u.stack, box = lanes(bars, alone);
+  box.classList.add('ranks');
+  box.append(el('div', { class: 'lane sum' }, el('strong', {}, '合计'), sum));
+  return [!alone && legend(bars), box];
 }
 
 // dailyOf shows the days or hours of one row.
@@ -88,31 +111,33 @@ export function dailyOf(u, row) {
 
 const sheet = (bars, head) => table(bars, [
   [head, b => [b.name, factor(b)]], [WEIGHTED, weightedCost, 'num'], [API_COST, apiCost, 'num'], ['总 token', b => fmt(b.total), 'num'],
-  ...bars[0].parts.map((s, i) => [[s.name, factor(s)], b => b.parts[i].v ? show(b.parts[i].v) : '–', 'num']),
+  ...bars[0].parts.map((s, i) => [[s.name, factor(s)], b => b.parts[i].v ? show(b.parts[i].v, b.kind) : '–', 'num']),
 ]);
 
 // explain fills the tooltip of a bar.
 function explain(tip, b, parts) {
-  const more = [what === 'cost' ? ['总 token', fmt(b.total)] : [WEIGHTED, weightedCost(b)], [API_COST, apiCost(b)]];
-  tip.replaceChildren(el('div', {}, el('strong', {}, b.name), el('strong', {}, show(b.sum))),
-    ...parts.map(p => el('div', {}, el('span', { style: `--c:${p.colour}` }, p.name), el('strong', {}, show(p.v)))),
+  const more = [b.kind === 'cost' ? ['总 token', fmt(b.total)] : [WEIGHTED, weightedCost(b)], [API_COST, apiCost(b)]];
+  tip.replaceChildren(el('div', {}, el('strong', {}, b.name), el('strong', {}, show(b.sum, b.kind))),
+    ...parts.map(p => el('div', {}, el('span', { style: `--c:${p.colour}` }, p.name), el('strong', {}, show(p.v, b.kind)))),
     ...more.map(([name, v]) => el('div', { class: 'mute' }, name, el('strong', {}, v))));
   tip.hidden = false;
 }
 
-// lanes grow to the right, which leaves room for names of any length.
-function lanes(bars) {
+// lanes grow to the right, which leaves room for names of any length. If every one has a colour
+// of its own, that comes before the name.
+function lanes(bars, alone) {
   const most = Math.max(...bars.map(b => b.sum)), tip = el('div', { class: 'tip', hidden: true });
   const box = el('div', { class: 'lanes' }, bars.sort((a, b) => b.sum - a.sum).map(b => {
-    const parts = b.parts.filter(p => p.v > 0), text = what === 'cost' && unpriced(b) ? apiCost(b) : show(b.sum);
-    const lane = el('div', { class: 'lane', role: 'img', tabindex: 0, 'aria-label': `${b.name} ${text}` }, el('span', {}, b.name, factor(b)),
-      el('div', {}, el('div', { style: `width:calc((100% - 74px)*${b.sum / most})` }, together(parts).map(p => el('i', { style: `flex-grow:${p.v / b.sum * 100};--c:${p.colour}` }))), el('span', {}, text)));
+    const parts = b.parts.filter(p => p.v > 0), text = b.kind === 'cost' && unpriced(b) ? apiCost(b) : show(b.sum, b.kind);
+    const lane = el('div', { class: 'lane', role: 'img', tabindex: 0, 'aria-label': `${b.name} ${text}` },
+      el('span', {}, alone && key(parts[0]?.colour || `var(--s${GREY})`), b.name, factor(b)),
+      el('div', {}, el('div', { style: `width:calc((100% - 74px)*${b.sum / most || 0})` }, together(parts).map(p => el('i', { style: `flex-grow:${p.v / b.sum * 100};--c:${p.colour}` }))), el('span', {}, text)));
     const at = x => {
       const a = lane.getBoundingClientRect(), h = tip.offsetHeight, up = a.bottom + h > innerHeight && a.top > h;
       tip.style.top = lane.offsetTop + (up ? -h : lane.offsetHeight) + 'px';
       tip.style.left = Math.max(0, Math.min(x, box.clientWidth - tip.offsetWidth)) + 'px';
     };
-    const open = () => { explain(tip, b, parts); at(lane.lastChild.offsetLeft); }, hide = () => tip.hidden = true;
+    const open = () => { explain(tip, b, alone ? [] : parts); at(lane.lastChild.offsetLeft); }, hide = () => tip.hidden = true;
     lane.addEventListener('pointermove', ev => at(ev.clientX - box.getBoundingClientRect().left + 14));
     for (const [k, f] of [['pointerenter', open], ['focus', open], ['pointerleave', hide], ['blur', hide]]) lane.addEventListener(k, f);
     return lane;
@@ -122,9 +147,9 @@ function lanes(bars) {
 
 const HEIGHT = 220, TOP = 8, BOTTOM = 22, LEFT = 44;
 
-function tick(v) {
+function tick(v, kind) {
   const short = v < 1e4 ? v.toLocaleString('en-US', { maximumFractionDigits: 4 }) : fmt(v).replace(/\.0+(?=[KMB])/, '').replace(/(\.\d)0(?=[KMB])/, '$1');
-  return what === 'cost' ? '$' + short : short;
+  return kind === 'cost' ? '$' + short : short;
 }
 
 function columns(bars) {
@@ -135,7 +160,7 @@ function columns(bars) {
 
   function column(b, i, slotWidth, width, tip) {
     const bar = Math.min(24, Math.max(2, slotWidth * .62)), x = LEFT + slotWidth * i + (slotWidth - bar) / 2;
-    const g = svg('g', { class: 'col', tabindex: 0, 'aria-label': `${b.name} ${show(b.sum)}` },
+    const g = svg('g', { class: 'col', tabindex: 0, 'aria-label': `${b.name} ${show(b.sum, b.kind)}` },
       svg('rect', { class: 'hit', x: LEFT + slotWidth * i, y: TOP, width: slotWidth, height: HEIGHT - TOP - BOTTOM, rx: 4 }));
     const parts = b.parts.filter(p => p.v > 0), pieces = together(parts);
     let below = 0;
@@ -166,7 +191,7 @@ function columns(bars) {
     const named = bars.every(full) || !hours ? i => (hours ? i : bars.length - 1 - i) % every === 0 : i => bars.some(full) ? full(bars[i]) : !i;
     const g = svg('svg', { role: 'img', 'aria-label': '用量' }), tip = el('div', { class: 'tip', hidden: true });
     for (let v = 0; v <= top * 1.001; v += step) {
-      g.append(svg('line', { x1: LEFT, x2: width, y1: y(v), y2: y(v), stroke: 'var(--bd)' }), svg('text', { x: LEFT - 6, y: y(v) + 4, 'text-anchor': 'end' }, tick(v)));
+      g.append(svg('line', { x1: LEFT, x2: width, y1: y(v), y2: y(v), stroke: 'var(--bd)' }), svg('text', { x: LEFT - 6, y: y(v) + 4, 'text-anchor': 'end' }, tick(v, bars[0].kind)));
     }
     bars.forEach((b, i) => {
       const [col, middle] = column(b, i, slotWidth, width, tip);
