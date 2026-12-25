@@ -173,8 +173,8 @@ export function details(name, content) {
     box = el('div', { class: 'pop' }, el('div', {}, content()));
     at.append(box);
     btn.setAttribute('aria-expanded', 'true');
-    place();
-    for (const [k, f] of listen) addEventListener(k, f, true);
+    place(); // closes them again if the name is out of view
+    if (box) for (const [k, f] of listen) addEventListener(k, f, true);
   }
   function close() {
     clearTimeout(wait);
@@ -192,7 +192,7 @@ export function details(name, content) {
   btn.addEventListener('click', () => { // keeps them open until the next click
     if (pinned) return close();
     open();
-    pinned = true;
+    pinned = !!box;
   });
   return at;
 }
