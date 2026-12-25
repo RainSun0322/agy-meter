@@ -3,7 +3,7 @@
 # 用法：./build.sh            VERSION=1.2.3 ./build.sh
 set -euo pipefail
 cd "$(dirname "$0")"
-VERSION=${VERSION:-0.2.4}
+VERSION=${VERSION:-0.2.5}
 GO_VERSION=1.27.5
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
 
