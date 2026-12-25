@@ -257,3 +257,16 @@ func TestCustomDates(t *testing.T) {
 		}
 	}
 }
+
+// Agy explains some failures at length, and what matters may come last.
+func TestLongProblems(t *testing.T) {
+	w := newWorld(t)
+	d := w.device(0, "pc")
+	problem := "无法识别终端里登录的账号：" + strings.Repeat("x", 900) + "\n无法识别T3 Code里登录的账号：actively refused it."
+	d.send(api.Report{Problem: problem})
+	var ds []deviceView
+	w.admn.ok("GET", "/api/devices", "", &ds)
+	if ds[0].Problem != problem {
+		t.Errorf("%q", ds[0].Problem)
+	}
+}

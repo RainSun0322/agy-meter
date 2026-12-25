@@ -116,7 +116,7 @@ tbody>tr:last-child>*{border-bottom:0;padding-bottom:0}
 .tick{width:1%;padding:9px 12px;text-align:center}
 .tick input{vertical-align:middle}
 input:disabled{cursor:default;opacity:.5}
-td.wrap,td .wrap{min-width:180px;white-space:normal}
+td.wrap,td .wrap{min-width:180px;white-space:normal;overflow-wrap:anywhere}
 .key{display:inline-block;width:10px;height:10px;margin-right:8px;border-radius:3px;vertical-align:-1px}
 sub{margin-left:4px;color:var(--mfg);font-size:max(10px,.8em);line-height:0}
 .share{height:4px;min-width:120px;margin-top:6px;border-radius:2px;background:var(--mut);overflow:hidden}

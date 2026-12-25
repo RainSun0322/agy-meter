@@ -16,8 +16,9 @@ const bucketName = (b, gap = ' ') => (FAMILY[b.family] || b.family) + gap + (WIN
 // both, so it is only for the pages that show the filter. Without days, usage is shown for the
 // dates from "from" to "to"; "seen" is the usage shown last. "pick" has what the usage page is
 // narrowed to, by dimension, and "open" the rows with a chart, as [dimension, key]. The columns
-// of the usage page are days, or the rows if "across" is set, and divided by "stack".
-const S = { me: null, as: null, only: '', days: 7, from: '', to: '', seen: {}, by: 'model', across: false, stack: 'model', pick: {}, open: [], user: 0, code: null, os: 'unix', auto: true };
+// of the usage page are days, or the rows if "across" is set, and divided by "stack". "unfolded"
+// has the devices whose trouble is shown in full.
+const S = { me: null, as: null, only: '', days: 7, from: '', to: '', seen: {}, by: 'model', across: false, stack: 'model', pick: {}, open: [], unfolded: new Set(), user: 0, code: null, os: 'unix', auto: true };
 try { S.auto = localStorage.getItem('auto') !== 'off'; } catch { /* private mode */ }
 const self = () => S.as || S.me, can = () => self().can;
 const admin = () => !S.as && S.me.user.admin;
@@ -301,6 +302,22 @@ function status(d) {
   return state(d.seen_at ? `离线 ${ago(d.seen_at)}` : '未上报', 'var(--mfg)');
 }
 
+// trouble says what is wrong with a device, one thing per line. What is long is cut until
+// somebody wants to read it.
+function trouble(d) {
+  const box = el('div', { class: 'sm err wrap' }), lines = d.problem.split('\n'), long = lines.length > 1 || lines[0].length > 60;
+  const fill = () => {
+    const open = S.unfolded.has(d.id);
+    box.replaceChildren(...open || !long ? lines.map(x => el('div', {}, x)) : [`${lines[0].slice(0, 60)}… `], ...long ? [link(open ? '收起' : '展开', () => {
+      if (!S.unfolded.delete(d.id)) S.unfolded.add(d.id);
+      fill();
+      box.querySelector('button').focus();
+    })] : []);
+  };
+  fill();
+  return box;
+}
+
 // usageOf leads to the usage page, narrowed to one account or device.
 const usageOf = (dim, x) => x.usage && link('用量', () => {
   S.pick = { [dim]: { key: String(x.id), name: x.name } };
@@ -317,7 +334,7 @@ async function devices() {
   return [
     ds && card('设备', admin() && button('添加设备', addDevice, 'primary'), ds.length ? table(ds, [
       ['名称', d => [d.name, sub(system(d))]],
-      ['状态', d => [status(d), d.pending > 0 && sub(`待上报 ${d.pending}`), d.problem && el('div', { class: 'sm err wrap' }, d.problem)]],
+      ['状态', d => [status(d), d.pending > 0 && sub(`待上报 ${d.pending}`), d.problem && trouble(d)]],
       p.accounts && ['账号', d => [d.account || '–', unknown(d)]],
       admin() && S.me.groups.length > 1 && ['分组', d => groupName(d.group), 'mute'],
       ds.some(d => d.owner) && ['用户', d => d.owner, 'mute'],

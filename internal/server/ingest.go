@@ -248,7 +248,7 @@ func (s *Server) store(ctx context.Context, d *device, in *api.Report, out *api.
 	}
 	err = s.tx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.Exec(`UPDATE devices SET seen_at=?,version=?,agy=CASE WHEN ?<>'' THEN ? ELSE agy END,pending=?,problem=? WHERE id=?`,
-			now, clip(in.Client.Version, 40), in.Client.Agy, clip(in.Client.Agy, 40), in.Pending, clip(in.Problem, 300), d.id); err != nil {
+			now, clip(in.Client.Version, 40), in.Client.Agy, clip(in.Client.Agy, 40), in.Pending, clip(in.Problem, 4000), d.id); err != nil {
 			return err
 		}
 		accts := map[string]int64{"": acctNone, api.AcctAPIKey: acctByKey}
