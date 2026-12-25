@@ -205,7 +205,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	if len(in.Quota) > 0 {
-		s.hooks.evaluate(r.Context())
+		s.hooks.evaluate(r.Context(), false)
 	}
 	return reply(w, out)
 }

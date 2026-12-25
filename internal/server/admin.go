@@ -472,6 +472,10 @@ func (s *Server) saveAccount(w http.ResponseWriter, r *http.Request, v *Viewer) 
 			}
 		}
 		if in.Pool != nil {
+			var from int64
+			if err := tx.QueryRow(`SELECT pool_id FROM accounts WHERE id=?`, id).Scan(&from); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
 			pool := *in.Pool
 			if pool == 0 {
 				res, err := tx.Exec(`INSERT INTO pools(name,plan) SELECT CASE WHEN alias<>'' THEN alias ELSE email END,'' FROM accounts WHERE id=?`, id)
@@ -483,7 +487,7 @@ func (s *Server) saveAccount(w http.ResponseWriter, r *http.Request, v *Viewer) 
 			if err := must(tx.Exec(`UPDATE accounts SET pool_id=? WHERE id=?`, pool, id)); err != nil {
 				return err
 			}
-			return removeEmptyPools(tx)
+			return settle(tx, from, pool, *in.Pool == 0)
 		}
 		return nil
 	})
@@ -497,11 +501,12 @@ func (s *Server) saveAccount(w http.ResponseWriter, r *http.Request, v *Viewer) 
 
 func (s *Server) savePool(w http.ResponseWriter, r *http.Request, v *Viewer) error {
 	var in struct {
-		Name  *string
-		Plan  *string
-		Units float64
-		Into  int64 // merge into this pool
-		Apart int64 // this pool and that one are independent
+		Name   *string
+		Plan   *string
+		Units  float64
+		Into   int64                         // merge into this pool
+		Apart  int64                         // this pool and that one are independent
+		Limits map[int64]map[string]*float64 // percent of the weekly quota, by user and bucket; null for none
 	}
 	if err := decode(r, &in); err != nil {
 		return err
@@ -533,9 +538,11 @@ func (s *Server) savePool(w http.ResponseWriter, r *http.Request, v *Viewer) err
 			if *in.Plan == "custom" && !(in.Units > 0 && in.Units <= 10000) {
 				return bad("自定义份数需要大于 0")
 			}
-			return must(tx.Exec(`UPDATE pools SET plan=?,units=? WHERE id=?`, *in.Plan, in.Units, id))
+			if err := must(tx.Exec(`UPDATE pools SET plan=?,units=? WHERE id=?`, *in.Plan, in.Units, id)); err != nil {
+				return err
+			}
 		}
-		return nil
+		return setLimits(tx, id, in.Limits)
 	})
 	if err != nil {
 		return err

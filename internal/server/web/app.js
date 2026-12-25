@@ -261,21 +261,37 @@ async function usage() {
 const place = (names, x) => Object.keys(names).indexOf(x) + 1 || 99;
 const inOrder = (a, b) => place(FAMILY, a.family) - place(FAMILY, b.family) || place(WINDOW, a.window) - place(WINDOW, b.window) || a.bucket.localeCompare(b.bucket);
 
+// What somebody used of the week, and how much they may. It takes more digits to see that they
+// have just exceeded it.
+function ofLimit(l) {
+  let digits = 1;
+  while (l.over && digits < 5 && +(l.used * 100).toFixed(digits) <= l.limit) digits++;
+  return `${+(l.used * 100).toFixed(digits)}% / ${l.limit}%`;
+}
+
 // One block of rows per pool: what is left of each window, then who used how much of it.
-function poolRows(p, buckets) {
+function poolRows(p, buckets, limits) {
   const at = b => p.gauges.find(g => g.bucket === b.bucket), latest = p.gauges.reduce((a, g) => g.at > (a?.at || 0) ? g : a, null);
   const cells = make => buckets.map(b => el('td', { 'data-label': bucketName(b, '\n') }, at(b) ? make(at(b)) : '–'));
-  const people = p.people || [], used = (g, m) => (g.members || []).find(x => x.key === m.key)?.usd || 0;
-  const spent = (g, x) => x > 0 ? [usd(x), g.capacity_usd > 0 && el('span', { class: 'mute' }, ' ', pct(x / g.capacity_usd))] : '–';
-  const size = m => p.gauges.reduce((a, g) => a + used(g, m), 0);
+  const people = p.people || [], used = (g, who) => (g.members || []).filter(m => who.some(x => x.key === m.key)).reduce((a, m) => a + m.usd, 0);
+  const spent = (g, x, user) => {
+    const l = limits.find(l => l.user === user && l.bucket === g.bucket);
+    if (!x && !l) return '–';
+    const share = !(g.capacity_usd > 0) ? l && `上限 ${l.limit}%` : l ? ofLimit(l) : pct(x / g.capacity_usd);
+    return [usd(x), ' ', share && el('span', { class: l?.over ? 'err' : 'mute' }, share), l?.over && [' ', state('超出', 'var(--des)')]];
+  };
+  const of = user => people.filter(m => m.user === user), size = m => p.gauges.reduce((a, g) => a + used(g, [m]), 0);
   const several = new Set(people.map(m => m.owner)).size > 1; // whose accounts these are is only told to administrators
-  const rows = people.sort((a, b) => size(b) - size(a) || (b.last || 0) - (a.last || 0)).filter(m => p.shared || m.last).map(m => [
-    [m.name, several && ` · ${m.owner}`, m.last && [' ', el('span', { class: 'ago', title: date(m.last) }, `${ago(m.last)}调用`)]], g => spent(g, used(g, m))]);
+  const rows = people.sort((a, b) => size(b) - size(a) || (b.last || 0) - (a.last || 0)).filter(m => p.shared || m.last || limits.length).map(m => [
+    [m.name, several && ` · ${m.owner}`, m.last && [' ', el('span', { class: 'ago', title: date(m.last) }, `${ago(m.last)}调用`)]], g => spent(g, used(g, [m]), of(m.user).length === 1 && m.user)]);
+  for (const l of new Map(limits.map(l => [l.user, l])).values()) { // a limit is for all accounts of somebody
+    if (of(l.user).length > 1) rows.push([`${l.name} 合计`, g => spent(g, used(g, of(l.user)), l.user)]);
+  }
   if (people.length && p.gauges.some(g => g.other_usd > g.capacity_usd * .005)) rows.push([admin() ? '未统计' : '其他', g => spent(g, g.other_usd)]);
   const plan = p.plan === 'custom' ? `自定义 ${p.units}x` : p.plan && PLANS[p.plan];
   return el('tbody', {},
     el('tr', {}, el('th', { scope: 'row' }, el('strong', {}, p.name),
-      el('div', { class: 'sm mute' }, plan, admin() && [plan && ' · ', link(plan ? '编辑' : '设置套餐', () => editPool(p))]),
+      el('div', { class: 'sm mute' }, plan, admin() && [plan && ' · ', link(plan ? '编辑' : '设置套餐', () => editPool(p)), people.length > 0 && p.gauges.some(weekly) && [' · ', link('上限', () => editLimits(p, limits))]]),
       !people.length && p.accounts?.length > 1 && sub(p.accounts.map(a => a.name).join('、')),
       latest && sub([`${ago(latest.at)}更新`, latest.device].filter(Boolean).join(' · '))),
     cells(g => [el('div', { class: 'left' }, el('strong', {}, pct(g.remaining)), warning(g.remaining)), meter(g.remaining, bucketName(g)), sub(reset(g))])),
@@ -288,6 +304,18 @@ function editPool(p) {
     { name: 'plan', label: '套餐', type: 'select', value: p.plan, options: Object.entries(PLANS) },
     { name: 'units', label: 'AI Pro 的倍数', type: 'number', value: p.units || 1 },
   ], v => api('PUT', `/api/admin/pools/${p.id}`, v), { change: (value, field) => field('units').hidden = value('plan') !== 'custom' });
+}
+
+// A limit has no effect while nobody can say what the quota is worth.
+const weekly = b => b.window === 'weekly';
+function editLimits(p, limits) {
+  const leave = then => () => { $('dialog').close(); then(); };
+  const missing = () => p.units > 0 ? link('设置基准', leave(() => { location.hash = '#/settings'; })) : link('设置套餐', leave(() => editPool(p)));
+  edit(`${p.name} · 周额度上限`, [{
+    name: 'limits', label: '每人最多占用（%）', type: 'grid', rows: [...new Map(p.people.map(m => [m.user, m.owner]))],
+    columns: p.gauges.filter(weekly).map(g => [g.bucket, FAMILY[g.family] || g.family, !(g.capacity_usd > 0) && missing()]),
+    value: (user, bucket) => limits.find(l => l.user === user && l.bucket === bucket)?.limit,
+  }], v => api('PUT', `/api/admin/pools/${p.id}`, v));
 }
 
 async function quota() {
@@ -303,8 +331,38 @@ async function quota() {
     v.pools.flatMap(p => (p.odd || []).map(a => notice(`${a.name} 与「${p.name}」的额度不一致`,
       el('button', { class: 'btn', onclick: act(() => api('PUT', `/api/admin/accounts/${a.id}`, { pool: 0 }), '已移出') }, '移出')))),
     card(null, null, el('table', { class: 'quota', style: `--n:${buckets.length}` },
-      el('thead', {}, el('tr', {}, el('th'), buckets.map(b => el('th', { scope: 'col' }, bucketName(b))))), v.pools.map(p => poolRows(p, buckets)))),
+      el('thead', {}, el('tr', {}, el('th'), buckets.map(b => el('th', { scope: 'col' }, bucketName(b))))), v.pools.map(p => poolRows(p, buckets, (v.limits || []).filter(l => l.pool === p.id))))),
   ];
+}
+
+/* ---------- banner ---------- */
+// It names every limit that is exceeded. Once closed, it stays away until there is another one, or
+// the same is exceeded again: in a new week, or after it was not in the meantime.
+let alerts = [], closed = {}, asking = 0;
+try { closed = JSON.parse(localStorage.getItem('closed') || '{}'); } catch { /* private mode */ }
+const idOf = a => `${self().user.id}|${a.pool}|${a.user}|${a.bucket}`, week = 7 * 86400 - 600; // from one start to the next
+const standing = () => alerts.filter(a => !(Math.abs(a.from - closed[idOf(a)]) < week));
+function keep(entries) {
+  closed = Object.fromEntries(entries);
+  try { localStorage.setItem('closed', JSON.stringify(closed)); } catch { /* private mode */ }
+}
+const hush = button('关闭', () => {
+  keep([...Object.entries(closed), ...standing().map(a => [idOf(a), a.from])]);
+  banner();
+}, 'small');
+
+function banner() {
+  const ids = alerts.map(idOf), over = ([id]) => ids.includes(id) || !id.startsWith(`${self().user.id}|`), list = standing();
+  if (!Object.entries(closed).every(over)) keep(Object.entries(closed).filter(over));
+  $('alerts').hidden = !list.length;
+  swap($('alerts'), [el('ul', { class: 'low' }, list.map(a => el('li', {}, state('超出周额度上限', 'var(--des)'), admin() && el('strong', {}, a.name),
+    el('span', {}, a.pool_name), el('span', {}, bucketName(a)), el('strong', {}, ofLimit(a)), a.reset_at > 0 && el('span', { class: 'mute' }, reset(a))))), hush]);
+}
+async function warn() {
+  const mine = ++asking, list = await api('GET', '/api/alerts' + (S.as ? `?as=${S.as.user.id}` : ''));
+  if (mine !== asking || !S.me) return;
+  alerts = list;
+  banner();
 }
 
 /* ---------- devices and accounts ---------- */
@@ -516,6 +574,7 @@ const KINDS = {
   discord: ['Discord', 'https://discord.com/api/webhooks/…'],
 };
 const BUCKETS = ['gemini-5h', 'gemini-weekly', '3p-5h', '3p-weekly'].map(b => [b, bucketName({ family: b.split('-')[0], window: b.split('-')[1] })]);
+const anyWeek = buckets => !buckets.length || buckets.some(b => b.endsWith('weekly')); // limits are for a week
 
 async function push() {
   const [hs, v] = await Promise.all([api('GET', '/api/webhooks'), api('GET', '/api/pools')]);
@@ -526,7 +585,7 @@ async function push() {
 function hookCard(h, v) {
   const path = `/api/webhooks/${h.id}`, row = (name, ...value) => el('div', { class: 'row' }, el('span', { class: 'mute' }, name), el('span', {}, value));
   return card(h.name, el('span', { class: 'sm mute' }, KINDS[h.kind]?.[0] || h.kind, !h.active && ' · 已停用'),
-    row('提醒', h.thresholds.map(t => `${t}%`).join('、'), h.on_reset && '、重置后'),
+    row('提醒', [...h.thresholds.map(t => `${t}%`), h.on_reset && h.thresholds.length > 0 && '重置后', h.on_limit && anyWeek(h.buckets) && '超出上限'].filter(Boolean).join('、')),
     row('窗口', h.buckets.length ? h.buckets.map(b => BUCKETS.find(x => x[0] === b)?.[1] || b).join('、') : '全部'),
     row('额度池', h.pools.length ? h.pools.map(id => v.pools.find(p => p.id === id)?.name || '不可见').join('、') : '全部'),
     row('地址', h.url),
@@ -542,14 +601,19 @@ function editHook(h, v) {
     { name: 'url', label: '地址', value: h?.url },
     { name: 'thresholds', label: '剩余额度低于（%）', value: (h?.thresholds ?? [30, 10]).join(', ') },
     { name: 'on_reset', label: '重置后通知', type: 'check', value: h?.on_reset ?? true },
+    self().cycles && { name: 'on_limit', label: '超出周额度上限时通知', type: 'check', value: h?.on_limit ?? true },
     { name: 'buckets', label: '窗口', type: 'checks', value: h?.buckets ?? [], options: BUCKETS },
     v.pools.length > 1 && { name: 'pools', label: '额度池', type: 'checks', value: h?.pools ?? [], options: v.pools.map(p => [p.id, p.name]) },
     h && { name: 'active', label: '启用', type: 'check', value: h.active },
   ], x => {
     const thresholds = x.thresholds.split(/[^\d.]+/).filter(Boolean).map(Number);
-    if (!thresholds.length || thresholds.some(isNaN)) throw new Error('请填写百分比，例如 30, 10');
+    if (thresholds.some(isNaN) || !thresholds.length && (x.thresholds.trim() || !x.on_limit || !anyWeek(x.buckets))) throw new Error('请填写百分比，例如 30, 10');
     return api(h ? 'PUT' : 'POST', '/api/webhooks' + (h ? `/${h.id}` : ''), { ...x, thresholds });
-  }, { change: (value, field) => field('url').querySelector('input').placeholder = KINDS[value('kind')][1] });
+  }, { change: (value, field) => {
+    field('url').querySelector('input').placeholder = KINDS[value('kind')][1];
+    field('on_reset').hidden = !value('thresholds').trim(); // only told about what was low
+    if (field('on_limit')) field('on_limit').hidden = ![...field('buckets').querySelectorAll('input')].some((x, i) => x.checked && anyWeek([BUCKETS[i][0]]));
+  } });
 }
 
 /* ---------- settings ---------- */
@@ -651,7 +715,7 @@ async function preferences() {
 
 /* ---------- signing in ---------- */
 function gate(title, fields, ok, submit) {
-  $('top').hidden = $('preview').hidden = true;
+  $('top').hidden = $('preview').hidden = $('alerts').hidden = true;
   const err = el('p', { class: 'err', role: 'alert' }), go = el('button', { class: 'btn primary' }, ok);
   const inputs = fields.map(f => el('input', {
     type: f.type || 'text', name: f.name, autocomplete: f.auto, placeholder: f.placeholder, required: true, value: f.value || '',
@@ -751,6 +815,7 @@ async function draw(quiet) {
   if (!quiet) main.classList.add('stale'); // the previous numbers stay readable while new ones load
   if (!quiet && main.contains(bar)) page[1].bar?.();
   const news = changed().catch(() => false);
+  warn().catch(() => {});
   let kids;
   try { kids = await page[1].draw(); } catch (e) {
     if (e.status === 401) { S.me = S.as = null; return signIn(); }

@@ -299,6 +299,7 @@ type poolView struct {
 	Pending int                `json:"pending,omitempty"` // left out until confirmed
 	Base    map[string]float64 `json:"base"`              // US dollars of one Pro plan, by bucket
 	Pools   []*pool            `json:"pools"`
+	Limits  []*limited         `json:"limits,omitempty"`
 }
 
 // poolsFor builds what one viewer may see, with who used how much if breakdown is set.
@@ -331,6 +332,9 @@ func (s *Server) poolsFor(ctx context.Context, v *Viewer, breakdown bool) (*pool
 	last := lastCalls{}
 	if breakdown {
 		if last, err = s.lastCalls(ctx); err != nil {
+			return nil, err
+		}
+		if out.Limits, err = s.limits(ctx, g, slices.DeleteFunc(slices.Clone(all), func(p *pool) bool { return !visible[p.ID] })); err != nil {
 			return nil, err
 		}
 	}
@@ -578,8 +582,14 @@ func (s *Server) estimates(ctx context.Context) (map[string]estimate, error) {
 	return out, nil
 }
 
-// removeEmptyPools drops pools that lost their last account.
+// removeEmptyPools drops pools that lost their last account, and limits of users who have none
+// left in a pool.
 func removeEmptyPools(q *sql.Tx) error {
+	for _, table := range []string{"limits", "limit_state"} {
+		if _, err := q.Exec(`DELETE FROM ` + table + ` WHERE (pool_id,user_id) NOT IN (SELECT pool_id,user_id FROM accounts)`); err != nil {
+			return err
+		}
+	}
 	_, err := q.Exec(`DELETE FROM pools WHERE id NOT IN (SELECT pool_id FROM accounts)`)
 	return err
 }
@@ -609,6 +619,6 @@ func (s *Server) mergePools(ctx context.Context, from, into int64) error {
 		if _, err := tx.Exec(`UPDATE pools SET plan=?,units=? WHERE id=? AND plan=''`, plan, units, into); err != nil {
 			return err
 		}
-		return removeEmptyPools(tx)
+		return settle(tx, from, into, false)
 	})
 }

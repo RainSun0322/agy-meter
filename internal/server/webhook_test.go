@@ -83,12 +83,12 @@ func TestThresholdsFireOncePerWindow(t *testing.T) {
 	step(.05, "quota_low:gemini-weekly:10") // passed 30 and 10 at once: one message
 	step(.04, "")
 	w.now = reset.Add(time.Minute) // nobody uses agy, so there is no new reading
-	w.s.hooks.evaluate(context.Background())
+	w.s.hooks.evaluate(context.Background(), true)
 	w.s.hooks.deliver(context.Background())
 	if got := events(in.take()); got != "quota_reset:gemini-weekly:0" {
 		t.Errorf("reset: %q", got)
 	}
-	w.s.hooks.evaluate(context.Background())
+	w.s.hooks.evaluate(context.Background(), true)
 	w.s.hooks.deliver(context.Background())
 	if got := in.take(); len(got) != 0 {
 		t.Errorf("reset was announced twice: %v", got)

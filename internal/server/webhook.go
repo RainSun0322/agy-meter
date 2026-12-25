@@ -2,11 +2,13 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -33,8 +35,9 @@ type webhook struct {
 	URL        string    `json:"url"`
 	Thresholds []float64 `json:"thresholds"` // percent remaining
 	OnReset    bool      `json:"on_reset"`
-	Buckets    []string  `json:"buckets"` // empty for all
-	Pools      []int64   `json:"pools"`   // empty for all visible ones
+	OnLimit    bool      `json:"on_limit"` // when somebody exceeds a limit
+	Buckets    []string  `json:"buckets"`  // empty for all
+	Pools      []int64   `json:"pools"`    // empty for all visible ones
 	Active     bool      `json:"active"`
 	LastAt     int64     `json:"last_at"`
 	LastError  string    `json:"last_error,omitempty"`
@@ -44,13 +47,16 @@ type webhook struct {
 
 // message is one notification, before it is shaped for a service.
 type message struct {
-	Event     string  `json:"event"` // quota_low, quota_reset or test
+	Event     string  `json:"event"` // quota_low, quota_reset, limit_exceeded or test
 	Title     string  `json:"title"`
 	Text      string  `json:"text"`
 	Pool      string  `json:"pool,omitempty"`
 	Bucket    string  `json:"bucket,omitempty"`
 	Remaining float64 `json:"remaining"`
 	Threshold float64 `json:"threshold,omitempty"`
+	User      string  `json:"user,omitempty"`  // who exceeded a limit
+	Used      float64 `json:"used,omitempty"`  // their share of the quota
+	Limit     float64 `json:"limit,omitempty"` // in percent, like the threshold
 	ResetAt   string  `json:"reset_at,omitempty"`
 	Time      string  `json:"time"`
 }
@@ -206,16 +212,10 @@ func (n *notifier) send(ctx context.Context, h *webhook, admin bool, m message) 
 
 /* ---------- when to send ---------- */
 
-func bucketName(g *gauge) string {
-	f := map[string]string{"gemini": "Gemini", "3p": "Claude/GPT"}[g.Family]
-	if f == "" {
-		f = g.Family
-	}
-	w := map[string]string{"weekly": "每周", "5h": "5 小时"}[g.Window]
-	if w == "" {
-		w = g.Window
-	}
-	return f + " " + w
+func bucketName(family, window string) string {
+	f := map[string]string{"gemini": "Gemini", "3p": "Claude/GPT"}[family]
+	w := map[string]string{"weekly": "每周", "5h": "5 小时"}[window]
+	return cmp.Or(f, family) + " " + cmp.Or(w, window)
 }
 
 func until(d time.Duration) string {
@@ -234,10 +234,20 @@ func percent(x float64) string {
 	return strconv.FormatFloat(float64(int(x*1000+.5))/10, 'f', -1, 64) + "%"
 }
 
+// beyond writes a share that exceeds a limit, with as many digits as it takes to see that.
+func beyond(x, limit float64) string {
+	for scale := 10.; ; scale *= 10 {
+		if y := math.Round(x*100*scale) / scale; y > limit || scale > 1e4 {
+			return strconv.FormatFloat(y, 'f', -1, 64) + "%"
+		}
+	}
+}
+
 // evaluate compares all webhooks with the current gauges. Each threshold fires once
 // per quota window; crossing several at once sends one message, for the lowest.
-func (n *notifier) evaluate(ctx context.Context) {
-	if err := n.check(ctx); err != nil && ctx.Err() == nil {
+// Limits take longer to judge than gauges and can wait for the next minute.
+func (n *notifier) evaluate(ctx context.Context, limits bool) {
+	if err := n.check(ctx, limits); err != nil && ctx.Err() == nil {
 		n.s.log.Printf("检查额度推送：%v", err)
 	}
 	select {
@@ -246,7 +256,7 @@ func (n *notifier) evaluate(ctx context.Context) {
 	}
 }
 
-func (n *notifier) check(ctx context.Context) error {
+func (n *notifier) check(ctx context.Context, limits bool) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	hooks, err := n.s.webhooks(ctx, `w.active=1`)
@@ -254,7 +264,7 @@ func (n *notifier) check(ctx context.Context) error {
 		return err
 	}
 	now, loc := n.s.now(), n.s.location(ctx)
-	views := map[int64]*poolView{}
+	views, theirs := map[int64]*poolView{}, map[int64][]*limited{}
 	for _, h := range hooks {
 		view := views[h.user]
 		if view == nil {
@@ -269,17 +279,28 @@ func (n *notifier) check(ctx context.Context) error {
 				return err
 			}
 			views[h.user] = view
+			if limits {
+				if theirs[h.user], err = n.s.limitsOf(ctx, v); err != nil {
+					return err
+				}
+			}
+		}
+		for _, l := range theirs[h.user] {
+			if h.OnLimit && l.known && h.watches(l.Pool, l.Bucket) {
+				if err := n.report(ctx, h, l, now, loc); err != nil {
+					return err
+				}
+			}
 		}
 		for _, p := range view.Pools {
-			if p.SameAs != 0 || (len(h.Pools) > 0 && !slices.Contains(h.Pools, p.ID)) { // announced once, not per member
+			if p.SameAs != 0 { // announced once, not per member
 				continue
 			}
 			for _, g := range p.Gauges {
-				if len(h.Buckets) > 0 && !slices.Contains(h.Buckets, g.Bucket) {
-					continue
-				}
-				if err := n.judge(ctx, h, p, g, now, loc); err != nil {
-					return err
+				if h.watches(p.ID, g.Bucket) {
+					if err := n.judge(ctx, h, p, g, now, loc); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -312,7 +333,7 @@ func (n *notifier) judge(ctx context.Context, h *webhook, p *pool, g *gauge, now
 	}
 	var out []message
 	if over && h.OnReset {
-		out = append(out, message{Event: "quota_reset", Title: "额度已重置：" + p.Name, Text: bucketName(g) + "额度已重置，目前剩余 " + percent(g.Remaining) + "。"})
+		out = append(out, message{Event: "quota_reset", Title: "额度已重置：" + p.Name, Text: bucketName(g.Family, g.Window) + "额度已重置，目前剩余 " + percent(g.Remaining) + "。"})
 	}
 	if low {
 		at := time.Unix(g.ResetAt, 0)
@@ -321,7 +342,7 @@ func (n *notifier) judge(ctx context.Context, h *webhook, p *pool, g *gauge, now
 			title = "额度已用完：" + p.Name
 		}
 		out = append(out, message{Event: "quota_low", Title: title, Threshold: hit, ResetAt: at.UTC().Format(time.RFC3339),
-			Text: fmt.Sprintf("%s额度剩余 %s，将在 %s后重置（%s）。", bucketName(g), percent(g.Remaining), until(at.Sub(now)), at.In(loc).Format("1月2日 15:04"))})
+			Text: fmt.Sprintf("%s额度剩余 %s，将在 %s后重置（%s）。", bucketName(g.Family, g.Window), percent(g.Remaining), until(at.Sub(now)), at.In(loc).Format("1月2日 15:04"))})
 	}
 	return n.s.tx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.Exec(`DELETE FROM webhook_state WHERE webhook_id=? AND pool_id=? AND bucket=?`, h.ID, p.ID, g.Bucket); err != nil {
@@ -333,17 +354,57 @@ func (n *notifier) judge(ctx context.Context, h *webhook, p *pool, g *gauge, now
 			}
 		}
 		for _, m := range out {
-			m.Pool, m.Bucket, m.Remaining, m.Time = p.Name, g.Bucket, g.Remaining, now.Format(time.RFC3339)
-			b, err := json.Marshal(m)
-			if err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`INSERT INTO deliveries(webhook_id,message,next_at) VALUES(?,?,?)`, h.ID, string(b), now.Unix()); err != nil {
+			m.Pool, m.Bucket, m.Remaining = p.Name, g.Bucket, g.Remaining
+			if err := post(tx, h, m, now); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
+}
+
+// report tells a webhook that a limit is exceeded, once a week. That is forgotten when it turns
+// out not to be, because the limit was raised or the quota is worth more than it seemed.
+func (n *notifier) report(ctx context.Context, h *webhook, l *limited, now time.Time, loc *time.Location) error {
+	const which = ` WHERE webhook_id=? AND pool_id=? AND user_id=? AND bucket=?`
+	var began int64
+	err := n.s.db.QueryRowContext(ctx, `SELECT began FROM limit_state`+which, h.ID, l.Pool, l.User, l.Bucket).Scan(&began)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	// A week begins at least seven days after the one before. Until there is a reading, the start
+	// is only known to be no earlier.
+	told := err == nil && abs(l.From-began) < 7*86400-600
+	if !l.Over && (!told || abs(l.From-began) > 120) || l.Over && told && l.From == began {
+		return nil
+	}
+	return n.s.tx(ctx, func(tx *sql.Tx) error {
+		if !l.Over {
+			_, err := tx.Exec(`DELETE FROM limit_state`+which, h.ID, l.Pool, l.User, l.Bucket)
+			return err
+		}
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO limit_state VALUES(?,?,?,?,?)`, h.ID, l.Pool, l.User, l.Bucket, l.From); err != nil || told {
+			return err
+		}
+		m := message{Event: "limit_exceeded", Title: "超出周额度上限：" + l.Name, Pool: l.PoolName, Bucket: l.Bucket, Remaining: l.Remaining, User: l.Name, Used: l.Used, Limit: l.Limit,
+			Text: fmt.Sprintf("%s已使用「%s」%s额度的 %s，超过了 %s%% 的上限。", l.Name, l.PoolName, bucketName(l.Family, l.Window), beyond(l.Used, l.Limit), strconv.FormatFloat(l.Limit, 'f', -1, 64))}
+		if at := time.Unix(l.ResetAt, 0); l.ResetAt > 0 {
+			m.ResetAt = at.UTC().Format(time.RFC3339)
+			m.Text += fmt.Sprintf("额度将在 %s后重置（%s）。", until(at.Sub(now)), at.In(loc).Format("1月2日 15:04"))
+		}
+		return post(tx, h, m, now)
+	})
+}
+
+// post puts a message into the queue.
+func post(tx *sql.Tx, h *webhook, m message, now time.Time) error {
+	m.Time = now.Format(time.RFC3339)
+	b, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(`INSERT INTO deliveries(webhook_id,message,next_at) VALUES(?,?,?)`, h.ID, string(b), now.Unix())
+	return err
 }
 
 // run delivers messages and notices windows that end without a new reading.
@@ -356,7 +417,7 @@ func (n *notifier) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			n.evaluate(ctx)
+			n.evaluate(ctx, true)
 		case <-n.wake:
 		}
 	}
@@ -417,7 +478,8 @@ func (n *notifier) record(ctx context.Context, id int64, err error) {
 /* ---------- settings ---------- */
 
 func (s *Server) webhooks(ctx context.Context, where string, args ...any) ([]*webhook, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT w.id,w.user_id,w.name,w.kind,w.url,w.thresholds,w.on_reset,w.buckets,w.pools,w.active,w.last_at,w.last_error FROM webhooks w WHERE `+where+` ORDER BY w.id`, args...)
+	rows, err := s.db.QueryContext(ctx, `SELECT w.id,w.user_id,w.name,w.kind,w.url,w.thresholds,w.on_reset,coalesce(l.wanted,0),w.buckets,w.pools,w.active,w.last_at,w.last_error
+		FROM webhooks w LEFT JOIN webhook_limits l ON l.webhook_id=w.id WHERE `+where+` ORDER BY w.id`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -426,7 +488,7 @@ func (s *Server) webhooks(ctx context.Context, where string, args ...any) ([]*we
 	for rows.Next() {
 		h := new(webhook)
 		var th, bs, ps string
-		if err := rows.Scan(&h.ID, &h.user, &h.Name, &h.Kind, &h.URL, &th, &h.OnReset, &bs, &ps, &h.Active, &h.LastAt, &h.LastError); err != nil {
+		if err := rows.Scan(&h.ID, &h.user, &h.Name, &h.Kind, &h.URL, &th, &h.OnReset, &h.OnLimit, &bs, &ps, &h.Active, &h.LastAt, &h.LastError); err != nil {
 			return nil, err
 		}
 		if err := errors.Join(json.Unmarshal([]byte(th), &h.Thresholds), json.Unmarshal([]byte(bs), &h.Buckets), json.Unmarshal([]byte(ps), &h.Pools)); err != nil {
@@ -435,6 +497,11 @@ func (s *Server) webhooks(ctx context.Context, where string, args ...any) ([]*we
 		out = append(out, h)
 	}
 	return out, rows.Err()
+}
+
+// watches reports whether a webhook is about this window of a pool.
+func (h *webhook) watches(pool int64, bucket string) bool {
+	return (len(h.Pools) == 0 || slices.Contains(h.Pools, pool)) && (len(h.Buckets) == 0 || slices.Contains(h.Buckets, bucket))
 }
 
 // hideURL keeps the host only: these addresses contain tokens.
@@ -478,7 +545,8 @@ func (h *webhook) validate() error {
 	if len(th) > 10 || len(h.Buckets) > 20 || len(h.Pools) > 200 {
 		return bad("条件过多")
 	}
-	if len(th) == 0 {
+	week := len(h.Buckets) == 0 || slices.ContainsFunc(h.Buckets, func(b string) bool { return strings.HasSuffix(b, weekly) })
+	if len(th) == 0 && !(h.OnLimit && week) {
 		return bad("至少设置一个提醒阈值")
 	}
 	return nil
@@ -547,20 +615,30 @@ func (s *Server) saveWebhook(w http.ResponseWriter, r *http.Request, v *Viewer) 
 			if err != nil {
 				return err
 			}
-			id, err = res.LastInsertId()
+			if id, err = res.LastInsertId(); err != nil {
+				return err
+			}
+			_, err = tx.Exec(`INSERT INTO webhook_limits VALUES(?,?)`, id, h.OnLimit)
 			return err
 		}
 		if _, err := tx.Exec(`UPDATE webhooks SET name=?,kind=?,url=?,thresholds=?,on_reset=?,buckets=?,pools=?,active=?,failures=0,last_error='' WHERE id=?`,
 			h.Name, h.Kind, h.URL, text(h.Thresholds), h.OnReset, text(h.Buckets), text(h.Pools), h.Active, id); err != nil {
 			return err
 		}
-		_, err := tx.Exec(`DELETE FROM webhook_state WHERE webhook_id=?`, id)
-		return err
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO webhook_limits VALUES(?,?)`, id, h.OnLimit); err != nil {
+			return err
+		}
+		for _, table := range []string{"webhook_state", "limit_state"} {
+			if _, err := tx.Exec(`DELETE FROM `+table+` WHERE webhook_id=?`, id); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return err
 	}
-	s.hooks.evaluate(ctx)
+	s.hooks.evaluate(ctx, true)
 	return reply(w, map[string]int64{"id": id})
 }
 

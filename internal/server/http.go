@@ -154,6 +154,7 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("GET /api/me", s.view(s.me))
 	m.HandleFunc("GET /api/usage", s.view(s.usage))
 	m.HandleFunc("GET /api/pools", s.view(s.pools))
+	m.HandleFunc("GET /api/alerts", s.view(s.alerts))
 	m.HandleFunc("GET /api/devices", s.view(s.devices))
 	m.HandleFunc("GET /api/accounts", s.view(s.accountList))
 	m.HandleFunc("GET /api/webhooks", s.view(s.listWebhooks))

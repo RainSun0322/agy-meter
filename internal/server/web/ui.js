@@ -214,6 +214,11 @@ function field(f, read) {
     };
     return el('fieldset', data, el('legend', {}, f.label), el('div', { class: 'opts' }, boxes.map(([, n, box]) => el('label', { class: 'opt' }, box, n))));
   }
+  if (f.type === 'grid') { // numbers by row and column, or null
+    const boxes = f.rows.map(([r, name]) => [r, name, f.columns.map(([c, title]) => [c, el('input', { type: 'number', min: 0, max: 100, step: 'any', value: f.value(r, c) ?? '', 'aria-label': `${name} ${title}` })])]);
+    read[f.name] = () => Object.fromEntries(boxes.map(([r, , line]) => [r, Object.fromEntries(line.map(([c, box]) => [c, box.value === '' ? null : +box.value]))]));
+    return el('fieldset', data, el('legend', {}, f.label), table(boxes, [['', b => b[1]], ...f.columns.map(([, title, note], i) => [[title, note && sub(note)], b => b[2][i][1]])]));
+  }
   const input = f.type === 'select' ? select(f.options, f.value) : el('input', {
     type: f.type || 'text', value: f.value ?? '', placeholder: f.placeholder, required: f.required,
     step: f.type === 'number' && 'any', min: f.type === 'number' && 0, autocomplete: f.type === 'password' ? 'new-password' : 'off',

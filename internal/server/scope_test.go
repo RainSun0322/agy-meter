@@ -131,6 +131,14 @@ func newTown(t *testing.T) *town {
 		x.pool[s.account] = map[string]string{"ab": email("a1"), "be": "flat", "ce": email("c2"), "": email(s.account)}[s.pool]
 	}
 	w.admn.ok("PUT", "/api/admin/settings", `{"pro_base":{"gemini-weekly":100}}`, nil)
+	for _, p := range w.pools(w.admn, "").Pools { // everybody has a limit, and exceeds it
+		limits := map[int64]map[string]float64{}
+		for _, q := range p.People {
+			limits[q.User] = map[string]float64{"gemini-weekly": 0}
+		}
+		b, _ := json.Marshal(limits)
+		w.admn.ok("PUT", fmt.Sprintf("/api/admin/pools/%d", p.ID), `{"plan":"pro","limits":`+string(b)+`}`, nil)
+	}
 	return x
 }
 
@@ -492,6 +500,42 @@ func (o oracle) check(t *testing.T, b *browser, query, where string) {
 		}
 		if len(v.Pools) != len(expected) {
 			t.Fatalf("%s: %d pools, want %v: %s", where, len(v.Pools), expected, text)
+		}
+		// Of the limits he only knows his own, where he may see all that counts for it.
+		limits := map[string]int64{}
+		for _, s := range o.spots {
+			if pool := o.pool[s.account]; s.user == "bob" && expected[pool] != nil {
+				limits[pool] += s.tokens
+			}
+		}
+		for _, s := range o.spots {
+			if s.user == "bob" && !everyone.may(s, short["uq"]) {
+				delete(limits, o.pool[s.account])
+			}
+		}
+		names["bob"] = names["bob"] || len(limits) > 0
+		known := map[string]int64{}
+		for _, l := range v.Limits {
+			if l.Name != "bob" || !l.Over || l.Limit != 0 {
+				t.Fatalf("%s: limit %+v", where, l)
+			}
+			known[l.PoolName] = int64(l.Used*100*1e6/3 + .5)
+		}
+		for pool, tokens := range limits {
+			i := slices.IndexFunc(o.spots, func(s spot) bool { return s.account != "" && o.pool[s.account] == pool && s.user == "bob" })
+			name := everyone.poolName(o.spots[i].account)
+			for shown := range known {
+				if name == "额度池" && strings.HasPrefix(shown, "额度池 ") && known[shown] == tokens {
+					name = shown
+				}
+			}
+			if known[name] != tokens {
+				t.Fatalf("%s: limits %v, want %d for %s", where, known, tokens, name)
+			}
+			delete(known, name)
+		}
+		if len(known) > 0 {
+			t.Fatalf("%s: he is told the limits %v", where, known)
 		}
 		for _, p := range v.Pools {
 			g := p.gauge("gemini-weekly")
