@@ -54,6 +54,15 @@ func (u usage) empty() bool {
 	return u.input == 0 && u.output == 0 && u.cacheRead == 0 && u.cacheWrite == 0
 }
 
+// same reports whether two copies stand for one call.
+func (u usage) same(o usage) bool {
+	if u.id != "" && o.id != "" {
+		return u.id == o.id
+	}
+	u.id, o.id = "", ""
+	return u == o
+}
+
 // maxTokens is far above any real call; a larger number means the layout changed.
 const maxTokens = 1 << 32
 
@@ -191,11 +200,12 @@ func parseGeneration(b []byte) (generation, error) {
 // step is what is needed from steps.metadata.
 type step struct {
 	created time.Time
+	row     int64 // of gen_metadata, where the call is noted as well; -1 if unknown
 	usage   usage
 }
 
 func parseStep(b []byte) (step, error) {
-	var s step
+	s := step{row: -1}
 	var inner error
 	err := each(b, func(f protowire.Number, _ uint64, b []byte) {
 		switch f {
@@ -203,6 +213,15 @@ func parseStep(b []byte) (step, error) {
 			s.created = parseTime(b)
 		case 9:
 			s.usage, inner = parseUsage(b)
+		case 20:
+			s.row = 0 // which is left out
+			if each(b, func(f protowire.Number, v uint64, _ []byte) {
+				if f == 3 {
+					s.row = int64(v)
+				}
+			}) != nil {
+				s.row = -1
+			}
 		}
 	})
 	if err == nil {

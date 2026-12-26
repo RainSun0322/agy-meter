@@ -107,6 +107,64 @@ func TestIncrementalAndRewind(t *testing.T) {
 	}
 }
 
+// What agy 1.6.3 leaves behind when a call does not end well. A user has also found rows
+// without a usage, which only the step had.
+func TestCallsThatEndBadly(t *testing.T) {
+	d := agydbtest.Create(t, filepath.Join(t.TempDir(), "x.db"))
+	defer d.Close()
+	const model, label = "gemini-4-neon", "Gemini 4 Neon (High)"
+	at := func(min int) time.Time { return t0.Add(time.Duration(min) * time.Minute) }
+	nameless := u("", 700, 0, 10, 20)
+	d.Bare(at(0), model, label, u("only in the step", 100, 10, 1, 2)) // of the first row, whose number is left out
+	d.Turn(at(1), model, label, u("fine", 200, 20, 1, 2))
+	d.Cut(at(2), model, label, u("cut", 300, 30, 1, 2))
+	d.Turn(at(3), model, label, u("in the end", 400, 40, 1, 2), u("at first", 50, 5, 1, 2))
+	d.Bare(at(4), model, label, u("only in the step as well", 500, 50, 1, 2), u("only in the step as well", 500, 50, 1, 2))
+	d.Cut(at(5), model, label, nameless)
+	d.Bare(at(6), model, label, agydbtest.Usage{ID: "nothing is known about this one"})
+	d.Bare(at(6), model, label, agydbtest.Usage{ID: "only in the attempt"}, u("only in the attempt", 60, 6, 1, 2))
+	d.Refuse(label, nameless.Enum)
+	d.Compact(at(7), u("compaction", 600, 60, 1, 2))
+
+	r := NewReader()
+	read := func() string {
+		t.Helper()
+		calls, note, err := r.Read(d.Path)
+		if err != nil || note != "" {
+			t.Fatal(err, note)
+		}
+		var out []string
+		for _, c := range calls {
+			if strings.HasPrefix(c.ID, "x-") {
+				c.ID = "without an id"
+			}
+			if c.Model != model || c.Label != label {
+				t.Errorf("%s: %q, %q", c.ID, c.Model, c.Label)
+			}
+			out = append(out, fmt.Sprintf("%s/%d/%d/%d", c.ID, int(c.Time.Sub(t0).Minutes()), c.Input, c.Output))
+		}
+		sort.Strings(out)
+		return strings.Join(out, " ")
+	}
+	const compaction, again = "compaction/7/600/3", " only in the attempt/6/60/3" // the collector knows them by now
+	if got, want := read(), "at first/3/50/3 "+compaction+" cut/2/300/3 fine/1/200/3 in the end/3/400/3 only in the attempt/6/60/3 only in the step as well/4/500/3 only in the step/0/100/3 without an id/5/700/30"; got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+
+	// The step may also be written after the row.
+	d.Bare(at(8), model, label, agydbtest.Usage{})
+	if got := read(); got != compaction+again {
+		t.Error(got)
+	}
+	d.Note(at(8), u("late", 800, 80, 1, 2))
+	if got := read(); got != compaction+" late/8/800/3"+again {
+		t.Error(got)
+	}
+	if got := read(); got != compaction+again {
+		t.Error("decoded again:", got)
+	}
+}
+
 func TestFormatErrors(t *testing.T) {
 	dir := t.TempDir()
 	foreign := agydbtest.Create(t, filepath.Join(dir, "foreign.db"))

@@ -35,6 +35,7 @@ import (
 type model struct {
 	sync.Mutex
 	calls, input, cached, output int64
+	breaks                       bool // off the next answer after it has begun
 }
 
 func (m *model) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -50,10 +51,18 @@ func (m *model) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	m.input += prompt - cached
 	m.cached += cached
 	m.output += answer + thoughts
+	end, breaks := `"finishReason":"STOP",`, m.breaks
+	if m.breaks = false; breaks {
+		end = ""
+	}
 	m.Unlock()
 	w.Header().Set("Content-Type", "text/event-stream")
-	fmt.Fprintf(w, `data: {"candidates":[{"content":{"role":"model","parts":[{"text":"answer %d"}]},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":%d,"cachedContentTokenCount":%d,"candidatesTokenCount":%d,"thoughtsTokenCount":%d,"totalTokenCount":%d},"modelVersion":"gemini-4-neon","responseId":"e2e-%d-%d"}`+"\r\n\r\n",
-		n, prompt, cached, answer, thoughts, prompt+answer+thoughts, os.Getpid(), n)
+	fmt.Fprintf(w, `data: {"candidates":[{"content":{"role":"model","parts":[{"text":"answer %d"}]},%s"index":0}],"usageMetadata":{"promptTokenCount":%d,"cachedContentTokenCount":%d,"candidatesTokenCount":%d,"thoughtsTokenCount":%d,"totalTokenCount":%d},"modelVersion":"gemini-4-neon","responseId":"e2e-%d-%d"}`+"\r\n\r\n",
+		n, end, prompt, cached, answer, thoughts, prompt+answer+thoughts, os.Getpid(), n)
+	if breaks {
+		w.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler)
+	}
 }
 
 func freePort(t *testing.T) string {
@@ -225,6 +234,11 @@ func TestRealAgy(t *testing.T) {
 	ask("'one more'")
 	ask("'and again' --continue")
 	matches("live")
+	m.Lock()
+	m.breaks = true
+	m.Unlock()
+	ask("'the connection is lost once'") // agy tries again on its own, and both have cost something
+	matches("after a broken answer")
 
 	pid := func() int {
 		b, _ := os.ReadFile(filepath.Join(home, ".agy-meter", "state.json"))

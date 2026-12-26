@@ -164,6 +164,7 @@ func checkSchema(tx *sql.Tx) error {
 
 func (r *Reader) decode(tx *sql.Tx, prev, next *fileState) ([]Call, string, error) {
 	created := map[int64]time.Time{}
+	noted := map[int64]step{} // by the row of the same call
 	var compactions []step
 	rows, err := tx.Query(`SELECT idx, step_type, metadata FROM steps`)
 	if err != nil {
@@ -182,8 +183,12 @@ func (r *Reader) decode(tx *sql.Tx, prev, next *fileState) ([]Call, string, erro
 			return nil, "", fmt.Errorf("%w: step %d: %v", ErrFormat, idx, err)
 		}
 		created[idx] = s.created
-		if typ == compactionStep && !s.usage.empty() {
+		switch {
+		case s.usage.empty():
+		case typ == compactionStep:
 			compactions = append(compactions, s)
+		default:
+			noted[s.row] = s
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -248,26 +253,33 @@ func (r *Reader) decode(tx *sql.Tx, prev, next *fileState) ([]Call, string, erro
 		if err != nil {
 			return nil, "", fmt.Errorf("%w: generation %d: %v", ErrFormat, idx, err)
 		}
-		if g.usage.enum != 0 && (g.model != "" || g.label != "") {
-			next.names[g.usage.enum] = [2]string{g.model, g.label}
-		}
 		at := g.created
+		if g.usage.empty() { // rarely, only the step has it, and that may come later
+			if s, ok := noted[idx]; ok {
+				g.usage, at = s.usage, s.created
+			} else {
+				delete(next.sizes, idx)
+			}
+		}
+		// A call that failed before there was any answer has the name of the model, but not its id.
+		if e := g.usage.enum; e != 0 && (g.model != "" || g.label != "" && next.names[e][0] == "") {
+			next.names[e] = [2]string{g.model, g.label}
+		}
 		for _, s := range g.steps {
 			if t := created[s]; !t.IsZero() {
 				at = t
 				break
 			}
 		}
-		// The usage message appears again in the retry list and in the step; only
-		// the copy in the chat model is counted, plus attempts that failed.
+		// The usage message appears again in the step and in the list of attempts, also when the
+		// answer broke off. Only one copy is counted, plus attempts of their own that failed.
 		if !g.usage.empty() {
 			add(g.usage, identify(g.usage, g.exec, idx, 0), g.model, g.label, at)
 		}
 		for i, u := range g.retries {
-			if u.id != "" && u.id == g.usage.id {
-				u.id = ""
+			if g.usage.empty() || !u.same(g.usage) {
+				add(u, identify(u, g.exec, idx, i+1), g.model, g.label, at)
 			}
-			add(u, identify(u, g.exec, idx, i+1), g.model, g.label, at)
 		}
 	}
 	for _, s := range compactions {

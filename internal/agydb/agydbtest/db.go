@@ -91,16 +91,76 @@ func stamp(t time.Time) []byte {
 // Turn appends a user step, a model step and the generation row they share.
 func (d *DB) Turn(at time.Time, model, label string, u Usage, failed ...Usage) {
 	d.t.Helper()
+	var tries []byte
+	for _, f := range failed {
+		tries = append(tries, attempt(f, "Error 503")...)
+	}
+	d.turn(at, model, label, u, u, append(tries, attempt(u, "")...)) // the successful one is listed too
+}
+
+// Cut appends a turn that was cancelled, or lost the connection, after the answer had begun.
+func (d *DB) Cut(at time.Time, model, label string, u Usage) {
+	d.t.Helper()
+	d.turn(at, model, label, u, u, attempt(u, "context canceled"))
+}
+
+// Bare appends a turn whose usage is only noted in the step, or nowhere if there is none.
+func (d *DB) Bare(at time.Time, model, label string, u Usage, failed ...Usage) {
+	d.t.Helper()
+	var tries []byte
+	for _, f := range failed {
+		tries = append(tries, attempt(f, "context canceled")...)
+	}
+	d.turn(at, model, label, Usage{ID: u.ID}, u, tries)
+}
+
+// Note writes a usage into the last step, which belongs to the last row.
+func (d *DB) Note(at time.Time, u Usage) {
+	d.t.Helper()
+	d.Exec("UPDATE steps SET metadata=? WHERE idx=?", meta(at, u, d.step-1, d.gen-1), d.step-1)
+}
+
+// Refuse appends what is left of a call that failed before there was any answer.
+func (d *DB) Refuse(label string, enum uint64) {
+	d.t.Helper()
+	u := Usage{Enum: enum}
+	chat := msg(append(msg(nil, 4, u.encode()), attempt(u, "Error 400")...), 21, []byte(label))
+	d.Exec("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)", d.gen, msg(nil, 1, chat))
+	d.gen++
+}
+
+func attempt(u Usage, failure string) []byte {
+	b := msg(nil, 2, u.encode())
+	if failure != "" {
+		b = msg(b, 3, []byte(failure))
+	}
+	return msg(nil, 17, b)
+}
+
+// meta is what a step says about itself: when, how much, and in which row that is noted too.
+func meta(at time.Time, u Usage, step, gen int) []byte {
+	b := msg(nil, 1, stamp(at))
+	if u != (Usage{}) {
+		b = msg(b, 9, u.encode())
+	}
+	from := num(msg(nil, 1, []byte("trajectory")), 2, uint64(step))
+	if gen > 0 {
+		from = num(from, 3, uint64(gen))
+	}
+	return msg(b, 20, from)
+}
+
+func (d *DB) turn(at time.Time, model, label string, inRow, inStep Usage, tries []byte) {
+	d.t.Helper()
 	d.Exec("INSERT INTO steps VALUES (?, 14, 3, ?, NULL)", d.step, msg(nil, 1, stamp(at)))
 	d.step++
-	d.Exec("INSERT INTO steps VALUES (?, 15, 3, ?, NULL)", d.step, msg(msg(nil, 1, stamp(at)), 9, u.encode()))
+	d.Exec("INSERT INTO steps VALUES (?, 15, 3, ?, NULL)", d.step, meta(at, inStep, d.step, d.gen))
 	chat := msg(nil, 1, []byte("SECRET system prompt"))
 	chat = msg(chat, 2, msg(nil, 3, []byte("SECRET conversation text")))
-	chat = msg(chat, 4, u.encode())
-	for _, f := range failed {
-		chat = msg(chat, 17, msg(msg(nil, 2, f.encode()), 3, []byte("Error 503")))
+	if inRow != (Usage{}) {
+		chat = msg(chat, 4, inRow.encode())
 	}
-	chat = msg(chat, 17, msg(nil, 2, u.encode())) // the successful attempt is listed too
+	chat = append(chat, tries...)
 	chat = msg(chat, 19, []byte(model))
 	chat = msg(chat, 21, []byte(label))
 	row := msg(nil, 2, protowire.AppendVarint(nil, uint64(d.step)))
@@ -114,7 +174,7 @@ func (d *DB) Turn(at time.Time, model, label string, u Usage, failed ...Usage) {
 // Compact appends the step written by /compact, which has no generation row.
 func (d *DB) Compact(at time.Time, u Usage) {
 	d.t.Helper()
-	d.Exec("INSERT INTO steps VALUES (?, 23, 3, ?, NULL)", d.step, msg(msg(nil, 1, stamp(at)), 9, u.encode()))
+	d.Exec("INSERT INTO steps VALUES (?, 23, 3, ?, NULL)", d.step, meta(at, u, d.step, d.gen)) // that row is yet to come
 	d.step++
 }
 
