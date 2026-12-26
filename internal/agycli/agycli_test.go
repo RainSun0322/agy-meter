@@ -89,15 +89,18 @@ func TestFailures(t *testing.T) {
 		"error: usage is not available\n":                                                                      "agy login：usage is not available",
 		"flag provided but not defined: -x\nUsage:\n":                                                          "agy login：flag provided but not defined: -x Usage:",
 		"": "agy login：exit status 1",
-		"Error: modelProvider is set to \"gemini\" in settings.json, but ...\n": ErrAPIKey.Error(),
-		"Error: " + strings.Repeat("很", 2000):                                   "agy login：" + strings.Repeat("很", 993) + "…",
+		"\r\ntracer: Operation not permitted, ask me@example.com\r\nsecond line\r\n": "agy login：exit status 1（tracer: Operation not permitted, ask ***）",
+		"Error: modelProvider is set to \"gemini\" in settings.json, but ...\n":      ErrAPIKey.Error(),
+		"Error: " + strings.Repeat("很", 2000):                                        "agy login：" + strings.Repeat("很", 993) + "…",
 	} {
 		if err := (CLI{}).failed(t.Context(), "login", errout, status); err.Error() != want {
 			t.Errorf("%.80q -> %q", errout, err)
 		}
 	}
-	if err := (CLI{}).failed(t.Context(), "login", "Error: something\n", errSlow); err.Error() != "agy login："+errSlow.Error() {
-		t.Error(err)
+	for _, errout := range []string{"Error: something\n", "waiting\n"} {
+		if err := (CLI{}).failed(t.Context(), "login", errout, errSlow); err.Error() != "agy login："+errSlow.Error() {
+			t.Error(err)
+		}
 	}
 }
 

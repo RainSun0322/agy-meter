@@ -84,8 +84,12 @@ func (c CLI) failed(ctx context.Context, command, errout string, err error) erro
 		return ErrAPIKey
 	}
 	at := complaint.FindStringIndex(errout)
-	if at == nil || errors.Is(err, errSlow) {
+	first, _, _ := strings.Cut(strings.TrimSpace(errout), "\n")
+	switch {
+	case errors.Is(err, errSlow) || at == nil && first == "":
 		return fmt.Errorf("agy %s：%w", command, err)
+	case at == nil: // perhaps agy is a script here, and something else in it has failed
+		return fmt.Errorf("agy %s：%w（%s）", command, err, presentable(first))
 	}
 	why := presentable(errout[at[0]:])
 	why = strings.TrimPrefix(strings.TrimPrefix(why, "Error: "), "error: ")

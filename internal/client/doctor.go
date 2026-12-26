@@ -57,8 +57,11 @@ func Doctor(ctx context.Context, w io.Writer) error {
 		}
 		for _, path := range p.paths {
 			version, foreign := agycli.CLI{Path: path}.Identify(ctx)
-			if foreign {
+			switch {
+			case foreign:
 				version = "不是命令行版"
+			case version == "":
+				version = "没有回答"
 			}
 			fmt.Fprintf(w, "agy（%s）：%s，%s\n", p.name, version, short(path))
 		}
@@ -107,21 +110,21 @@ func Doctor(ctx context.Context, w io.Writer) error {
 			fmt.Fprintf(w, "\n  账号：未登录%s%s\n", reason.Reason, took())
 			continue
 		case err != nil:
-			fmt.Fprintf(w, "\n  账号：识别不出，%v%s\n", err, took())
+			fmt.Fprintf(w, "\n  账号：识别不出，%s%s\n", anonymous(err.Error()), took())
 			continue
 		}
 		fmt.Fprintf(w, "\n  账号：%s%s\n", MaskEmail(email), took())
 		began = time.Now()
 		rs, err := h.usage(ctx)
 		if err != nil {
-			fmt.Fprintf(w, "  额度：读取失败，%v%s\n", err, took())
+			fmt.Fprintf(w, "  额度：读取失败，%s%s\n", anonymous(err.Error()), took())
 			continue
 		}
 		fmt.Fprintf(w, "  额度：%d 个窗口%s\n", len(rs), took())
 	}
 
 	if b, err := os.ReadFile(file("client.log")); err == nil {
-		lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+		lines := strings.Split(strings.TrimSpace(anonymous(string(b))), "\n")
 		fmt.Fprintf(w, "\n最近的日志\n  %s\n", strings.Join(lines[max(0, len(lines)-8):], "\n  "))
 	}
 	return nil

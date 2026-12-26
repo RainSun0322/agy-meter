@@ -381,7 +381,8 @@ func TestMain(m *testing.M) {
 // the program called "old..." behaves like agy 1.5.24, and so does the one of T3 Code if
 // there is a file called "old-t3", or one in the directory that "older" names. With "offline"
 // Google cannot be reached, and with "nameless" the address is not known, until the sign-in is
-// renewed because it has "expired". The directory in "launcher" has something else.
+// renewed because it has "expired". The directory in "launcher" has something else. With
+// "script" it is one that fails before it gets to agy.
 func standIn(dir string, args []string) {
 	who := "own"
 	old := strings.HasPrefix(filepath.Base(os.Args[0]), "old") || exists(filepath.Join(dir, "old-t3")) && strings.Contains(os.Args[0], "antigravity-acp")
@@ -395,6 +396,11 @@ func standIn(dir string, args []string) {
 		}
 		os.Stdout.WriteString("1.11.2\n9d7a1c1c3a\nx64\n")
 		return
+	}
+	if exists(filepath.Join(dir, "script")) {
+		home, _ := os.UserHomeDir()
+		os.Stderr.WriteString("tracer: " + filepath.Join(home, "agy") + ": Operation not permitted\nmore\n")
+		os.Exit(1)
 	}
 	old = old || in("older")
 	for len(args) > 0 && strings.HasPrefix(args[0], "-") {

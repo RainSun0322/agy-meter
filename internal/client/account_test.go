@@ -442,6 +442,29 @@ func TestSeveralPrograms(t *testing.T) {
 	}
 }
 
+// Where agy is a script that fails, its own words say why. They do not tell whose directory it is.
+func TestBrokenScript(t *testing.T) {
+	c := newClockwork(t, api.Pace{})
+	c.set("script", true)
+	c.chat(2 * time.Minute)
+	why := "agy login：exit status 1（tracer: " + filepath.Join("~", "agy") + ": Operation not permitted）"
+	if got := c.told(); got != "无法识别终端里登录的账号："+why {
+		t.Errorf("told %q", got)
+	}
+	c.cfg.Save()
+	home, _ := os.UserHomeDir()
+	WriteFile(file("client.log"), []byte("open "+filepath.Join(home, "x")+": denied\n"), 0o600)
+	var out strings.Builder
+	if err := Doctor(t.Context(), &out); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"agy（命令行）：没有回答，", "账号：识别不出，" + why, "open " + filepath.Join("~", "x") + ": denied"} {
+		if s := out.String(); !strings.Contains(s, want) || strings.Contains(s, home) {
+			t.Errorf("no %q, or %s, in\n%s", want, home, s)
+		}
+	}
+}
+
 // With an API key there is no account, whether the background process knows the key or not.
 func TestAPIKeyIsNoProblem(t *testing.T) {
 	c := newClockwork(t, api.Pace{})
