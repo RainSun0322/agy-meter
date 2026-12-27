@@ -68,7 +68,7 @@ func (s *Server) spending(w http.ResponseWriter, r *http.Request, v *Viewer) err
 		}
 	}
 	y, m, d := now.Date()
-	out, err := s.spentIn(ctx, g, want, time.Date(y, m, d-6, 0, 0, 0, 0, now.Location()), time.Date(y, m, d+1, 0, 0, 0, 0, now.Location()), nil)
+	out, err := s.spentIn(ctx, g, want, dayStart(y, m, d-6, now.Location()), dayStart(y, m, d+1, now.Location()), nil)
 	if err != nil {
 		return err
 	}

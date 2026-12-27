@@ -162,12 +162,10 @@ func barKey(from, to time.Time, unit string) (expr string, bar func(key int64) s
 	if unit != byDay { // no offset is finer than a quarter
 		return `t/900`, func(k int64) string { return time.Unix(k*900, 0).In(loc).Format(unit) }
 	}
-	_, off := from.Zone()
-	for t := from; !t.After(to); t = t.AddDate(0, 0, 1) {
-		if _, o := t.Zone(); o != off {
-			return `t/1800`, func(k int64) string { return time.Unix(k*1800, 0).In(loc).Format(time.DateOnly) }
-		}
+	if _, end := from.ZoneBounds(); !end.IsZero() && end.Before(to) { // the clocks change in between
+		return `t/1800`, func(k int64) string { return time.Unix(k*1800, 0).In(loc).Format(time.DateOnly) }
 	}
+	_, off := from.Zone()
 	return fmt.Sprintf(`(t+%d)/86400`, off), func(k int64) string { return time.Unix(k*86400, 0).UTC().Format(time.DateOnly) }
 }
 
@@ -178,6 +176,22 @@ const (
 	byHour    = "2006-01-02 15 -0700"
 	byQuarter = "2006-01-02 15:04 -0700"
 )
+
+// dayStart is when a day begins. Where the clocks go forward at midnight, that is an hour later, and
+// time.Date may return a time of the day before.
+func dayStart(y int, m time.Month, d int, loc *time.Location) time.Time {
+	t := time.Date(y, m, d, 0, 0, 0, 0, loc)
+	if t.Day() != time.Date(y, m, d, 12, 0, 0, 0, loc).Day() {
+		_, t = t.ZoneBounds()
+	}
+	return t
+}
+
+// nextDay is when the day after a time begins.
+func nextDay(t time.Time) time.Time {
+	y, m, d := t.Date()
+	return dayStart(y, m, d+1, t.Location())
+}
 
 func (s *Server) location(ctx context.Context) *time.Location {
 	var name string
@@ -313,7 +327,7 @@ func calendar(from, to, now time.Time, unit string) (rows []*timeRow, add func(b
 		index[t.Format(unit)] = row
 		switch unit {
 		case byDay:
-			t = t.AddDate(0, 0, 1)
+			t = nextDay(t)
 		case byHour:
 			row.Hour, row.Later = t.Format("15:00"), t.After(now)
 			t = t.Add(time.Hour)
@@ -517,8 +531,8 @@ func (at *times) fit(used map[*cycle]bool, now time.Time) {
 		return
 	}
 	y, m, d := at.from.Date()
-	at.chart = time.Date(y, m, d, 0, 0, 0, 0, loc)
-	if tomorrow := at.chart.AddDate(0, 0, 1); now.Before(tomorrow) {
+	at.chart = dayStart(y, m, d, loc)
+	if tomorrow := nextDay(at.chart); now.Before(tomorrow) {
 		at.unit, at.to = byHour, tomorrow
 	}
 }
@@ -529,7 +543,7 @@ func (at *times) fit(used map[*cycle]bool, now time.Time) {
 func (s *Server) period(r *http.Request, v *Viewer, g *sight, now time.Time) (at times, err error) {
 	loc := now.Location()
 	y, m, d := now.Date()
-	midnight := func(day int) time.Time { return time.Date(y, m, day, 0, 0, 0, 0, loc) }
+	midnight := func(day int) time.Time { return dayStart(y, m, day, loc) }
 	at.want, at.unit = rights{Usage: true}, byDay
 	if window := r.FormValue("cycle"); window != "" {
 		at.back, err = strconv.Atoi(cmp.Or(r.FormValue("back"), "0"))
@@ -557,14 +571,14 @@ func (s *Server) period(r *http.Request, v *Viewer, g *sight, now time.Time) (at
 		return at, nil
 	}
 	if a, b := r.FormValue("from"), r.FormValue("to"); a != "" || b != "" {
-		at.from, err = time.ParseInLocation(time.DateOnly, a, loc)
-		if err == nil {
-			at.to, err = time.ParseInLocation(time.DateOnly, b, loc)
-		}
-		if err != nil || at.to.Before(at.from) || at.to.Sub(at.from) > maxDays*24*time.Hour {
+		first, err := time.Parse(time.DateOnly, a)
+		last, wrong := time.Parse(time.DateOnly, b)
+		if err != nil || wrong != nil || last.Before(first) || last.Sub(first) > maxDays*24*time.Hour {
 			return at, bad("日期范围无效")
 		}
-		at.to, at.chart = at.to.AddDate(0, 0, 1), at.from
+		at.from = dayStart(first.Year(), first.Month(), first.Day(), loc)
+		at.to = dayStart(last.Year(), last.Month(), last.Day()+1, loc)
+		at.chart = at.from
 	} else {
 		days, _ := strconv.Atoi(r.FormValue("days"))
 		if days < 1 || days > maxDays {
@@ -575,7 +589,7 @@ func (s *Server) period(r *http.Request, v *Viewer, g *sight, now time.Time) (at
 			at.chart = at.from
 		}
 	}
-	if at.from.AddDate(0, 0, 1).Equal(at.to) {
+	if nextDay(at.from).Equal(at.to) {
 		at.unit = byHour
 	}
 	return at, nil

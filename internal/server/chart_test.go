@@ -239,3 +239,68 @@ func TestHoursOfADay(t *testing.T) {
 		t.Error(s)
 	}
 }
+
+// Where the clocks go forward at midnight, a day begins at one.
+func TestDaysWithoutMidnight(t *testing.T) {
+	for _, x := range []struct {
+		zone, day string
+		hours     int
+	}{
+		{"America/Santiago", "2026-09-06", 23}, {"America/Havana", "2026-03-08", 23}, {"Asia/Beirut", "2026-03-29", 23}, {"Africa/Cairo", "2026-04-24", 23},
+		{"America/Santiago", "2026-04-05", 24}, {"Atlantic/Azores", "2026-10-25", 25}, // the hour before midnight comes twice, or the one after it
+		{"Europe/Berlin", "2026-10-25", 25}, {"Asia/Shanghai", "2026-09-06", 24},
+	} {
+		w := newWorld(t)
+		w.admn.ok("PUT", "/api/admin/settings", `{"timezone":"`+x.zone+`"}`, nil)
+		loc, _ := time.LoadLocation(x.zone)
+		noon, _ := time.ParseInLocation(time.DateTime, x.day+" 12:00:00", loc)
+		date := func(days int) string { return noon.AddDate(0, 0, days).Format(time.DateOnly) }
+		pc := w.device(0, "pc")
+		for _, last := range []int{0, 2} { // that day until almost midnight, and two days later
+			now := noon.AddDate(0, 0, last)
+			if last == 0 {
+				now = noon.Add(11*time.Hour + 30*time.Minute)
+			}
+			w.now = now
+			var calls []api.Call
+			for at := noon.AddDate(0, 0, -3); at.Before(now); at = at.Add(20 * time.Minute) {
+				c := w.call(len(calls)+1, "main", "gemini-4-neon", 1e6, 0)
+				c.TS = at.Unix()
+				calls = append(calls, c)
+			}
+			// check looks at the days from one to another, and at what was used in them since some time.
+			check := func(query string, from, to int, since time.Time) {
+				t.Helper()
+				want, got := map[string]int64{}, map[string]int64{}
+				for _, c := range calls {
+					if at := time.Unix(c.TS, 0).In(loc); !at.Before(since) && at.Format(time.DateOnly) >= date(from) && at.Format(time.DateOnly) <= date(to) {
+						want[at.Format(time.DateOnly)]++
+					}
+				}
+				u, days := w.cycle(w.admn, query), map[string]bool{}
+				for _, d := range u.Daily {
+					days[d.Day] = true
+					if n := d.Tokens["gemini-4-neon"]; n > 0 {
+						got[d.Day] += n / 1e6
+					}
+				}
+				if !maps.Equal(got, want) || len(days) != to-from+1 || u.From != date(from) || u.To != date(to) {
+					t.Errorf("%s at %s, %s: %s to %s, %d days with %v, want %v", x.zone, now.Format("01-02 15:04"), query, u.From, u.To, len(days), got, want)
+				}
+				if from == to && len(u.Daily) != x.hours {
+					t.Errorf("%s at %s, %s: %d hours, want %d", x.zone, now.Format("01-02 15:04"), query, len(u.Daily), x.hours)
+				}
+			}
+			for i, day := range []int{-2, 0} { // when the week began
+				began := noon.AddDate(0, 0, day).Add(-3 * time.Hour)
+				pc.send(api.Report{Accounts: []api.Account{acct("main", true)}, Usage: calls, Quota: []api.Reading{
+					{Acct: key("main"), Bucket: "gemini-weekly", Window: "weekly", Remaining: .5, ResetAt: began.Add(week * time.Second).Unix(), At: now.Unix() - 1 + int64(i)}}})
+				check("cycle=weekly", day, last, began)
+			}
+			check("from="+date(0)+"&to="+date(last), 0, last, time.Time{})
+			check("from="+date(-1)+"&to="+date(0), -1, 0, time.Time{})
+			check("from="+date(-2)+"&to="+date(-1), -2, -1, time.Time{})
+			check(fmt.Sprintf("days=%d", last+7), -6, last, time.Time{})
+		}
+	}
+}
