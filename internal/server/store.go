@@ -215,6 +215,10 @@ func (s *Server) migrate() error {
 		AND NOT EXISTS(SELECT 1 FROM weeks w WHERE w.account_id=q.account_id AND w.bucket=q.bucket AND abs(w.reset_at-q.reset_at)<=120)`, weekly); err != nil {
 		return err
 	}
+	// They also move accounts between pools without their limits.
+	if err := s.tx(context.Background(), removeEmptyPools); err != nil {
+		return err
+	}
 	_, err := s.db.Exec(`INSERT INTO groups(name) SELECT '我的设备' WHERE NOT EXISTS (SELECT 1 FROM groups)`)
 	return err
 }

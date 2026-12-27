@@ -242,6 +242,21 @@ func TestLimitsFollowThePools(t *testing.T) {
 	}
 }
 
+// Up to 0.2.5 accounts moved without their limits.
+func TestLimitsAfterAnOlderVersion(t *testing.T) {
+	h := newHome(t)
+	solo := h.pool("solo")
+	h.limit(h.family, fmt.Sprintf(`{"%d":{"gemini-weekly":40},"1":{"gemini-weekly":50}}`, h.id))
+	h.limit(solo, fmt.Sprintf(`{"%d":{"gemini-weekly":60}}`, h.id))
+	h.s.db.Exec(`UPDATE accounts SET pool_id=? WHERE email LIKE 'kid%'`, solo)
+	if err := h.s.migrate(); err != nil { // as at every start
+		t.Fatal(err)
+	}
+	if got := told(h.pools(h.admn, "").Limits); got != "family/boss/gemini 0/50 solo/bob/gemini 0/60" {
+		t.Error(got)
+	}
+}
+
 // Whoever may not see their usage and quota is not told how much of it they used.
 func TestWhoKnowsLimits(t *testing.T) {
 	h := newHome(t)
