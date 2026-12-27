@@ -402,13 +402,18 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request, v *Viewer) error 
 	if err != nil {
 		return err
 	}
-	at, err := s.period(r, v, g, now.In(loc))
+	at, err := period(r, v, now.In(loc))
 	if err != nil {
 		return err
 	}
 	filters, err := s.filters(ctx, g, dims, at.want, r.Form)
 	if err != nil {
 		return err
+	}
+	if at.cycles {
+		if err := s.locate(ctx, g, &at, filters, now.In(loc)); err != nil {
+			return err
+		}
 	}
 	axes := map[string]*axis{}
 	for _, d := range []string{by, stack, "model", "account"} {
@@ -417,15 +422,16 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request, v *Viewer) error 
 		}
 	}
 	split, sums, partOf := axes[by], newTally(axes[by], axes[stack], axes["model"]), g.parts(by, at.want)
+	other := func(c cell) bool { return at.family != "" && at.family != family(c.model) }
 	outside := map[string]bool{} // whose usage belongs to no cycle that is known
 	count := func(c cell) {
 		if at.cycles && c.cycle == nil {
-			if filters.wanted(c) {
+			if !other(c) && filters.wanted(c) {
 				outside[axes["account"].name(axes["account"].key(c))] = true
 			}
 			return
 		}
-		if !filters.pass(c) {
+		if !filters.pass(c) || other(c) {
 			return
 		}
 		row, part := sums.add(c), partOf(c)
@@ -444,7 +450,7 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request, v *Viewer) error 
 		open[k] = nil
 	}
 	draw := func(c cell) {
-		if at.cycles && c.cycle == nil || !filters.pass(c) {
+		if at.cycles && c.cycle == nil || !filters.pass(c) || other(c) {
 			return
 		}
 		bar, part := barOf(c.key), place(sums.series, sums.divide, c)
@@ -503,12 +509,8 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request, v *Viewer) error 
 		"daily": daily, "choices": filters.choices(), "timezone": loc.String(),
 		"models": names}) // pages of 0.2.3 that are still open need these to draw, and only then load the new files
 	if at.cycles {
-		out["cycles"], out["outside"] = inOrder(sums.cycles, loc), inside(outside)
-		if at.back > 0 {
-			if out["older"], err = s.older(ctx, g, at, sums.cycles); err != nil {
-				return err
-			}
-		}
+		maps.Copy(out, map[string]any{"cycles": inOrder(sums.cycles, loc), "outside": inside(outside), "back": at.back, "older": at.older, "newer": at.newer,
+			"family": at.family, "families": at.families})
 	}
 	return reply(w, out)
 }
@@ -520,10 +522,16 @@ type times struct {
 	from, to time.Time
 	chart    time.Time // where the charts begin
 	unit     string    // what their bars stand for
-	cycles   bool      // only what was used in one of these counts
-	within   cycles
-	back     int    // how many cycles they are before the running ones
-	want     rights // that it takes
+	want     rights    // that it takes
+
+	// Only what was used in one of these cycles counts, if that was asked for.
+	cycles       bool
+	within       cycles
+	window       string   // how long they are
+	back         int      // how many of them ago, or 0 for the running ones
+	older, newer int      // the same for those next to them, or 0 if there are none
+	family       string   // of the models, or empty for all
+	families     []string // in which there is something
 }
 
 // hourly is how long a chart with a bar for each hour can be.
@@ -561,7 +569,7 @@ func (at *times) fit(used map[*cycle]bool, now time.Time) {
 // period reads what to sum up: the last few days, from one hour to another, or the quota windows of
 // one length, which are running or were so many before those. The chart starts earlier when there are
 // only a few days, because so few columns say little. A day or little more is shown by the hour.
-func (s *Server) period(r *http.Request, v *Viewer, g *sight, now time.Time) (at times, err error) {
+func period(r *http.Request, v *Viewer, now time.Time) (at times, err error) {
 	loc := now.Location()
 	y, m, d := now.Date()
 	midnight := func(day int) time.Time { return dayStart(y, m, day, loc) }
@@ -571,24 +579,13 @@ func (s *Server) period(r *http.Request, v *Viewer, g *sight, now time.Time) (at
 		if window != "5h" && window != "weekly" || err != nil || at.back < 0 || at.back > maxDays/7 || at.back > 0 && window != "weekly" {
 			return at, bad("未知的周期")
 		}
-		at.cycles, at.want.Quota = true, true // when a window began tells something about the quota
+		at.cycles, at.window, at.family, at.want.Quota = true, window, r.FormValue("family"), true // when a window began tells something about the quota
 		if !v.may(at.want) {
 			return at, errForbidden
 		}
 		if window == "5h" {
 			at.unit = byQuarter
 		}
-		if at.within, err = s.cyclesOf(r.Context(), g, window, at.back); err != nil {
-			return at, err
-		}
-		length := int64(windowLength(window) / time.Second)
-		first, last := now.Unix()-int64(at.back+1)*length-slot, now.Unix()-int64(at.back)*length+slot // a window can begin within a slot
-		for _, x := range at.within {
-			if at.back > 0 && x != nil && !x.lost {
-				first, last = min(first, x.start()), max(last, x.end())
-			}
-		}
-		at.from, at.to = time.Unix(first, 0).In(loc), time.Unix(last, 0).In(loc)
 		return at, nil
 	}
 	if a, b := r.FormValue("from"), r.FormValue("to"); a != "" || b != "" {

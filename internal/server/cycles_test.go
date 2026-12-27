@@ -21,6 +21,11 @@ type cyclePage struct {
 	Cycles        []cycle
 	Outside       []string
 	Hours         [2]int
+
+	Back, Older, Newer int
+	Family             string
+	Families           []string
+	Choices            map[string][]option
 }
 
 func (w *world) cycle(b *browser, query string) (u cyclePage) {
@@ -408,8 +413,9 @@ func TestWeekAgo(t *testing.T) {
 		{"never a reading", 0, nil, at(90, 99), []string{"?", "?"}},
 		{"never used", 99, nil, nil, []string{"none"}},
 	} {
+		weeks := weeksBefore(int64(x.from*86400), 100*86400, 0, x.known, x.used)
 		for i, want := range x.want {
-			c, known := weekAgo(i+1, int64(x.from*86400), 100*86400, x.known, x.used)
+			c, known := weeks.at(i + 1)
 			got := "?"
 			if known && c == nil {
 				got = "none"
@@ -495,7 +501,7 @@ func TestEarlierWeeks(t *testing.T) {
 		w.s.db.Exec(`UPDATE accounts SET pool_id=(SELECT pool_id FROM accounts WHERE email LIKE 'a2%') WHERE email LIKE 'a3%'; UPDATE pools SET name='a2***@gmail.com' WHERE id=(SELECT pool_id FROM accounts WHERE email LIKE 'a2%')`)
 
 		// What each number of weeks should show, if all are known.
-		want, sums, last := map[int]map[string]int64{}, map[string]int64{}, 0
+		want, sums, left := map[int]map[string]int64{}, map[string]int64{}, map[int]bool{}
 		times := map[int][]string{}
 		loc := time.FixedZone("", 8*3600)
 		for _, weeks := range all {
@@ -516,11 +522,15 @@ func TestEarlierWeeks(t *testing.T) {
 				if ago == 0 {
 					times[ago][len(times[ago])-1] = fmt.Sprintf("%s %s %s %s", x.pool, x.family, time.Unix(x.from, 0).In(loc).Format("1/2 15:04"), time.Unix(x.to, 0).In(loc).Format("1/2 15:04"))
 				}
-				next, last = x.from, max(last, ago)
+				next, left[ago] = x.from, true
 			}
 		}
-		for ago := 0; ago <= last+2; ago++ {
+		for ago, before := 0, 0; ; {
 			u := w.cycle(w.admn, fmt.Sprintf("cycle=weekly&by=account&back=%d", ago))
+			if u.Back != ago || u.Newer != before {
+				t.Errorf("seed %d, %d weeks ago: %d with %d and %d next to it", seed, ago, u.Back, u.Older, u.Newer)
+			}
+			delete(left, ago)
 			got, drawn, told := map[string]int64{}, int64(0), []string{}
 			for _, x := range u.Rows {
 				got[x.Name] = x.Input
@@ -545,11 +555,196 @@ func TestEarlierWeeks(t *testing.T) {
 			if readings && (fmt.Sprint(got) != fmt.Sprint(want[ago]) || !slices.Equal(told, times[ago])) {
 				t.Errorf("seed %d, %d weeks ago: %v in %v\nwant %v in %v", seed, ago, got, told, want[ago], times[ago])
 			}
-		}
-		for name, left := range sums { // each call belongs to one week
-			if left != 0 {
-				t.Errorf("seed %d: %d tokens of %s are missing", seed, left, name)
+			if before = ago; ago == 0 {
+				if ago = w.cycle(w.admn, "cycle=weekly&back=1").Back; ago == 0 {
+					t.Fatalf("seed %d: nothing before this week", seed)
+				}
+				before = 0
+			} else if ago = u.Older; ago == 0 {
+				break
 			}
+		}
+		if delete(left, 0); readings && len(left) > 0 {
+			t.Errorf("seed %d: nothing leads to %v", seed, left)
+		}
+		for name, missing := range sums { // each call belongs to one week
+			if missing != 0 {
+				t.Errorf("seed %d: %d tokens of %s are missing", seed, missing, name)
+			}
+		}
+
+		// One quota pool and one family have a single week at a time, whatever the others do.
+		pools := map[string]string{}
+		for _, p := range w.cycle(w.admn, "by=pool&days=200").Rows {
+			pools[p.Name] = p.Key
+		}
+		for _, weeks := range all {
+			pool, f, total := weeks[0].pool, weeks[0].family, int64(0)
+			var expected []string
+			for i := len(weeks) - 1; i >= 0; i-- {
+				x, to := weeks[i], weeks[i].to
+				for _, tokens := range x.tokens {
+					total += tokens
+				}
+				if i < len(weeks)-1 {
+					to = min(to, weeks[i+1].from)
+				} else if to > now {
+					for _, tokens := range x.tokens { // it is running
+						total -= tokens
+					}
+					continue
+				}
+				expected = append(expected, fmt.Sprintf("%s to %s, %d", time.Unix(x.from, 0).In(loc).Format("1/2 15:04"), time.Unix(to, 0).In(loc).Format("1/2 15:04"), func() (n int64) {
+					for _, tokens := range x.tokens {
+						n += tokens
+					}
+					return
+				}()))
+			}
+			found, back, before := []string{}, 1, 0
+			for back > 0 {
+				u := w.cycle(w.admn, fmt.Sprintf("cycle=weekly&family=%s&pool=%s&back=%d", f, pools[pool], back))
+				if len(u.Cycles) != 1 || u.Cycles[0].Pool != pool || u.Cycles[0].Family != f || u.Family != f || u.Newer != before || len(u.Families) != 2 || len(u.Choices["pool"]) != 2 {
+					t.Fatalf("seed %d, %s of %s, %d weeks ago: %+v", seed, f, pool, back, u)
+				}
+				c := u.Cycles[0]
+				found, total = append(found, fmt.Sprintf("%s to %s, %d", c.From, c.To, u.Total.Input)), total-u.Total.Input
+				from, _ := time.Parse(time.DateOnly, u.From)
+				if to, _ := time.Parse(time.DateOnly, u.To); to.Sub(from) > 7*24*time.Hour || len(u.Daily) > map[string]int{"day": 8, "hour": 37}[u.Bar] {
+					t.Errorf("seed %d, %s of %s, %d weeks ago: %s to %s in %d columns", seed, f, pool, back, u.From, u.To, len(u.Daily))
+				}
+				before, back = u.Back, u.Older
+			}
+			if readings && !slices.Equal(found, expected) || total != 0 {
+				t.Errorf("seed %d, %s of %s: %v without %d\nwant %v", seed, f, pool, found, total, expected)
+			}
+		}
+	}
+}
+
+// The weeks of one pool are found whatever the others do, and those of Gemini apart from those of
+// Claude, which can lie days before.
+func TestEarlierWeeksOfOnePool(t *testing.T) {
+	w := newWorld(t) // 20:00 on the 23rd in Shanghai
+	bob, id := w.sub("bob", "")
+	pc, vps := w.device(0, "pc"), w.device(id, "vps")
+	const day = 24 * time.Hour
+	n := 0
+	call := func(account, model string, days float64, millions int64) api.Call {
+		n++
+		c := w.call(n, account, model, millions*1e6, 0)
+		c.TS = w.now.Add(-time.Duration(days * float64(day))).Unix()
+		return c
+	}
+	began := func(account, bucket string, days float64) api.Reading { // the running week
+		return api.Reading{Acct: key(account), Bucket: bucket, Window: "weekly", Remaining: .5, ResetAt: w.now.Add(7*day - time.Duration(days*float64(day))).Unix(), At: w.now.Unix()}
+	}
+	const neon, opus = "gemini-4-neon", "claude-opus-5-5"
+	pc.send(api.Report{Accounts: []api.Account{acct("main", true), acct("spare", true), acct("fresh", true)},
+		Quota: []api.Reading{began("main", "gemini-weekly", .5), began("main", "3p-weekly", 4), began("spare", "gemini-weekly", 1), began("fresh", "gemini-weekly", 2)},
+		Usage: []api.Call{
+			call("main", neon, .4, 1), call("main", neon, 2, 2), call("main", neon, 7, 4), call("main", neon, 8, 8), call("main", neon, 14, 16),
+			call("main", opus, 3, 32), call("main", opus, 6, 64), call("main", opus, 10, 128),
+			call("spare", neon, .5, 256), call("spare", neon, 20, 512), call("spare", neon, 21, 1024), // nothing in between
+			call("fresh", neon, 1, 2048),
+		}})
+	vps.send(api.Report{Accounts: []api.Account{acct("kid", true)}, Quota: []api.Reading{began("kid", "gemini-weekly", .5), began("kid", "3p-weekly", 4)}, Usage: []api.Call{call("kid", neon, .3, 4096)}})
+	weeks := func(account, bucket string, ago ...float64) { // earlier readings
+		for _, days := range ago {
+			reset := w.now.Add(7*day - time.Duration(days*float64(day))).Unix()
+			if _, err := w.s.db.Exec(`INSERT INTO weeks SELECT id,?,?,? FROM accounts WHERE key=?`, bucket, reset, reset-day.Milliseconds()/1000, key(account)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	weeks("main", "gemini-weekly", 7.5, 14.5)
+	weeks("main", "3p-weekly", 11)
+	weeks("spare", "gemini-weekly", 21.5)
+	v := w.pools(w.admn, "")
+	main, kid := v.find(t, "m***n@gmail.com").ID, v.find(t, "k***d@gmail.com").ID
+	w.admn.ok("PUT", fmt.Sprintf("/api/admin/pools/%d", kid), fmt.Sprintf(`{"into":%d}`, main), nil)
+	pool := map[string]string{"all": "", "main": fmt.Sprintf("&pool=%d", main), "spare": fmt.Sprintf("&pool=%d", v.find(t, "s***e@gmail.com").ID), "fresh": fmt.Sprintf("&pool=%d", v.find(t, "f***h@gmail.com").ID)}
+	show := func(b *browser, query string) string {
+		t.Helper()
+		u := w.cycle(b, "cycle=weekly&"+query)
+		out := []string{}
+		for _, c := range u.Cycles {
+			out = append(out, fmt.Sprintf("%s %s %s - %s", c.Pool[:1], c.Family, c.From, c.To))
+		}
+		return fmt.Sprintf("%q of %v, %d between %d and %d: %d in [%s], %s:%d to %s:%d", u.Family, u.Families, u.Back, u.Older, u.Newer, u.Total.Input/1e6, strings.Join(out, ", "), u.From[5:], u.Hours[0], u.To[5:], u.Hours[1])
+	}
+	const gemini, claude = "m gemini 12/16 08:00 - 12/23 08:00", "m 3p 12/12 20:00 - 12/19 20:00"
+	for _, x := range [][2]string{
+		{"back=1", `"" of [3p gemini], 1 between 2 and 0: 198 in [` + claude + ", " + gemini + "], 12-12:20 to 12-23:8"}, // like pages of older versions
+		{"back=1&family=auto", `"" of [3p gemini], 1 between 2 and 0: 198 in [` + claude + ", " + gemini + "], 12-12:20 to 12-23:8"},
+		{"back=1&family=auto" + pool["main"], `"gemini" of [3p gemini], 1 between 2 and 0: 6 in [` + gemini + "], 12-16:8 to 12-23:8"},
+		{"back=2&family=gemini" + pool["main"], `"gemini" of [3p gemini], 2 between 0 and 1: 24 in [m gemini 12/9 08:00 - 12/16 08:00], 12-09:8 to 12-16:8`},
+		{"back=1&family=3p" + pool["main"], `"3p" of [3p gemini], 1 between 0 and 0: 192 in [` + claude + "], 12-12:20 to 12-19:20"},
+		{"back=5&family=3p" + pool["main"], `"3p" of [3p gemini], 1 between 0 and 0: 192 in [` + claude + "], 12-12:20 to 12-19:20"},
+		{"back=1&family=auto" + pool["main"] + "&model=" + opus, `"3p" of [3p], 1 between 0 and 0: 192 in [` + claude + "], 12-12:20 to 12-19:20"},
+		{"back=1&family=gemini&model=" + opus, `"3p" of [3p], 1 between 0 and 0: 192 in [` + claude + "], 12-12:20 to 12-19:20"},
+		{"back=1" + pool["spare"], `"" of [gemini], 2 between 0 and 0: 1536 in [s gemini 12/2 08:00 - 12/9 08:00], 12-02:8 to 12-09:9`}, // not the week that the others had
+		{"back=1&family=3p" + pool["spare"], `"gemini" of [gemini], 2 between 0 and 0: 1536 in [s gemini 12/2 08:00 - 12/9 08:00], 12-02:8 to 12-09:9`},
+		{"back=0&family=auto" + pool["main"], `"" of [3p gemini], 0 between 0 and 0: 4129 in [m 3p 12/19 20:00 - 12/26 20:00, m gemini 12/23 08:00 - 12/30 08:00], 12-19:20 to 12-23:21`},
+		{"back=0&family=gemini" + pool["main"], `"gemini" of [3p gemini], 0 between 0 and 0: 4097 in [m gemini 12/23 08:00 - 12/30 08:00], 12-23:8 to 12-23:21`},
+		{"back=0&family=3p" + pool["spare"], `"" of [gemini], 0 between 0 and 0: 256 in [s gemini 12/22 20:00 - 12/29 20:00], 12-22:20 to 12-23:21`},
+	} {
+		if got := show(w.admn, x[0]); got != x[1] {
+			t.Errorf("%s:\n got %s\nwant %s", x[0], got, x[1])
+		}
+	}
+	if got := show(w.admn, "back=1&family=auto"+pool["fresh"]); !strings.HasPrefix(got, `"" of [], 1 between 0 and 0: 0 in [], `) {
+		t.Error("a pool without a past:", got)
+	}
+	// Every pool that was used before can be chosen.
+	for _, query := range []string{"back=1", "back=2", "back=1&family=auto" + pool["main"], "back=1" + pool["spare"]} {
+		names := []string{}
+		for _, o := range w.cycle(w.admn, "cycle=weekly&"+query).Choices["pool"] {
+			names = append(names, fmt.Sprint(o.Name, o.Empty))
+		}
+		if fmt.Sprint(names) != "[m***n@gmail.comfalse s***e@gmail.comfalse]" {
+			t.Errorf("%s: %v", query, names)
+		}
+	}
+	// What others in the family have used before is not told.
+	for scopes, want := range map[string]string{"own=uqad": `"" of [], 1 between 0 and 0: 0 in [], `, "own=uqad family=uqa": `"gemini" of [3p gemini], 1 between 2 and 0: 6 in [`} {
+		w.admn.ok("PUT", fmt.Sprintf("/api/admin/users/%d", id), "{"+see(scopes)+"}", nil)
+		if got := show(bob, "back=1&family=auto"); !strings.HasPrefix(got, want) {
+			t.Errorf("%s: %s", scopes, got)
+		}
+	}
+}
+
+// What was used once, long ago, is found although the same account was used for something else ever
+// since.
+func TestEarlierWeeksOfSomethingRare(t *testing.T) {
+	w := newWorld(t)
+	d := w.device(0, "pc")
+	var calls []api.Call
+	add := func(model string, days int) {
+		c := w.call(len(calls)+1, "main", model, 1, 0)
+		c.TS = w.now.AddDate(0, 0, -days).Unix()
+		calls = append(calls, c)
+	}
+	for day := range 280 {
+		add("gemini-4-neon", day+1)
+	}
+	add("claude-opus-5-5", 200)
+	add("gemini-4-carbon", 1)
+	add("gemini-4-helium", 279)
+	d.send(api.Report{Accounts: []api.Account{acct("main", true)}, Usage: calls, Quota: []api.Reading{
+		{Acct: key("main"), Bucket: "gemini-weekly", Window: "weekly", Remaining: .5, ResetAt: w.now.Add(100 * time.Hour).Unix(), At: w.now.Unix()},
+		{Acct: key("main"), Bucket: "3p-weekly", Window: "weekly", Remaining: 1, At: w.now.Unix()}}})
+	for query, want := range map[string]string{
+		"family=auto":                       "gemini, 1 between 2 and 0: 7",
+		"family=3p":                         "3p, 28 between 0 and 0: 1",
+		"family=auto&model=claude-opus-5-5": "3p, 28 between 0 and 0: 1",
+		"family=auto&model=gemini-4-helium": "gemini, 40 between 0 and 0: 1",
+		"family=auto&model=gemini-4-carbon": ", 1 between 0 and 0: 0", // not before this week
+	} {
+		u := w.cycle(w.admn, "cycle=weekly&back=1&"+query)
+		if got := fmt.Sprintf("%s, %d between %d and %d: %d", u.Family, u.Back, u.Older, u.Newer, u.Total.Calls); got != want {
+			t.Errorf("%s: %s, want %s", query, got, want)
 		}
 	}
 }
@@ -579,16 +774,12 @@ func TestWeeksBeforeJoining(t *testing.T) {
 	into, from := ps.find(t, "m***n@gmail.com").ID, ps.find(t, "s***e@gmail.com").ID
 	w.admn.ok("PUT", fmt.Sprintf("/api/admin/pools/%d", from), fmt.Sprintf(`{"into":%d}`, into), nil)
 	for back, want := range []string{
-		"[m***n@gmail.com=16 s***e@gmail.com=160] in [1/8 20:00-1/15 20:00], 2027-01-08 to 2027-01-09, older: <nil>",
-		"[m***n@gmail.com=12 s***e@gmail.com=120] in [12/31 20:00-1/7 20:00 1/3 20:00-1/8 20:00], 2026-12-31 to 2027-01-08, older: true",
-		"[m***n@gmail.com=3 s***e@gmail.com=30] in [12/23 20:00-12/30 20:00 12/26 20:00-1/2 20:00], 2026-12-23 to 2027-01-02, older: true",
-		"[] in [], 2026-12-12 to 2026-12-26, older: false",
+		"[m***n@gmail.com=16 s***e@gmail.com=160] in [1/8 20:00-1/15 20:00], 2027-01-08 to 2027-01-09, 0 between 0 and 0",
+		"[m***n@gmail.com=12 s***e@gmail.com=120] in [12/31 20:00-1/7 20:00 1/3 20:00-1/8 20:00], 2026-12-31 to 2027-01-08, 1 between 2 and 0",
+		"[m***n@gmail.com=3 s***e@gmail.com=30] in [12/23 20:00-12/30 20:00 12/26 20:00-1/2 20:00], 2026-12-23 to 2027-01-02, 2 between 0 and 1",
+		"[m***n@gmail.com=3 s***e@gmail.com=30] in [12/23 20:00-12/30 20:00 12/26 20:00-1/2 20:00], 2026-12-23 to 2027-01-02, 2 between 0 and 1", // there is no third one
 	} {
-		var u struct {
-			cyclePage
-			Older any
-		}
-		w.admn.ok("GET", fmt.Sprintf("/api/usage?cycle=weekly&by=account&back=%d", back), "", &u)
+		u := w.cycle(w.admn, fmt.Sprintf("cycle=weekly&by=account&back=%d", back))
 		rows, cs := []string{}, []string{}
 		for _, r := range u.Rows {
 			rows = append(rows, fmt.Sprintf("%s=%d", r.Name, r.Input))
@@ -597,7 +788,7 @@ func TestWeeksBeforeJoining(t *testing.T) {
 			cs = append(cs, c.From+"-"+c.To)
 		}
 		slices.Sort(rows)
-		if got := fmt.Sprintf("%v in %v, %s to %s, older: %v", rows, cs, u.From, u.To, u.Older); got != want {
+		if got := fmt.Sprintf("%v in %v, %s to %s, %d between %d and %d", rows, cs, u.From, u.To, u.Back, u.Older, u.Newer); got != want {
 			t.Errorf("%d back:\n%s\n%s", back, got, want)
 		}
 	}

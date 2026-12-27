@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"errors"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -46,9 +48,22 @@ type spender struct {
 // has nil if nothing was used at that time.
 type cycles map[spender]*cycle
 
-// cyclesOf finds the running cycles of one length, such as "5h", or those that were so many before
-// them. The past is only on record for weeks.
-func (s *Server) cyclesOf(ctx context.Context, g *sight, window string, back int) (cycles, error) {
+// frame is what an account has of one kind of window: the gauge of its pool, for one family of models.
+type frame struct {
+	*gauge
+	account *account
+	pool    *pool
+	members []*account // of the pool
+	name    string     // of the pool
+}
+
+func (f *frame) spender() spender { return spender{f.account.ID, f.Family} }
+
+// start is when the first slot of the running window begins, or 0 if nobody knows.
+func (f *frame) start() int64 { return f.From - f.From%slot }
+
+// frames lists them for all accounts and one length of windows, such as "5h".
+func (s *Server) frames(ctx context.Context, g *sight, window string) ([]*frame, error) {
 	pools, err := s.loadPools(ctx)
 	if err != nil {
 		return nil, err
@@ -57,14 +72,7 @@ func (s *Server) cyclesOf(ctx context.Context, g *sight, window string, back int
 	if err != nil {
 		return nil, err
 	}
-	now := s.now().Unix()
-	var h *history
-	if back > 0 { // almost a week without any use can lie between two of them
-		if h, err = s.history(ctx, g, now-int64(2*back+2)*week); err != nil {
-			return nil, err
-		}
-	}
-	out := cycles{}
+	var out []*frame
 	for _, p := range pools {
 		var members []*account
 		for _, a := range g.sorted {
@@ -73,31 +81,207 @@ func (s *Server) cyclesOf(ctx context.Context, g *sight, window string, back int
 			}
 		}
 		for _, x := range p.Gauges {
-			if x.Window != window {
-				continue
-			}
-			var found []*cycle // the members share them
 			for _, a := range members {
-				c, known := &cycle{from: x.From, to: x.ResetAt}, x.From > 0
-				if back > 0 {
-					c, known = weekAgo(back, x.From, now, h.starts(a, members, x.Bucket), h.used[spender{p.ID, x.Family}])
+				if x.Window == window {
+					out = append(out, &frame{x, a, p, members, names[p.ID]})
 				}
-				if !known {
-					continue
-				}
-				if c != nil {
-					if i := slices.IndexFunc(found, func(o *cycle) bool { return abs(o.from-c.from) <= 120 }); i >= 0 {
-						c = found[i]
-					} else {
-						c.pool, c.Pool, c.Family = p.ID, names[p.ID], x.Family
-						found = append(found, c)
-					}
-				}
-				out[spender{a.ID, x.Family}] = c
 			}
 		}
 	}
 	return out, nil
+}
+
+// choose collects the cycle of each frame. It returns false for those that nothing is known about.
+// The members of a pool share their cycles.
+func choose(all []*frame, of func(*frame) (*cycle, bool)) cycles {
+	out, found := cycles{}, map[spender][]*cycle{}
+	for _, f := range all {
+		c, known := of(f)
+		if !known {
+			continue
+		}
+		if k := (spender{f.pool.ID, f.Family}); c != nil {
+			if i := slices.IndexFunc(found[k], func(o *cycle) bool { return abs(o.from-c.from) <= 120 }); i >= 0 {
+				c = found[k][i]
+			} else {
+				c.pool, c.Pool, c.Family = f.pool.ID, f.name, f.Family
+				found[k] = append(found[k], c)
+			}
+		}
+		out[f.spender()] = c
+	}
+	return out
+}
+
+// running returns the cycle that an account is in.
+func (f *frame) running() (*cycle, bool) { return &cycle{from: f.From, to: f.ResetAt}, f.From > 0 }
+
+// locate finds the cycles that a request asks for, and the time that they cover.
+func (s *Server) locate(ctx context.Context, g *sight, at *times, f *filters, local time.Time) error {
+	all, err := s.frames(ctx, g, at.window)
+	if err != nil {
+		return err
+	}
+	now, length := local.Unix(), int64(windowLength(at.window)/time.Second)
+	from, to := now-int64(at.back+1)*length-slot, now-int64(at.back)*length+slot // a window can begin within a slot
+	if at.back > 0 {
+		if from, to, err = s.past(ctx, g, at, f, all, now, from, to); err != nil {
+			return err
+		}
+	} else {
+		h, err := s.history(ctx, g, from, nil, func(c cell, _ int64) bool { return g.cell(c.who[0], c.who[1], at.want) && f.wanted(c) })
+		if err != nil {
+			return err
+		}
+		at.within = choose(all, (*frame).running)
+		at.settle(at.family, all, func(x *frame) int { return after(h.asked[x.spender()], x.start()) })
+	}
+	at.from, at.to = time.Unix(from, 0).In(local.Location()), time.Unix(to, 0).In(local.Location())
+	return nil
+}
+
+// past finds weeks before the running ones in which something was used that the filters leave. If
+// there is no such week in the place that was asked for, it takes the nearest, first among the older
+// ones. Every pool has a week for Gemini and another one for Claude and GPT, which have nothing to
+// do with each other. So if it all comes down to one pool, and nothing else was asked for, it is only
+// about the family that was used more. The time that they cover stays what it was if there are none.
+func (s *Server) past(ctx context.Context, g *sight, at *times, f *filters, all []*frame, now, from, to int64) (int64, int64, error) {
+	// Going back so far takes at most twice as many weeks, unless some without any use are among them.
+	since := now - int64(2*at.back+5)*week
+
+	// Who is asked for, and whose use tells their weeks.
+	last, err := s.lastCalls(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	by, asked, pools, spots, members := map[spender]*frame{}, map[int64]bool{}, map[int64]bool{}, f.places(), []int64{}
+	for _, x := range all {
+		by[x.spender()] = x
+		for _, device := range x.account.on {
+			c := cell{who: [3]int64{x.account.ID, device}}
+			if !g.cell(x.account.ID, device, at.want) {
+				continue
+			}
+			if t, known := last[[2]int64{device, x.account.ID}]; known && t < since {
+				spots.pass(c) // it can be chosen, although nothing else is known about it yet
+			}
+			if spots.wanted(c) {
+				asked[x.account.ID], pools[x.pool.ID] = true, true
+			}
+		}
+	}
+	for _, a := range g.sorted {
+		if pools[a.Pool] {
+			members = append(members, a.ID)
+		}
+	}
+
+	var only []int64
+	wish := at.family
+	for turn := 0; ; turn++ {
+		h, err := s.history(ctx, g, since, only, func(c cell, first int64) bool {
+			x := by[spender{c.who[0], family(c.model)}]
+			return x != nil && (x.From == 0 || first < x.start()) && g.cell(c.who[0], c.who[1], at.want) && f.pass(c)
+		})
+		if err != nil {
+			return 0, 0, err
+		}
+		found := at.settle(wish, all, func(x *frame) int { return len(h.asked[x.spender()]) - after(h.asked[x.spender()], x.start()) })
+		lines, used, oldest := map[*frame]*weeks{}, map[int]bool{}, now
+		for _, x := range all {
+			if at.family != "" && at.family != x.Family || !pools[x.pool.ID] {
+				continue
+			}
+			w, slots := weeksBefore(x.From, now, since+week, h.starts(x.account, x.members, x.Bucket), h.used[spender{x.pool.ID, x.Family}]), h.asked[x.spender()]
+			for i, c := range w.cycles {
+				if c.during(slots) {
+					used[w.places[i]] = true
+				}
+			}
+			if lines[x] = &w; len(slots) > 0 {
+				oldest = min(oldest, slots[0])
+			}
+		}
+		order := slices.Sorted(maps.Keys(used))
+		i, _ := slices.BinarySearch(order, at.back)
+		if (i+1 >= len(order) || !found) && since > 0 { // go on where they were used before that
+			only = members
+			next, err := s.lastUse(ctx, since, slices.Collect(maps.Keys(asked)))
+			if err != nil {
+				return 0, 0, err
+			}
+			if next > 0 {
+				if since = next - 3*week; turn == 3 {
+					since = 0 // they are used all the time, but not for what the filters leave
+				}
+				continue
+			}
+			if since > oldest-2*week { // the first week is still cut off
+				since = oldest - 2*week
+				continue
+			}
+		}
+		if i = min(i, len(order)-1); i >= 0 {
+			if at.back = order[i]; i > 0 {
+				at.newer = order[i-1]
+			}
+			if i+1 < len(order) {
+				at.older = order[i+1]
+			}
+		}
+		at.within = choose(all, func(x *frame) (*cycle, bool) {
+			if lines[x] == nil {
+				return nil, false
+			}
+			return lines[x].at(at.back)
+		})
+		first, end := now, int64(0)
+		for x := range lines {
+			if c := at.within[x.spender()]; c != nil && !c.lost && c.during(h.asked[x.spender()]) {
+				first, end = min(first, c.start()), max(end, c.end())
+			}
+		}
+		if end > 0 {
+			from, to = first, end
+		}
+		return from, to, nil
+	}
+}
+
+// settle decides which family to show, knowing in how many slots each account used it: the one that
+// was asked for, if any. It returns false if there is nothing of that one.
+func (at *times) settle(wish string, all []*frame, slots func(*frame) int) bool {
+	used, pools := map[string]int{}, map[int64]bool{}
+	for _, x := range all {
+		if n := slots(x); n > 0 {
+			used[x.Family] += n
+			pools[x.pool.ID] = true
+		}
+	}
+	at.families, at.family = slices.Sorted(maps.Keys(used)), ""
+	if wish == "" || used[wish] > 0 {
+		at.family = wish
+		return true
+	}
+	for _, k := range at.families {
+		if at.back > 0 && len(pools) == 1 && used[k] >= used[at.family] {
+			at.family = k
+		}
+	}
+	return wish == "auto"
+}
+
+// lastUse returns when some accounts were used last before some time, or 0.
+func (s *Server) lastUse(ctx context.Context, t int64, accounts []int64) (last int64, err error) {
+	args := []any{t}
+	for _, id := range accounts {
+		args = append(args, id)
+	}
+	err = s.db.QueryRowContext(ctx, `SELECT t FROM usage WHERE t<? AND account_id IN (`+marks(len(accounts))+`) ORDER BY t DESC LIMIT 1`, args...).Scan(&last)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return last, err
 }
 
 // inOrder sorts cycles and fills in their times.
@@ -113,18 +297,6 @@ func inOrder(used map[*cycle]bool, loc *time.Location) []*cycle {
 		return cmp.Or(strings.Compare(a.Pool, b.Pool), cmp.Compare(a.from, b.from), strings.Compare(a.Family, b.Family))
 	})
 	return out
-}
-
-// older reports whether anything was used before these cycles, so that it makes sense to go back
-// further.
-func (s *Server) older(ctx context.Context, g *sight, at times, used map[*cycle]bool) (found bool, err error) {
-	before := at.from.Unix()
-	for x := range used {
-		before = max(before, x.start())
-	}
-	cond, args := g.where(at.want)
-	err = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM usage WHERE t<? AND `+cond+`)`, append([]any{before}, args...)...).Scan(&found)
-	return found, err
 }
 
 /* ---------- earlier weeks ---------- */
@@ -163,10 +335,13 @@ func (k known) clashes(o known) bool {
 type history struct {
 	known map[int64]map[string][]known // by account and bucket
 	used  map[spender][]int64          // the slots in which a pool was used, in order
+	asked map[spender][]int64          // those in which an account was, as far as a request asks for it
 }
 
-func (s *Server) history(ctx context.Context, g *sight, since int64) (*history, error) {
-	h := &history{map[int64]map[string][]known{}, map[spender][]int64{}}
+// history reads what these accounts, or all, have used since some time. What is asked for is decided
+// once for each origin, by its first use.
+func (s *Server) history(ctx context.Context, g *sight, since int64, accounts []int64, wanted func(c cell, first int64) bool) (*history, error) {
+	h := &history{map[int64]map[string][]known{}, map[spender][]int64{}, map[spender][]int64{}}
 	rows, err := s.db.QueryContext(ctx, `SELECT account_id,bucket,reset_at-?,at FROM weeks`, week)
 	if err != nil {
 		return nil, err
@@ -187,21 +362,43 @@ func (s *Server) history(ctx context.Context, g *sight, since int64) (*history, 
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	rows, err = s.db.QueryContext(ctx, `SELECT DISTINCT t,account_id,model FROM usage WHERE t>=? ORDER BY t`, since)
+	cond, args := ``, []any{since}
+	if accounts != nil {
+		cond = ` AND account_id IN (` + marks(len(accounts)) + `)`
+	}
+	for _, id := range accounts {
+		args = append(args, id)
+	}
+	rows, err = s.db.QueryContext(ctx, `SELECT t,account_id,device_id,app,model FROM usage WHERE t>=?`+cond+` ORDER BY t`, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	note := func(in map[spender][]int64, k spender, t int64) {
+		if u := in[k]; len(u) == 0 || u[len(u)-1] != t {
+			in[k] = append(u, t)
+		}
+	}
+	type kind struct {
+		family string
+		wanted bool
+	}
+	kinds := map[origin]kind{}
 	for rows.Next() {
-		var t, id int64
-		var model string
-		if err := rows.Scan(&t, &id, &model); err != nil {
+		var t int64
+		var c cell
+		if err := rows.Scan(&t, &c.who[0], &c.who[1], &c.who[2], &c.id); err != nil {
 			return nil, err
 		}
-		if a := g.accounts[id]; a != nil {
-			k := spender{a.Pool, family(s.mainModel(model))}
-			if u := h.used[k]; len(u) == 0 || u[len(u)-1] != t {
-				h.used[k] = append(u, t)
+		k, seen := kinds[origin{c.who, c.id}]
+		if !seen {
+			c.model = s.mainModel(c.id)
+			k = kind{family(c.model), g.devices[c.who[1]] != nil && wanted(c, t)}
+			kinds[origin{c.who, c.id}] = k
+		}
+		if a := g.accounts[c.who[0]]; a != nil {
+			if note(h.used, spender{a.Pool, k.family}, t); k.wanted {
+				note(h.asked, spender{a.ID, k.family}, t)
 			}
 		}
 	}
@@ -228,32 +425,66 @@ func (h *history) starts(a *account, members []*account, bucket string) []int64 
 	return out
 }
 
-// weekAgo finds the week that was so many before the current one, which began then, or 0 if nobody
-// knows. Weeks without any use count as well, so that the same number means about the same time for
-// all pools; they are nil. It returns false if no week is known at all.
-func weekAgo(back int, began, now int64, known, used []int64) (*cycle, bool) {
+// weeks are those of an account before the current one, the latest first. The place of each says how
+// many weeks before the current one it was. Weeks without any use have a place as well, so that the
+// same number means about the same time for all pools.
+type weeks struct {
+	places []int
+	cycles []*cycle
+	lost   *cycle // the time since the last week that is known, if nobody knows the current one
+	gone   int    // how many weeks that is at least
+	known  bool
+}
+
+// weeksBefore goes back from the current week, which began then, or 0 if nobody knows, until some
+// time.
+func weeksBefore(began, now, until int64, known, used []int64) (w weeks) {
 	next := began
 	if began == 0 { // there may have been several since the last one on record
 		if len(known) == 0 {
-			return nil, false
+			return w
 		}
 		next = known[len(known)-1] + week
-		if back -= int((now - next) / week); back <= 0 {
-			return &cycle{from: next, lost: true}, true
-		}
+		w.lost, w.gone = &cycle{from: next, lost: true}, int((now-next)/week)
 	}
-	for n := 0; n < back; {
+	w.known = true
+	for n := w.gone; ; {
 		from, about, ok := weekBefore(next, known, used)
-		if !ok {
-			break
+		if !ok || from < until {
+			return w
 		}
 		to := min(from+week, next) // some end early
-		if n += 1 + int((next-to)/week); n == back {
-			return &cycle{About: about, from: from, to: to, next: next}, true
-		}
+		n += 1 + int((next-to)/week)
+		w.places, w.cycles = append(w.places, n), append(w.cycles, &cycle{About: about, from: from, to: to, next: next})
 		next = from
 	}
-	return nil, true
+}
+
+// at returns the week in a place, or nil if nothing was used then. It returns false if no week is
+// known at all.
+func (w *weeks) at(place int) (*cycle, bool) {
+	if w.lost != nil && place <= w.gone {
+		return w.lost, true
+	}
+	if i, ok := slices.BinarySearch(w.places, place); ok {
+		return w.cycles[i], true
+	}
+	return nil, w.known
+}
+
+// during reports whether any of these slots lies in a cycle.
+func (c *cycle) during(slots []int64) bool {
+	i, _ := slices.BinarySearch(slots, c.start())
+	return i < len(slots) && slots[i] < c.end()
+}
+
+// after counts the slots since some time, or none if that is 0.
+func after(slots []int64, t int64) int {
+	if t == 0 {
+		return 0
+	}
+	i, _ := slices.BinarySearch(slots, t)
+	return len(slots) - i
 }
 
 // weekBefore finds the last week that began before next. Where no reading tells about it, such as

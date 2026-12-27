@@ -77,11 +77,11 @@ func (s *Server) spending(w http.ResponseWriter, r *http.Request, v *Viewer) err
 		return err
 	}
 	if weekly := want.with(rights{Quota: true}); v.may(weekly) {
-		weeks, err := s.cyclesOf(ctx, g, "weekly", 0)
+		all, err := s.frames(ctx, g, "weekly")
 		if err != nil {
 			return err
 		}
-		out, err := s.spentIn(ctx, g, weekly, now.Add(-(week+slot)*time.Second), now.Add(slot*time.Second), weeks)
+		out, err := s.spentIn(ctx, g, weekly, now.Add(-(week+slot)*time.Second), now.Add(slot*time.Second), choose(all, (*frame).running))
 		if err != nil {
 			return err
 		}

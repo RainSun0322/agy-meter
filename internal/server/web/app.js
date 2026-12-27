@@ -16,16 +16,17 @@ const bucketName = (b, gap = ' ') => (FAMILY[b.family] || b.family) + gap + (WIN
 // both, so it is only for the pages that show the filter. Without days, usage is shown from the
 // first of the "hours" of the date "from" to the second one of "to"; with "cycle", like 5h, it is
 // that of the running quota windows of this length instead, or of those that were as many before
-// them as "back" says. "seen" is the usage shown last. "pick" has what the usage page is narrowed
-// to, by dimension, and "open" the rows with a chart, as [dimension, key]. The columns of the usage
-// page are days, or the rows if "across" is set, and divided by "stack". "unfolded" has the devices
-// whose trouble is shown in full.
-const S = { me: null, as: null, only: '', days: 7, cycle: '', back: 0, from: '', to: '', hours: [0, 24], seen: {}, by: 'model', across: false, stack: 'model', pick: {}, open: [], unfolded: new Set(), user: 0, code: null, os: 'unix', auto: true };
+// them as "back" says. "family" tells whether only those for Gemini or for Claude and GPT count;
+// empty means both, and null leaves that to the server. "seen" is the usage shown last. "pick" has
+// what the usage page is narrowed to, by dimension, and "open" the rows with a chart, as
+// [dimension, key]. The columns of the usage page are days, or the rows if "across" is set, and
+// divided by "stack". "unfolded" has the devices whose trouble is shown in full.
+const S = { me: null, as: null, only: '', days: 7, cycle: '', back: 0, family: null, from: '', to: '', hours: [0, 24], seen: {}, by: 'model', across: false, stack: 'model', pick: {}, open: [], unfolded: new Set(), user: 0, code: null, os: 'unix', auto: true };
 try { S.auto = localStorage.getItem('auto') !== 'off'; } catch { /* private mode */ }
 const self = () => S.as || S.me, can = () => self().can;
 const admin = () => !S.as && S.me.user.admin;
 const groupName = id => S.me.groups.find(g => g.id === id)?.name;
-const lookAs = as => Object.assign(S, { as, only: '', pick: {}, open: [] });
+const lookAs = as => Object.assign(S, { as, only: '', family: null, pick: {}, open: [] });
 
 // Every answer names the release of the panel it belongs to.
 let release = null, outdated = false;
@@ -76,13 +77,25 @@ const periods = seg([[1, '今天'], [7, '7 天'], [30, '30 天'], [90, '90 天']
 }, '时间范围');
 const windows = seg([['5h', '当前 5h 周期'], ['weekly', '当前 7d 周期'], ['past', '历史 7d 周期']], S.cycle, k => {
   Object.assign(S, k === 'past' ? { cycle: 'weekly', back: 1 } : { cycle: k, back: 0 });
-  draw();
+  redraw();
 }, '额度周期');
-const move = (text, label, n) => el('button', { type: 'button', 'aria-label': label, title: label, onclick: () => { S.back += n; draw(); } }, text);
-const older = move('‹', '上一个周期', 1), newer = move('›', '下一个周期', -1), which = el('span'), weeks = el('div', { class: 'seg' }, older, which, newer);
+const families = seg([['', '全部'], ...Object.entries(FAMILY)], '', k => { S.family = k; draw(); }, '模型组');
+const move = (text, label, to) => el('button', { type: 'button', 'aria-label': label, title: label, onclick: () => {
+  if (S.seen.families?.length > 1) S.family = S.seen.family; // the same one as before
+  S.back = S.seen[to];
+  redraw();
+} }, text);
+const older = move('‹', '上一个周期', 'older'), newer = move('›', '下一个周期', 'newer'), which = el('span'), weeks = el('div', { class: 'seg' }, older, which, newer);
 const from = dateInput('from', '开始日期'), to = dateInput('to', '结束日期');
 const hour = (i, label) => select(Array.from({ length: 24 }, (_, h) => [h + i, `${String(h + i).padStart(2, '0')}:00`]), S.hours[i], v => { S.hours[i] = +v; draw(); }, label);
 const since = hour(0, '开始时间'), until = hour(1, '结束时间'), dates = el('div', { class: 'dates' }, el('span', {}, from, since), '至', el('span', {}, to, until));
+
+// redraw is for whenever something else is shown than before. Unless only one family was asked for,
+// the server decides about them again.
+function redraw() {
+  S.family ||= null;
+  draw();
+}
 
 // Every digit of a year that is being typed makes a complete date: 0002, 0020, 0202, 2026.
 function dateInput(key, label) {
@@ -101,19 +114,20 @@ function dateInput(key, label) {
   return input;
 }
 
-// counted lists the quota windows that were summed up, as every pool has its own, and whose usage
+// counted names the quota windows that were summed up, as every pool has its own, and whose usage
 // belongs to none that is known. Those of the past stand between the buttons that go back and forth.
-function counted({ cycles = [], outside = [], from = '', to = '', today = '', older: more }) {
+function counted({ cycles = [], outside = [], from = '', to = '', today = '', back, older: more, family, families: both = [] }) {
   if (!S.cycle) return null;
-  const time = (c, t) => t ? (c.about ? '约 ' : '') + t : '–';
-  const list = name => cycles.length ? details(name, () => table(cycles, [
-    ['额度池', c => c.pool], ['', c => FAMILY[c.family] || c.family], ['开始', c => time(c, c.from)], ['重置', c => time(c, c.to)],
-  ])) : S.back ? name : null;
-  if (!S.back) return [list(`${cycles.length} 个周期`), without(outside, '账号')];
+  const time = (c, t) => t ? (c.about ? '约 ' : '') + t : '–', [c] = cycles, n = cycles.length;
   const day = d => d.slice(d.slice(0, 4) === today.slice(0, 4) ? 5 : 0).split('-').map(Number).join('/');
+  const name = n === 1 ? time(c, c.to ? `${c.from} – ${c.to}` : `${c.from} 起`) : S.back ? `${day(from)} – ${day(to)} · ${n} 个周期` : `${n} 个周期`;
+  const list = n > 0 && details(name, () => table(cycles, [
+    ['额度池', c => c.pool], ['', c => FAMILY[c.family] || c.family], ['开始', c => time(c, c.from)], ['重置', c => time(c, c.to)],
+  ]));
+  families.show(family);
   older.disabled = !more;
-  which.replaceChildren(list(`${day(from)} – ${day(to)}`));
-  return [weeks, without(outside, '账号')];
+  if (back === S.back) which.replaceChildren(list || '没有更早的周期'); // else it is about to change
+  return [both.length > 1 && families, S.back ? weeks : list, without(outside, '账号')];
 }
 
 // without says what a sum leaves out: accounts, or models that nobody knows a price for.
@@ -141,8 +155,11 @@ function chosen() {
 
 async function getUsage(by, stack, pick = {}) {
   if (!self().cycles) S.cycle = '';
-  return S.seen = await get('/api/usage', [['by', by], ['stack', stack], ...S.cycle ? [['cycle', S.cycle], ['back', S.back]] : S.days ? [['days', S.days]] : chosen(),
+  const { back } = S;
+  const u = await get('/api/usage', [['by', by], ['stack', stack], ...S.cycle ? [['cycle', S.cycle], ['back', back], ['family', S.family ?? 'auto']] : S.days ? [['days', S.days]] : chosen(),
     ...S.open.filter(([dim]) => dim === by).map(([, key]) => ['open', key]), ...Object.entries(pick).map(([dim, x]) => [dim, x.key])]);
+  if (S.cycle && S.back === back) S.back = u.back ?? back; // there may be nothing in the place that was asked for
+  return S.seen = u;
 }
 
 /* ---------- overview ---------- */
@@ -193,7 +210,7 @@ function remaining(v) {
 // all accounts.
 function spent(u, pools = []) {
   const title = [u.cycle ? '当前 7d 周期用量' : '7 天用量', unit(WEIGHTED), u.outside.length > 0 && unit(without(u.outside, '账号'))];
-  const to = (by, pick = {}) => el('a', { href: '#/usage', class: 'sm', onclick: () => Object.assign(S, { by, stack: 'model', cycle: u.cycle || '', back: 0, days: 7, pick }) }, '查看');
+  const to = (by, pick = {}) => el('a', { href: '#/usage', class: 'sm', onclick: () => Object.assign(S, { by, stack: 'model', cycle: u.cycle || '', back: 0, family: null, days: 7, pick }) }, '查看');
   const families = [...new Set([...bucketsOf(pools).filter(weekly).map(b => b.family), ...Object.keys(u.families)])].sort((a, b) => place(FAMILY, a) - place(FAMILY, b));
   const sum = x => [el('strong', {}, usd(x.weighted)), ' ', el('span', { class: 'mute' }, `${fmt(total(x))} token`)];
   const sums = p => {
@@ -295,9 +312,9 @@ function dimensions() {
 const FILTERS = ['account', 'pool', 'device', 'app', 'model'], picks = el('div', { class: 'picks' });
 const picker = Object.fromEntries(FILTERS.map(dim => [dim, select([], '', (key, ev) => {
   if (key) S.pick[dim] = { key, name: ev.target.selectedOptions[0].textContent }; else delete S.pick[dim];
-  draw();
+  redraw();
 }, DIMS[dim])]));
-const unpick = link('清除', () => { S.pick = {}; draw(); });
+const unpick = link('清除', () => { S.pick = {}; redraw(); });
 
 function filters() {
   const { dims } = self(), offered = S.seen.choices || {};
@@ -879,7 +896,7 @@ function frame(page) {
   tabs.replaceChildren(...visible().map(([k, p]) => el('a', { href: `#/${k}`, 'aria-current': k === page?.[0] && 'page' }, p.name)));
   tabs.scrollLeft = (tabs.querySelector('[aria-current]')?.offsetLeft || 0) - tabs.offsetLeft - tabs.clientWidth / 2;
   $('who').replaceChildren(...[
-    page?.[1].live && choices.some(Boolean) && select([['', '全部'], ...choices.filter(Boolean)], S.only, v => { S.only = v; draw(); }, '范围'),
+    page?.[1].live && choices.some(Boolean) && select([['', '全部'], ...choices.filter(Boolean)], S.only, v => { S.only = v; redraw(); }, '范围'),
     page?.[1].live && el('label', { class: 'opt' }, el('input', { type: 'checkbox', checked: S.auto, onchange: ev => {
       S.auto = ev.target.checked;
       try { localStorage.setItem('auto', S.auto ? 'on' : 'off'); } catch { /* private mode */ }
@@ -945,8 +962,8 @@ async function draw(quiet) {
 
 // renew loads the page again after an upgrade of the server. What was chosen is kept.
 function renew() {
-  const { only, days, cycle, back, from, to, hours, by, across, stack, pick, open, user } = S;
-  try { sessionStorage.setItem('view', JSON.stringify({ only, days, cycle, back, from, to, hours, by, across, stack, pick, open, user, as: S.as?.user.id, me: S.me.user.id })); } catch { /* private mode */ }
+  const { only, days, cycle, back, family, from, to, hours, by, across, stack, pick, open, user } = S;
+  try { sessionStorage.setItem('view', JSON.stringify({ only, days, cycle, back, family, from, to, hours, by, across, stack, pick, open, user, as: S.as?.user.id, me: S.me.user.id })); } catch { /* private mode */ }
   location.reload();
   return false;
 }

@@ -58,11 +58,17 @@ func (s *Server) filters(ctx context.Context, g *sight, dims []string, want righ
 }
 
 // wanted reports whether the calls of a cell are.
-func (f *filters) wanted(c cell) bool {
-	return !slices.ContainsFunc(f.list, func(x *filter) bool { return len(x.only) > 0 && !slices.Contains(x.only, x.key(c)) })
+func (f *filters) wanted(c cell) bool { return !slices.ContainsFunc(f.list, c.missed) }
+
+// missed reports whether a filter leaves out a cell.
+func (c cell) missed(x *filter) bool { return len(x.only) > 0 && !slices.Contains(x.only, x.key(c)) }
+
+// places are the filters that only take an account and a device to decide.
+func (f *filters) places() *filters {
+	return &filters{list: slices.DeleteFunc(slices.Clone(f.list), func(x *filter) bool { return x.by == "app" || x.by == "model" }), passed: map[origin]bool{}}
 }
 
-// pass is the same, and takes the cell into account for what there is to choose from.
+// pass is like wanted, and takes the cell into account for what there is to choose from.
 func (f *filters) pass(c cell) bool {
 	at := origin{c.who, c.model}
 	ok, known := f.passed[at]
