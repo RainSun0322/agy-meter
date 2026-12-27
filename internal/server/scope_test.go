@@ -616,6 +616,100 @@ func (o oracle) check(t *testing.T, b *browser, query, where string) {
 		quiet(path, text, names)
 	}
 
+	// The overview has the same weeks, one pool at a time.
+	var most struct {
+		Cycle   string
+		Outside []string
+		Total   sum
+		Pools   []struct {
+			Name, By string
+			Total    sum
+			Rows     []usageRow
+		}
+	}
+	if text, ok := get("/api/spending", o.anywhere(short["u"], false), &most); ok {
+		var expected []string
+		names, outside := map[string]bool{}, map[string]bool{}
+		for _, want := range []string{"uq", "u"} { // what counts, and then what does if there is no such thing
+			if want == "u" && o.anywhere(short["uq"], false) && (len(expected) > 0 || len(outside) == 0) {
+				break
+			}
+			pools, users, accounts := map[string]map[string]int64{}, map[string]bool{}, map[string]map[string]bool{}
+			for _, s := range o.spots {
+				if !o.may(s, short[want]) {
+					continue
+				}
+				users[s.user], names[s.user] = true, true
+				if want == "uq" && s.account == "" {
+					outside[row("account", "uqa", s)] = true
+					continue
+				}
+				pool := ""
+				if want == "uq" {
+					pool = o.poolName(s.account)
+					names[pool] = true
+					if pool == "额度池" {
+						pool += o.pool[s.account]
+					}
+				}
+				if pools[pool] == nil {
+					pools[pool], accounts[pool] = map[string]int64{}, map[string]bool{}
+				}
+				pools[pool][s.user] += s.tokens
+				pools[pool][" "+row("account", want+"a", s)] += s.tokens
+				accounts[pool][row("account", want+"a", s)] = true
+			}
+			for pool, sums := range pools {
+				by, total := "model", int64(0)
+				for name, tokens := range sums {
+					if !strings.HasPrefix(name, " ") {
+						total += tokens
+					}
+				}
+				rows := map[string]int64{"Gemini 4 Neon": total}
+				if len(users) > 1 {
+					by = "user"
+				} else if len(accounts[pool]) > 1 {
+					by = "account"
+				}
+				for name, tokens := range sums {
+					if account, named := strings.CutPrefix(name, " "); by != "model" && named == (by == "account") {
+						delete(rows, "Gemini 4 Neon")
+						rows[account] = tokens
+						names[account] = true
+					}
+				}
+				if strings.HasPrefix(pool, "额度池") {
+					pool = "额度池"
+				}
+				expected = append(expected, fmt.Sprint(pool, by, total, rows))
+			}
+		}
+		got := []string{}
+		for _, p := range most.Pools {
+			rows := map[string]int64{}
+			for _, r := range p.Rows {
+				rows[r.Name] += r.Input
+			}
+			got = append(got, fmt.Sprint(plain(p.Name), p.By, p.Total.Input, rows))
+		}
+		slices.Sort(got)
+		slices.Sort(expected)
+		if most.Cycle == "" {
+			outside = nil
+		}
+		if len(expected) == 0 && len(got) == 1 && most.Cycle == "" {
+			t.Fatalf("%s: %v on the overview", where, got)
+		}
+		if !slices.Equal(got, expected) || !slices.Equal(most.Outside, slices.Sorted(maps.Keys(outside))) {
+			t.Fatalf("%s: overview %v without %v, want %v without %v", where, got, most.Outside, expected, outside)
+		}
+		for name := range outside {
+			names[name] = true
+		}
+		quiet("/api/spending", text, names)
+	}
+
 	var me struct {
 		Can   rights
 		Dims  []string

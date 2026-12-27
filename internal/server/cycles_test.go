@@ -254,6 +254,51 @@ func TestCyclesMatchTheQuotaPage(t *testing.T) {
 					t.Errorf("seed %d, %s, %s: $%g in all, $%g in the rows and $%g in the chart; %d cycles, want %d", seed, who, window, u.Total.Weighted, sum, drawn, len(u.Cycles), running)
 				}
 			}
+			var most struct { // the overview, with the weeks of each pool
+				Total sum
+				Pools []struct {
+					ID    int64
+					Name  string
+					Total sum
+					Rows  []usageRow
+				}
+			}
+			b.ok("GET", "/api/spending", "", &most)
+			all, i := 0., 0
+			for _, p := range v.Pools {
+				used, known, owner := map[string]float64{}, false, map[string]string{}
+				for _, m := range p.People {
+					owner[m.Key] = m.Owner
+				}
+				for _, g := range p.Gauges {
+					for _, m := range g.Members {
+						if known = known || g.Window == "weekly"; g.Window == "weekly" && m.USD > 0 {
+							used[owner[m.Key]] += m.USD
+						}
+					}
+				}
+				if !known {
+					continue
+				}
+				if i == len(most.Pools) || most.Pools[i].ID != p.ID || most.Pools[i].Name != p.Name {
+					t.Fatalf("seed %d, %s: no place for %s in %+v", seed, who, p.Name, most.Pools)
+				}
+				got, sum := most.Pools[i], 0.
+				for _, usd := range used {
+					sum += usd
+				}
+				if all, i = all+sum, i+1; !near(got.Total.Weighted, sum) {
+					t.Errorf("seed %d, %s: $%g of %s on the overview, and $%g on the quota page", seed, who, got.Total.Weighted, p.Name, sum)
+				}
+				for _, r := range got.Rows {
+					if who == "boss" && !near(used[r.Name], r.Weighted) {
+						t.Errorf("seed %d: %s used $%g of %s on the overview, and %v on the quota page", seed, r.Name, r.Weighted, p.Name, used)
+					}
+				}
+			}
+			if i != len(most.Pools) || !near(most.Total.Weighted, all) {
+				t.Errorf("seed %d, %s: %d pools with $%g on the overview, want %d with $%g", seed, who, len(most.Pools), most.Total.Weighted, i, all)
+			}
 		}
 	}
 }

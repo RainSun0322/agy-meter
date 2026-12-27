@@ -84,6 +84,7 @@ input[type=checkbox],input[type=radio]{flex:none;width:15px;height:15px;margin:0
 .card>header{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;margin-bottom:14px}
 .card>header>:last-child:not(:first-child){margin-left:auto}
 .cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,340px),1fr));gap:16px}
+.pools{grid-template-columns:repeat(auto-fill,minmax(min(100%,460px),1fr))}
 .notice{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px 16px;padding:12px 20px}
 .empty{display:grid;justify-items:center;gap:14px;padding:40px 0}
 .row{display:flex;align-items:baseline;gap:16px;padding:5px 0}
@@ -212,6 +213,7 @@ tr:has(+.below)>*{border-bottom:0}
 .lane i{flex:0 1 0;background:var(--c)}
 .lane i+i{background:linear-gradient(90deg,transparent min(2px,40%),var(--c) 0)} /* the gap in a stack */
 .ranks{grid-template-columns:calc(23% - 16px) minmax(0,1fr)}
+.pools .ranks{grid-template-columns:fit-content(38%) minmax(0,1fr)}
 .lane.sum{margin:8px 0 0;border-top:1px solid var(--bd);border-radius:0;background:none;padding:12px 0 0}
 .lane.sum>:last-child{color:var(--mfg)}
 .lane.sum>:last-child strong{color:var(--fg)}

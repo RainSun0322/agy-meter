@@ -153,6 +153,7 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("POST /api/password", s.view(s.changePassword))
 	m.HandleFunc("GET /api/me", s.view(s.me))
 	m.HandleFunc("GET /api/usage", s.view(s.usage))
+	m.HandleFunc("GET /api/spending", s.view(s.spending))
 	m.HandleFunc("GET /api/pools", s.view(s.pools))
 	m.HandleFunc("GET /api/alerts", s.view(s.alerts))
 	m.HandleFunc("GET /api/devices", s.view(s.devices))

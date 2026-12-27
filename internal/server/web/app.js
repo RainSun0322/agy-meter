@@ -175,29 +175,26 @@ function remaining(v) {
     }))));
 }
 
-// spending is the usage of the running weeks, or of the last seven days if nothing is known about
-// those: by user if there are several, else by account, else by model.
-async function spending() {
-  const dims = dimsOf(self()).map(([k]) => k), week = { cycle: 'weekly' }, days = { days: 7 };
-  const by = dims.includes('user') && S.only[0] !== 'u' ? 'user' : dims.includes('account') ? 'account' : 'model';
-  const load = async (by, time) => ({ ...await get('/api/usage', { by, stack: 'model', ...time }), cycle: time.cycle });
-  let u = await load(by, self().cycles ? week : days);
-  if (u.cycle && !u.cycles.length && u.outside.length) u = await load(by, days);
-  return by === 'account' && u.rows.length < 2 ? load('model', u.cycle ? week : days) : u;
-}
-
-function spent(u) {
-  const to = el('a', { href: '#/usage', class: 'sm', onclick: () => Object.assign(S, { by: u.by, stack: 'model', cycle: u.cycle || '', back: 0, days: 7, pick: {} }) }, '查看');
-  return card([u.cycle ? '当前 7d 周期用量' : '7 天用量', unit(WEIGHTED)], to, !u.rows.length ? none('没有用量')
-    : ranking(u, el('span', {}, dotted(el('strong', {}, usd(u.total.weighted)), `${fmt(total(u.total))} token`, without(u.unpriced, '模型'), without(u.outside, '账号')))));
+// spent has a card for each pool with what was used of it in the running week. If nothing is known
+// about the weeks, it is a single one with the last seven days. The usage page can only be narrowed
+// to pools of which the viewer may know all accounts.
+function spent(u, pools) {
+  const title = [u.cycle ? '当前 7d 周期用量' : '7 天用量', unit(WEIGHTED)], left = without(u.outside, '账号');
+  const to = (by, pick = {}) => el('a', { href: '#/usage', class: 'sm', onclick: () => Object.assign(S, { by, stack: 'model', cycle: u.cycle || '', back: 0, days: 7, pick }) }, '查看');
+  const sum = (x, ...more) => el('span', {}, dotted(el('strong', {}, usd(x.total.weighted)), `${fmt(total(x.total))} token`, ...more));
+  const ranks = (p, ...more) => p?.rows.length ? ranking(p, sum(p, without(p.unpriced, '模型'), ...more)) : none('没有用量');
+  if (u.pools.length < 2) return card(title, to(u.pools[0]?.by || 'model'), ranks(u.pools[0], left));
+  const pick = ({ id, name }) => pools.find(p => p.id === id)?.people?.every(m => !m.key.startsWith('u')) ? { pool: { key: String(id), name } } : {};
+  return [el('div', { class: 'bar' }, el('h2', {}, title), el('span', { class: 'end mute' }, sum(u, left))),
+    el('div', { class: 'cards pools' }, u.pools.map(p => card(p.name, to(p.by, pick(p)), ranks(p))))];
 }
 
 async function overview() {
-  const p = can(), [v, u] = await Promise.all([p.quota && get('/api/pools'), p.usage && spending()]);
-  if (admin() && !S.only && !v.pools.length && !u.rows.length) {
+  const p = can(), [v, u] = await Promise.all([p.quota && get('/api/pools'), p.usage && get('/api/spending')]);
+  if (admin() && !S.only && !v.pools.length && !u.total.calls) {
     return card(null, null, el('div', { class: 'empty' }, none('没有数据'), button('添加设备', addDevice, 'primary')));
   }
-  return [v && remaining(v), u && spent(u)];
+  return [v && remaining(v), u && spent(u, v?.pools)];
 }
 
 /* ---------- usage ---------- */
