@@ -337,3 +337,77 @@ func TestRightsAreCheckedAtEveryAttempt(t *testing.T) {
 		}
 	}
 }
+
+// Accounts of one quota get together, and what was told about it is not told again.
+func TestRemindersFollowThePools(t *testing.T) {
+	for _, x := range []struct{ way, into string }{{"merged", "one"}, {"merged", "two"}, {"moved", "one"}, {"moved", "two"}} {
+		w, in := newWorld(t), newInbox(t)
+		devs := map[string]*dev{"one": w.device(0, "a"), "two": w.device(0, "b")}
+		reset := w.now.Add(48 * time.Hour)
+		step := func(name string, remaining float64, reset time.Time, want string) {
+			t.Helper()
+			w.now = w.now.Add(time.Minute)
+			w.week(devs[name], name, remaining, reset)
+			w.s.hooks.evaluate(context.Background(), true)
+			w.s.hooks.deliver(context.Background())
+			if got := events(in.take()); got != want {
+				t.Errorf("%s into %s, %s at %g: %q, want %q", x.way, x.into, name, remaining, got, want)
+			}
+		}
+		join := func(name, into string) {
+			t.Helper()
+			var as []account
+			w.admn.ok("GET", "/api/accounts", "", &as)
+			ids, pools := map[string]int64{}, map[string]int64{}
+			for _, a := range as {
+				ids[a.Email], pools[a.Email] = a.ID, a.Pool
+			}
+			name, into = acct(name, true).Email, acct(into, true).Email
+			if x.way == "merged" {
+				w.admn.ok("PUT", fmt.Sprintf("/api/admin/pools/%d", pools[name]), fmt.Sprintf(`{"into":%d}`, pools[into]), nil)
+			} else {
+				w.admn.ok("PUT", fmt.Sprintf("/api/admin/accounts/%d", ids[name]), fmt.Sprintf(`{"pool":%d}`, pools[into]), nil)
+			}
+		}
+		other := map[string]string{"one": "two", "two": "one"}[x.into]
+		step("one", .9, reset, "")
+		step("two", .9, reset, "")
+		v := w.pools(w.admn, "")
+		w.admn.ok("PUT", fmt.Sprintf("/api/admin/pools/%d", v.Pools[1].ID), fmt.Sprintf(`{"apart":%d}`, v.Pools[0].ID), nil) // or only one of them is told about
+		w.admn.ok("POST", "/api/webhooks", `{"name":"h","kind":"json","url":"`+in.url+`","thresholds":[50,20,5],"on_reset":true}`, nil)
+		step("one", .4, reset, "quota_low:gemini-weekly:50")
+		step("two", .15, reset, "quota_low:gemini-weekly:20")
+		join(other, x.into)
+		step("two", .15, reset, "")
+		step("one", .14, reset, "")
+		step("two", .04, reset, "quota_low:gemini-weekly:5")
+		w.now = reset
+		step("one", .9, reset.Add(7*24*time.Hour), "quota_reset:gemini-weekly:0")
+	}
+
+	// An account that had another quota before says nothing about the one it shares now.
+	w, in := newWorld(t), newInbox(t)
+	a, b := w.device(0, "a"), w.device(0, "b")
+	w.week(a, "one", .9, w.now.Add(30*time.Hour))
+	w.admn.ok("POST", "/api/webhooks", `{"name":"h","kind":"json","url":"`+in.url+`","thresholds":[50],"on_reset":true}`, nil)
+	w.now = w.now.Add(time.Minute)
+	w.week(a, "one", .1, w.now.Add(30*time.Hour))
+	w.now = w.now.Add(time.Minute)
+	reset := w.now.Add(60 * time.Hour)
+	w.week(b, "two", .9, reset)
+	if got := events(in.take()); got != "quota_low:gemini-weekly:50" {
+		t.Error(got)
+	}
+	v := w.pools(w.admn, "")
+	w.admn.ok("PUT", fmt.Sprintf("/api/admin/pools/%d", v.Pools[0].ID), fmt.Sprintf(`{"into":%d}`, v.Pools[1].ID), nil)
+	w.s.hooks.evaluate(context.Background(), true)
+	w.s.hooks.deliver(context.Background())
+	if got := events(in.take()); got != "" {
+		t.Error("told about another quota:", got)
+	}
+	w.now = w.now.Add(time.Minute)
+	w.week(b, "two", .4, reset)
+	if got := events(in.take()); got != "quota_low:gemini-weekly:50" {
+		t.Errorf("not told about the shared one: %q", got)
+	}
+}

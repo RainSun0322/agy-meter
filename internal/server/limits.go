@@ -158,8 +158,14 @@ const weekly = "-weekly" // how the names of the buckets end that can be limited
 
 // settle follows up on accounts that have moved from one pool to another. Limits of users who
 // have none left there go along, unless the new pool has some for them. They end if an account
-// got a pool of its own. Webhooks for a pool that is gone are for the new one from now on.
+// got a pool of its own. Webhooks for a pool that is gone are for the new one from now on, and do
+// not repeat what they told about the window that the new one is in.
 func settle(tx *sql.Tx, from, into int64, alone bool) error {
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO webhook_state SELECT webhook_id,?,bucket,min(level),reset_at FROM webhook_state s WHERE pool_id IN (?,?)
+		AND abs(reset_at-(SELECT q.reset_at FROM quota q JOIN accounts a ON a.id=q.account_id WHERE a.pool_id=? AND q.bucket=s.bucket ORDER BY q.at DESC LIMIT 1))<=120
+		GROUP BY webhook_id,bucket`, into, from, into, into); err != nil {
+		return err
+	}
 	if !alone {
 		const gone = ` WHERE pool_id=? AND user_id NOT IN (SELECT user_id FROM accounts WHERE pool_id=?)`
 		if _, err := tx.Exec(`INSERT OR IGNORE INTO limits SELECT ?,user_id,bucket,percent FROM limits`+gone, into, from, from); err != nil {
