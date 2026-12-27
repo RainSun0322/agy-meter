@@ -380,10 +380,10 @@ function editPool(p) {
 const weekly = b => b.window === 'weekly';
 function editLimits(p, limits) {
   const leave = then => () => { $('dialog').close(); then(); };
-  const missing = () => p.units > 0 ? link('设置基准', leave(() => { location.hash = '#/settings'; })) : link('设置套餐', leave(() => editPool(p)));
+  const missing = g => p.plan ? link(g.units > 0 ? '设置基准' : '设置倍数', leave(() => { location.hash = '#/settings'; })) : link('设置套餐', leave(() => editPool(p)));
   edit(`${p.name} · 周额度上限`, [{
     name: 'limits', label: '每人最多占用（%）', type: 'grid', rows: [...new Map(p.people.map(m => [m.user, m.owner]))],
-    columns: p.gauges.filter(weekly).map(g => [g.bucket, FAMILY[g.family] || g.family, !(g.capacity_usd > 0) && missing()]),
+    columns: p.gauges.filter(weekly).map(g => [g.bucket, FAMILY[g.family] || g.family, !(g.capacity_usd > 0) && missing(g)]),
     value: (user, bucket) => limits.find(l => l.user === user && l.bucket === bucket)?.limit,
   }], v => api('PUT', `/api/admin/pools/${p.id}`, v));
 }
@@ -694,8 +694,8 @@ const PRICES = [['输入', 'input'], ['缓存读取', 'cache_read'], ['缓存写
 
 function baseline(st) {
   const save = (b, x) => run(() => settings({ pro_base: { ...st.pro_base, [b.bucket]: x } }));
-  return card(['AI Pro 基准用量', unit('USD')], null, table(st.buckets, [
-    ['窗口', b => bucketName(b)],
+  return card(['AI Pro 基准用量', unit('USD')], null, el('div', { class: 'windows' }, table(st.buckets, [
+    ['窗口', b => bucketName(b, '\n')],
     ['基准', b => el('input', {
       type: 'number', min: 0, step: 'any', value: st.pro_base[b.bucket] || '', placeholder: '未设置', 'aria-label': bucketName(b), onchange: ev => save(b, +ev.target.value),
     })],
@@ -703,7 +703,18 @@ function baseline(st) {
       const e = st.estimates?.[b.bucket];
       return e ? [usd(e.usd), ' ', link('采用', () => save(b, +e.usd.toFixed(2)))] : '–';
     }],
-  ]));
+  ])));
+}
+
+// multiples has a field for every plan and window, as the quotas for some models grow less with the
+// plan than others. What is cleared goes back to the usual one.
+function multiples(st) {
+  const field = plan => b => el('input', {
+    type: 'number', min: 0, step: 'any', value: st.plan_units[plan][b.bucket] ?? '', placeholder: '未设置', 'aria-label': `${PLANS[plan]} ${bucketName(b)}`,
+    onchange: ev => run(() => settings({ plan_units: { [plan]: { [b.bucket]: ev.target.value === '' ? null : +ev.target.value } } })),
+  });
+  return card(['套餐倍数', unit('AI Pro = 1')], null, el('div', { class: 'windows' },
+    table(st.buckets, [['窗口', b => bucketName(b, '\n')], ...Object.keys(PLANS).filter(k => st.plan_units[k]).map(k => [PLANS[k], field(k)])])));
 }
 
 function priceName(p) {
@@ -774,7 +785,7 @@ async function preferences() {
   if (!S.me.user.admin) return [account];
   const [st, ps] = await Promise.all([api('GET', '/api/admin/settings'), api('GET', '/api/admin/prices')]);
   const zones = [...new Set([st.timezone, ...Intl.supportedValuesOf('timeZone')])].filter(Boolean).map(z => [z, z]);
-  return [baseline(st), prices(st, ps), card('设备上报', null,
+  return [baseline(st), multiples(st), prices(st, ps), card('设备上报', null,
     row('上报间隔', interval(st, 'report_every', '上报间隔', [0, 5, 10, 15, 30, 60])),
     row('额度查询', seg([['timed', '定时'], ['used', '有新对话时'], ['off', '关闭']], st.quota_query, v => run(() => settings({ quota_query: v })), '额度查询')),
     st.quota_query === 'timed' && row('空闲查询间隔', interval(st, 'quota_idle', '空闲查询间隔', [15, 30, 60, 120, 240, 720, 1440]))),

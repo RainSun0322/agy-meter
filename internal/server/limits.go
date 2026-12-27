@@ -72,7 +72,7 @@ func (s *Server) limits(ctx context.Context, g *sight, pools []*pool) ([]*limite
 					here = append(here, l)
 				}
 			}
-			worth := base[x.Bucket] * p.Units
+			worth := base[x.Bucket] * x.Units
 			if known = append(known, here...); len(here) == 0 || worth <= 0 || x.From == 0 {
 				continue
 			}

@@ -524,6 +524,63 @@ func TestUnrecordedUsageOfAFamily(t *testing.T) {
 	}
 }
 
+// The quota for some models may grow less with the plan than that for others.
+func TestPlansByBucket(t *testing.T) {
+	w := newWorld(t)
+	names := []string{"main", "spare", "gratis"}
+	rep := api.Report{Usage: []api.Call{w.call(1, "main", "gemini-4-neon", 1e6, 0), w.call(2, "main", "claude-opus-5-5", 1e6, 0)}} // $3 and $4
+	for i, name := range names {
+		rep.Accounts = append(rep.Accounts, acct(name, i == 0))
+		rep.Quota = append(rep.Quota, w.gauges(name, w.now, .5, []float64{.4, .7, .1}[i], .5, []float64{.2, .9, .5}[i])...)
+	}
+	w.device(0, "pc").send(rep)
+	pools := []string{"m***n@gmail.com", "s***e@gmail.com", "g***s@gmail.com"}
+	for i, plan := range []string{"ultra5", "pro", "free"} {
+		w.plan(pools[i], plan)
+	}
+	main := w.pools(w.admn, "").find(t, pools[0]).ID
+	w.admn.ok("PUT", fmt.Sprintf("/api/admin/pools/%d", main), `{"limits":{"1":{"gemini-weekly":1,"3p-weekly":3}}}`, nil)
+	w.admn.ok("PUT", "/api/admin/settings", `{"pro_base":{"gemini-weekly":100,"3p-weekly":50}}`, nil)
+
+	// want compares the totals of both weeks, the pools they cover, what the first pool is worth, the
+	// limits that are exceeded and what the settings show.
+	want := func(when, expected string) {
+		t.Helper()
+		v, over := w.pools(w.admn, ""), []*limited{}
+		w.admn.ok("GET", "/api/alerts", "", &over)
+		var st settings
+		w.admn.ok("GET", "/api/admin/settings", "", &st)
+		units, _ := json.Marshal(st.Units)
+		p := v.find(t, pools[0])
+		got := fmt.Sprintf("%s %s %s, %d+%d, $%g $%g, %s, $%.4g %s", v.total("gemini-weekly"), v.total("3p-5h"), v.total("3p-weekly"), v.Counted, v.Free,
+			p.gauge("gemini-weekly").CapacityUSD, p.gauge("3p-weekly").CapacityUSD, told(over), st.Estimate["3p-weekly"].USD, strings.NewReplacer(`"`, "", "gemini-", "g", "3p-", "c", "weekly", "w").Replace(string(units)))
+		if got != expected {
+			t.Errorf("%s:\n got %s\nwant %s", when, got, expected)
+		}
+	}
+	set := func(units string) { w.admn.ok("PUT", "/api/admin/settings", `{"plan_units":`+units+`}`, nil) }
+	const usual = "{free:{},ultra20:{c5h:20,cw:20,g5h:20,gw:20},ultra5:{c5h:5,cw:5,g5h:5,gw:5}}"
+	want("as Google says", "2.70/6 3.00/6 1.90/6, 2+1, $500 $250, , $1 "+usual)
+	set(`{"ultra5":{"3p-weekly":2.5}}`)
+	want("less for some", "2.70/6 3.00/6 1.40/3.5, 2+1, $500 $125, m***n@gmail.com/boss/3p 3.2/3!, $2 "+strings.Replace(usual, "ultra5:{c5h:5,cw:5", "ultra5:{c5h:5,cw:2.5", 1))
+	set(`{"ultra5":{"3p-5h":0},"free":{"gemini-weekly":0.5}}`)
+	want("nothing for one, and a free plan", "2.75/6.5 0.50/1 1.40/3.5, 3+0, $500 $125, m***n@gmail.com/boss/3p 3.2/3!, $2 {free:{gw:0.5},ultra20:{c5h:20,cw:20,g5h:20,gw:20},ultra5:{c5h:0,cw:2.5,g5h:5,gw:5}}")
+	w.admn.ok("PUT", fmt.Sprintf("/api/admin/pools/%d", main), `{"plan":"custom","units":2}`, nil)
+	want("a pool with a number of its own", "1.55/3.5 1.50/3 1.30/3, 3+0, $200 $100, m***n@gmail.com/boss/3p 4/3! m***n@gmail.com/boss/gemini 1.5/1!, $2.5 {free:{gw:0.5},ultra20:{c5h:20,cw:20,g5h:20,gw:20},ultra5:{c5h:0,cw:2.5,g5h:5,gw:5}}")
+	w.plan(pools[0], "ultra5")
+	for _, units := range []string{`{"pro":{"3p-weekly":2}}`, `{"custom":{"3p-weekly":2}}`, `{"":{"3p-weekly":2}}`, `{"ultra5":{"3p-weekly":-1}}`, `{"ultra5":{"3p-weekly":10001}}`, `{"ultra5":{"3p-weekly":"x"}}`, `{"ultra5":{"":2}}`} {
+		if code, _ := w.admn.do("PUT", "/api/admin/settings", `{"plan_units":`+units+`}`); code != 400 {
+			t.Errorf("%s: %d", units, code)
+		}
+	}
+	set(`{"ultra5":{"3p-weekly":null,"3p-5h":5},"free":{"gemini-weekly":0}}`)
+	want("as before", "2.70/6 3.00/6 1.90/6, 2+1, $500 $250, , $1 "+usual)
+	var kept string
+	if w.s.db.QueryRow(`SELECT value FROM settings WHERE key='plan_units'`).Scan(&kept); kept != `{"free":{},"ultra5":{}}` {
+		t.Error("what is as usual was kept:", kept)
+	}
+}
+
 /* ---------- prices ---------- */
 
 // What an account used of a quota is counted in the window that quota is in right now, for

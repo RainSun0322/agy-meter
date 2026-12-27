@@ -19,6 +19,25 @@ import (
 // official ratio for the free plan, so it is shown but not added up.
 var planUnits = map[string]float64{"pro": 1, "ultra5": 5, "ultra20": 20, "free": 0, "": 0}
 
+// otherPlans are those whose worth can be changed. Pro is the unit.
+var otherPlans = []string{"free", "ultra5", "ultra20"}
+
+// multiples has what administrators say instead, by plan and bucket: the quota for some models may
+// grow less with the plan than that for others.
+type multiples map[string]map[string]float64
+
+func (m multiples) of(plan, bucket string) float64 {
+	if x, ok := m[plan][bucket]; ok {
+		return x
+	}
+	return planUnits[plan]
+}
+
+func (s *Server) multiples(ctx context.Context) (multiples, error) {
+	m := multiples{}
+	return m, setting(ctx, s.db, "plan_units", &m)
+}
+
 func guessPlan(text string) string {
 	t := strings.ToLower(text)
 	switch {
@@ -62,6 +81,7 @@ type gauge struct {
 	// OtherUSD cover the time since then.
 	From int64 `json:"from,omitempty"`
 
+	Units       float64  `json:"units,omitempty"` // how many Pro plans it is worth, if that is known
 	CapacityUSD float64  `json:"capacity_usd,omitempty"`
 	Members     []member `json:"members,omitempty"`
 	OtherUSD    float64  `json:"other_usd"` // used, but by nobody listed in Members
@@ -90,7 +110,7 @@ type pool struct {
 	ID       int64         `json:"id"`
 	Name     string        `json:"name"`
 	Plan     string        `json:"plan"`
-	Units    float64       `json:"units"`
+	Units    float64       `json:"units"` // unless something else was set for a bucket
 	Shared   bool          `json:"shared"`
 	Gauges   []*gauge      `json:"gauges"`
 	People   []*person     `json:"people,omitempty"` // whose usage may be seen
@@ -116,6 +136,11 @@ func (p *pool) gauge(bucket string) *gauge {
 		}
 	}
 	return nil
+}
+
+// counts reports whether a pool has a part in the totals.
+func (p *pool) counts() bool {
+	return len(p.Gauges) == 0 && p.Units > 0 || slices.ContainsFunc(p.Gauges, func(g *gauge) bool { return g.Units > 0 })
 }
 
 // sameQuota compares the gauges of two accounts: 1 when they show one shared quota,
@@ -147,6 +172,10 @@ func abs64(x float64) float64 { return max(x, -x) }
 // loadPools returns all pools with their current gauges, whoever may see them.
 func (s *Server) loadPools(ctx context.Context) ([]*pool, error) {
 	now := s.now().Unix()
+	set, err := s.multiples(ctx)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := s.db.QueryContext(ctx, `SELECT p.id,p.name,p.plan,p.units,(SELECT count(*) FROM accounts WHERE pool_id=p.id) FROM pools p ORDER BY p.id`)
 	if err != nil {
 		return nil, err
@@ -189,6 +218,9 @@ func (s *Server) loadPools(ctx context.Context) ([]*pool, error) {
 		g.Family, _, _ = strings.Cut(g.Bucket, "-")
 		if g.Window == "" {
 			_, g.Window, _ = strings.Cut(g.Bucket, "-")
+		}
+		if g.Units = p.Units; p.Plan != "custom" {
+			g.Units = set.of(p.Plan, g.Bucket)
 		}
 		if p.raw[g.account] == nil {
 			p.raw[g.account] = map[string]*gauge{}
@@ -384,25 +416,28 @@ func (s *Server) poolsFor(ctx context.Context, v *Viewer, breakdown bool) (*pool
 		case p.SameAs != 0:
 			out.Pending++
 			continue
-		case p.Plan == "free":
+		case !p.counts() && p.Plan == "free":
 			out.Free++
 			continue
-		case p.Units <= 0:
+		case !p.counts():
 			out.NoPlan++
 			continue
 		}
 		out.Counted++
 		for _, x := range p.Gauges {
+			if x.Units <= 0 {
+				continue
+			}
 			t := totals[x.Bucket]
 			if t == nil {
 				t = &total{Bucket: x.Bucket, Family: x.Family, Window: x.Window}
 				totals[x.Bucket] = t
 				out.Totals = append(out.Totals, t)
 			}
-			t.Units += p.Units
-			t.Have += p.Units * x.Remaining
-			t.USD += p.Units * out.Base[x.Bucket]
-			t.HaveUSD += p.Units * out.Base[x.Bucket] * x.Remaining
+			t.Units += x.Units
+			t.Have += x.Units * x.Remaining
+			t.USD += x.Units * out.Base[x.Bucket]
+			t.HaveUSD += x.Units * out.Base[x.Bucket] * x.Remaining
 		}
 	}
 	sort.Slice(out.Totals, func(i, j int) bool {
@@ -482,7 +517,7 @@ func (s *Server) shares(ctx context.Context, g *sight, p *pool, base map[string]
 		return nil
 	}
 	for _, x := range p.Gauges {
-		x.CapacityUSD = base[x.Bucket] * p.Units
+		x.CapacityUSD = base[x.Bucket] * x.Units
 		used := x.CapacityUSD * (1 - x.Remaining)
 		if x.From == 0 {
 			continue
@@ -576,7 +611,7 @@ func (s *Server) estimates(ctx context.Context) (map[string]estimate, error) {
 				members = append(members, a)
 			}
 		}
-		if p.Units <= 0 || p.SameAs != 0 || len(members) == 0 {
+		if !p.counts() || p.SameAs != 0 || len(members) == 0 {
 			continue
 		}
 		if err := s.shares(ctx, g, p, nil, members, nil); err != nil {
@@ -587,10 +622,10 @@ func (s *Server) estimates(ctx context.Context) (map[string]estimate, error) {
 			for _, m := range x.Members {
 				e.Spent += m.USD
 			}
-			if e.Used < .05 || e.Spent == 0 { // too little to divide by
+			if e.Used < .05 || e.Spent == 0 || x.Units <= 0 { // too little to divide by
 				continue
 			}
-			if e.USD = e.Spent / e.Used / p.Units; e.USD > out[x.Bucket].USD {
+			if e.USD = e.Spent / e.Used / x.Units; e.USD > out[x.Bucket].USD {
 				out[x.Bucket] = e
 			}
 		}

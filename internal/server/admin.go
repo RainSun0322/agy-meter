@@ -591,7 +591,8 @@ func (p pace) valid() error {
 
 type settings struct {
 	Base     map[string]float64  `json:"pro_base"`
-	Timezone string              `json:"timezone"` // empty while following the server
+	Units    multiples           `json:"plan_units"` // also those that were never changed
+	Timezone string              `json:"timezone"`   // empty while following the server
 	Zone     string              `json:"server_zone"`
 	Feed     string              `json:"price_feed"`
 	State    feedState           `json:"price_feed_state"`
@@ -637,6 +638,19 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request, v *Viewer) 
 		out.Buckets = append(out.Buckets, &gauge{Bucket: b, Family: f, Window: win})
 	}
 	sort.Slice(out.Buckets, func(i, j int) bool { return gaugeOrder(out.Buckets[i]) < gaugeOrder(out.Buckets[j]) })
+	set, err := s.multiples(ctx)
+	if err != nil {
+		return err
+	}
+	out.Units = multiples{}
+	for _, plan := range otherPlans {
+		out.Units[plan] = map[string]float64{}
+		for _, b := range out.Buckets {
+			if _, changed := set[plan][b.Bucket]; changed || planUnits[plan] > 0 {
+				out.Units[plan][b.Bucket] = set.of(plan, b.Bucket)
+			}
+		}
+	}
 	return reply(w, out)
 }
 
@@ -647,10 +661,11 @@ func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request, v *Viewer)
 		return err
 	}
 	in := struct {
-		Base     map[string]float64 `json:"pro_base"`
-		Timezone *string            `json:"timezone"`
-		Feed     *string            `json:"price_feed"`
-		Factor   map[string]float64 `json:"quota_factor"` // merged; 1 removes an entry
+		Base     map[string]float64             `json:"pro_base"`
+		Units    map[string]map[string]*float64 `json:"plan_units"` // merged; null brings the usual one back
+		Timezone *string                        `json:"timezone"`
+		Feed     *string                        `json:"price_feed"`
+		Factor   map[string]float64             `json:"quota_factor"` // merged; 1 removes an entry
 		pace
 	}{pace: old}
 	if err := decode(r, &in); err != nil {
@@ -691,6 +706,33 @@ func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request, v *Viewer)
 			}
 		}
 		if err := putSetting(ctx, s.db, "pro_base", in.Base); err != nil {
+			return err
+		}
+	}
+	if len(in.Units) > 0 {
+		all, err := s.multiples(ctx)
+		if err != nil {
+			return err
+		}
+		for plan, buckets := range in.Units {
+			if !slices.Contains(otherPlans, plan) {
+				return bad("未知的套餐")
+			}
+			if all[plan] == nil {
+				all[plan] = map[string]float64{}
+			}
+			for b, x := range buckets {
+				switch {
+				case b == "" || len(b) > 60 || x != nil && !(*x >= 0 && *x <= 10000):
+					return bad("倍数需要在 0 到 10000 之间")
+				case x == nil || *x == planUnits[plan]:
+					delete(all[plan], b)
+				default:
+					all[plan][b] = *x
+				}
+			}
+		}
+		if err := putSetting(ctx, s.db, "plan_units", all); err != nil {
 			return err
 		}
 	}

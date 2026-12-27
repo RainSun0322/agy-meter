@@ -129,6 +129,13 @@ sub{margin-left:4px;color:var(--mfg);font-size:max(10px,.8em);line-height:0}
 .share i{display:block;height:100%;border-radius:2px}
 
 .num .link+.link{margin-left:14px}
+@media (max-width:600px){
+  .windows table{table-layout:fixed}
+  .windows th:first-child{width:94px}
+  .windows :is(th,td){padding-right:8px}
+  .windows td:first-child{white-space:pre-line}
+  .windows input{width:100%;max-width:110px}
+}
 .head{display:flex;gap:6px}
 .head>div{flex:1}
 .fold{flex:none;width:22px;height:21px;margin-left:-6px;border:0;border-radius:6px;background:none;padding:0;color:var(--mfg);cursor:pointer}
