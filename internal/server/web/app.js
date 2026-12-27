@@ -178,11 +178,17 @@ function remaining(v) {
 // spent has a card for each pool with what was used of it in the running week. If nothing is known
 // about the weeks, it is a single one with the last seven days. The usage page can only be narrowed
 // to pools of which the viewer may know all accounts.
-function spent(u, pools) {
+function spent(u, pools = []) {
   const title = [u.cycle ? '当前 7d 周期用量' : '7 天用量', unit(WEIGHTED)], left = without(u.outside, '账号');
   const to = (by, pick = {}) => el('a', { href: '#/usage', class: 'sm', onclick: () => Object.assign(S, { by, stack: 'model', cycle: u.cycle || '', back: 0, days: 7, pick }) }, '查看');
-  const sum = (x, ...more) => el('span', {}, dotted(el('strong', {}, usd(x.total.weighted)), `${fmt(total(x.total))} token`, ...more));
-  const ranks = (p, ...more) => p?.rows.length ? ranking(p, sum(p, without(p.unpriced, '模型'), ...more)) : none('没有用量');
+  const sum = (x, ...more) => dotted(el('strong', {}, usd(x.total.weighted)), `${fmt(total(x.total))} token`, ...more);
+  // Nobody knows whose the rest is, so it is not there while only some of the users are shown. Of two
+  // pools that seem to have the same quota, one has it.
+  const rest = id => beyond(!S.only && pools.find(p => p.id === id && !p.same_as)?.gauges.filter(weekly) || []);
+  const ranks = (p, ...more) => {
+    const other = rest(p?.id), sums = [p?.rows.length > 0 && ['合计', sum(p, without(p.unpriced, '模型'), ...more)], other > 0 && [theirs(), el('strong', {}, usd(other))]].filter(Boolean);
+    return sums.length ? ranking(p, sums) : none('没有用量');
+  };
   if (u.pools.length < 2) return card(title, to(u.pools[0]?.by || 'model'), ranks(u.pools[0], left));
   const pick = ({ id, name }) => pools.find(p => p.id === id)?.people?.every(m => !m.key.startsWith('u')) ? { pool: { key: String(id), name } } : {};
   return [el('div', { class: 'bar' }, el('h2', {}, title), el('span', { class: 'end mute' }, sum(u, left))),
@@ -317,6 +323,11 @@ const latest = p => p.gauges.reduce((a, g) => g.at > (a?.at || 0) ? g : a, null)
 const updated = p => latest(p) && `${ago(latest(p).at)}更新`;
 const usedBy = (people, g) => (g.members || []).filter(m => people.some(x => x.key === m.key)).reduce((a, m) => a + m.usd, 0);
 const gaugeCell = g => [el('div', { class: 'left' }, el('strong', {}, pct(g.remaining)), warning(g.remaining)), meter(g.remaining, bucketName(g)), sub(reset(g))];
+
+// beyond is what was used of some windows, but by nobody who is shown. Readings are not precise
+// enough to tell very little from nothing. For sub-users it includes what they may not see.
+const beyond = gauges => gauges.some(g => g.other_usd > g.capacity_usd * .005) ? gauges.reduce((a, g) => a + g.other_usd, 0) : 0;
+const theirs = () => admin() ? '未统计' : '其他';
 const dotted = (...parts) => parts.filter(Boolean).flatMap((x, i) => i ? [' · ', x] : [x]);
 
 // What somebody used of the week. It takes more digits to see that they have just exceeded their
@@ -346,7 +357,7 @@ function poolRows(p, buckets, limits) {
   for (const l of new Map(limits.map(l => [l.user, l])).values()) { // a limit is for all accounts of somebody
     if (of(l.user).length > 1) rows.push([`${l.name} 合计`, g => share(g, usedBy(of(l.user), g), l.user)]);
   }
-  if (people.length && p.gauges.some(g => g.other_usd > g.capacity_usd * .005)) rows.push([admin() ? '未统计' : '其他', g => share(g, g.other_usd)]);
+  if (people.length && beyond(p.gauges)) rows.push([theirs(), g => share(g, g.other_usd)]);
   const plan = p.plan === 'custom' ? `自定义 ${p.units}x` : p.plan && PLANS[p.plan];
   return el('tbody', {},
     el('tr', {}, el('th', { scope: 'row' }, el('strong', {}, p.name),

@@ -329,6 +329,16 @@ func (s *Server) poolsFor(ctx context.Context, v *Viewer, breakdown bool) (*pool
 		members[a.Pool] = append(members[a.Pool], a)
 		visible[a.Pool] = visible[a.Pool] || chosen.account(a.ID, rights{Quota: true})
 	}
+	quota := func(p *pool) int64 { // it seems to be the same for several pools until an administrator has decided
+		if v.Admin && p.SameAs != 0 {
+			return p.SameAs
+		}
+		return p.ID
+	}
+	users := map[int64][]*account{} // of each quota
+	for _, p := range all {
+		users[quota(p)] = append(users[quota(p)], members[p.ID]...)
+	}
 	last := lastCalls{}
 	if breakdown {
 		if last, err = s.lastCalls(ctx); err != nil {
@@ -345,7 +355,7 @@ func (s *Server) poolsFor(ctx context.Context, v *Viewer, breakdown bool) (*pool
 		}
 		p.Name = names[p.ID]
 		if breakdown {
-			if err := s.shares(ctx, g, p, out.Base, members[p.ID], last); err != nil {
+			if err := s.shares(ctx, g, p, out.Base, users[quota(p)], last); err != nil {
 				return nil, err
 			}
 		}
@@ -433,7 +443,8 @@ func (s *Server) factors(ctx context.Context) (factors, error) {
 
 // shares works out who used how much of each running window. agy deducts quota in
 // proportion to the cost of the tokens, so usage is compared in US dollars. It takes both to
-// see somebody here: the right to see their usage, and that to see their quota.
+// see somebody here: the right to see their usage, and that to see their quota. Accounts of other
+// pools that seem to have the same quota are not listed, but what they used is not missing either.
 func (s *Server) shares(ctx context.Context, g *sight, p *pool, base map[string]float64, accounts []*account, last lastCalls) error {
 	seen, named := rights{Usage: true, Quota: true}, rights{Usage: true, Quota: true, Accounts: true}
 	var ids []int64
@@ -449,6 +460,10 @@ func (s *Server) shares(ctx context.Context, g *sight, p *pool, base map[string]
 			if !g.cell(a.ID, device, seen) {
 				continue
 			}
+			ids = append(ids, a.ID)
+			if a.Pool != p.ID {
+				continue
+			}
 			k, name := who(a.ID, device)
 			q := present[k]
 			if q == nil {
@@ -461,10 +476,9 @@ func (s *Server) shares(ctx context.Context, g *sight, p *pool, base map[string]
 				present[k], p.People = q, append(p.People, q)
 			}
 			q.Last = max(q.Last, last[[2]int64{device, a.ID}])
-			ids = append(ids, a.ID)
 		}
 	}
-	if len(ids) == 0 {
+	if len(present) == 0 {
 		return nil
 	}
 	for _, x := range p.Gauges {
@@ -476,10 +490,12 @@ func (s *Server) shares(ctx context.Context, g *sight, p *pool, base map[string]
 		spent := map[string]float64{}
 		sum := 0.0
 		err := s.cells(ctx, g, seen, x.From-x.From%slot, s.now().Unix()+slot, nil, "0", ids, func(c cell) {
-			if family(c.model) == x.Family {
+			if family(c.model) != x.Family {
+				return
+			}
+			if sum += c.weighted(); g.accounts[c.who[0]].Pool == p.ID {
 				k, _ := who(c.who[0], c.who[1])
 				spent[k] += c.weighted()
-				sum += c.weighted()
 			}
 		})
 		if err != nil {

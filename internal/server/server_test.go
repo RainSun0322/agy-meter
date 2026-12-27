@@ -479,6 +479,51 @@ func TestShareOfEachFamilyMember(t *testing.T) {
 	}
 }
 
+// While nobody has said whether some pools share a quota, the usage of each of them is recorded
+// for all. What is missing is the same before and after they are merged.
+func TestUnrecordedUsageOfAFamily(t *testing.T) {
+	w := newWorld(t)
+	bob, id := w.sub("bob", "")
+	names, reset := []string{"one", "two", "tri"}, w.now.Add(50*time.Hour)
+	for i, name := range names {
+		d := w.device(map[bool]int64{true: id}[name == "tri"], name) // $3, $6 and $9
+		d.send(api.Report{Accounts: []api.Account{acct(name, true)}, Usage: []api.Call{w.call(i+1, name, "gemini-4-neon", int64(i+1)*1e6, 0)}, Quota: []api.Reading{
+			{Acct: key(name), Bucket: "gemini-weekly", Window: "weekly", Remaining: .75, ResetAt: reset.Unix(), At: w.now.Unix()}}})
+	}
+	var ids []int64
+	for _, p := range w.pools(w.admn, "").Pools {
+		ids = append(ids, p.ID)
+		w.admn.ok("PUT", fmt.Sprintf("/api/admin/pools/%d", p.ID), `{"plan":"pro"}`, nil) // $30 of $120 are gone
+	}
+	missing := func(b *browser, query string) string {
+		t.Helper()
+		out := []string{}
+		for _, p := range w.pools(b, query).Pools {
+			out = append(out, fmt.Sprintf("%.4g", p.gauge("gemini-weekly").OtherUSD))
+		}
+		return strings.Join(out, " ")
+	}
+	if got := missing(w.admn, ""); got != "12 12 12" {
+		t.Error("not confirmed:", got)
+	}
+	for query, want := range map[string]string{"?user=1": "12 12", fmt.Sprintf("?user=%d", id): "12"} { // the header picks pools
+		if got := missing(w.admn, query); got != want {
+			t.Errorf("not confirmed, %s: %s", query, got)
+		}
+	}
+	if got := missing(bob, ""); got != "21" { // he only sees his own
+		t.Error("for a sub-user:", got)
+	}
+	w.admn.ok("PUT", fmt.Sprintf("/api/admin/pools/%d", ids[1]), fmt.Sprintf(`{"into":%d}`, ids[0]), nil)
+	if got := missing(w.admn, ""); got != "12 12" {
+		t.Error("two of them merged:", got)
+	}
+	w.admn.ok("PUT", fmt.Sprintf("/api/admin/pools/%d", ids[2]), fmt.Sprintf(`{"apart":%d}`, ids[0]), nil)
+	if got := missing(w.admn, ""); got != "21 21" {
+		t.Error("the third one has a quota of its own:", got)
+	}
+}
+
 /* ---------- prices ---------- */
 
 // What an account used of a quota is counted in the window that quota is in right now, for

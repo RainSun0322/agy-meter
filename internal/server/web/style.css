@@ -215,11 +215,13 @@ tr:has(+.below)>*{border-bottom:0}
 .ranks{grid-template-columns:calc(23% - 16px) minmax(0,1fr)}
 .pools .ranks{grid-template-columns:fit-content(38%) minmax(0,1fr)}
 .lane.sum{margin:8px 0 0;border-top:1px solid var(--bd);border-radius:0;background:none;padding:12px 0 0}
+.lane.sum+.lane.sum{margin-top:4px;border-top:0;padding-top:0}
+.tip:first-child+.lane.sum{margin-top:0;border-top:0;padding-top:0}
 .lane.sum>:last-child{color:var(--mfg)}
 .lane.sum>:last-child strong{color:var(--fg)}
 @media (max-width:600px){
   .lane{grid-template-columns:1fr}
-  .lane.sum{grid-template-columns:auto 1fr;column-gap:16px}
+  .lane.sum{grid-template-columns:3em 1fr;column-gap:16px}
   .card>header>.acts:last-child:not(:first-child){margin-left:0}
 }
 
