@@ -114,6 +114,58 @@ func TestDividedColumns(t *testing.T) {
 	}
 }
 
+// A range can begin and end with any hour. Below 36 hours there is a bar for each of them.
+func TestRangesInHours(t *testing.T) {
+	w := newWorld(t) // 20:00 on the 23rd in Shanghai
+	d := w.device(0, "pc")
+	var calls []api.Call
+	add := func(from time.Time, hours int) { // one call in each hour
+		for i := range hours {
+			c := w.call(len(calls)+1, "", "gemini-4-neon", 1, 0)
+			c.TS = from.Add(time.Duration(i)*time.Hour + 17*time.Minute).Unix()
+			calls = append(calls, c)
+		}
+	}
+	add(time.Date(2026, 12, 20, 16, 0, 0, 0, time.UTC), 68) // from the 21st, 0:00 to the 23rd, 19:59
+	add(time.Date(2026, 10, 24, 22, 0, 0, 0, time.UTC), 25) // the 25th in Berlin, when 2:00 comes twice
+	add(time.Date(2026, 3, 28, 23, 0, 0, 0, time.UTC), 23)  // the 29th there, when it does not come at all
+	d.send(api.Report{Usage: calls})
+	for _, x := range []struct{ zone, from, to, want string }{
+		{"Asia/Shanghai", "2026-12-22T08", "2026-12-22T11", "3 in 3 hours from 22 08:00 to 22 10:00, 12-22:8 to 12-22:11"},
+		{"Asia/Shanghai", "2026-12-22T8", "2026-12-22T9", "1 in 1 hours from 22 08:00 to 22 08:00, 12-22:8 to 12-22:9"},
+		{"Asia/Shanghai", "2026-12-21T20", "2026-12-22T07", "11 in 11 hours from 21 20:00 to 22 06:00, 12-21:20 to 12-22:7"},
+		{"Asia/Shanghai", "2026-12-21T12", "2026-12-22T23", "35 in 35 hours from 21 12:00 to 22 22:00, 12-21:12 to 12-22:23"},
+		{"Asia/Shanghai", "2026-12-21T12", "2026-12-22T24", "36 in 2 days from 21  to 22 , 12-21:12 to 12-22:24"}, // that is 36 hours
+		{"Asia/Shanghai", "2026-12-21T23", "2026-12-23T01", "26 in 26 hours from 21 23:00 to 23 00:00, 12-21:23 to 12-23:1"},
+		{"Asia/Shanghai", "2026-12-23T18", "2026-12-23T24", "2 in 6 hours from 23 18:00 to 23 23:00, 12-23:18 to 12-23:24"},
+		{"Asia/Shanghai", "2026-12-22", "2026-12-22", "24 in 24 hours from 22 00:00 to 22 23:00, 12-22:0 to 12-22:24"}, // like pages of older versions
+		{"Asia/Shanghai", "2026-12-22", "2026-12-23", "44 in 2 days from 22  to 23 , 12-22:0 to 12-23:24"},
+		{"Europe/Berlin", "2026-10-25T02", "2026-10-25T03", "2 in 2 hours from 25 02:00 to 25 02:00, 10-25:2 to 10-25:3"},
+		{"Europe/Berlin", "2026-10-25T01", "2026-10-25T04", "4 in 4 hours from 25 01:00 to 25 03:00, 10-25:1 to 10-25:4"},
+		{"Europe/Berlin", "2026-03-29T01", "2026-03-29T04", "2 in 2 hours from 29 01:00 to 29 03:00, 03-29:1 to 03-29:4"},
+		{"Europe/Berlin", "2026-03-29T02", "2026-03-29T04", "1 in 1 hours from 29 03:00 to 29 03:00, 03-29:3 to 03-29:4"},
+	} {
+		w.admn.ok("PUT", "/api/admin/settings", `{"timezone":"`+x.zone+`"}`, nil)
+		u := w.cycle(w.admn, "from="+x.from+"&to="+x.to)
+		first, last, drawn := u.Daily[0], u.Daily[len(u.Daily)-1], int64(0)
+		for _, r := range u.Daily {
+			drawn += r.Tokens["gemini-4-neon"]
+			if r.Tokens["gemini-4-neon"] != 1 && u.Bar == "hour" && r.Day+r.Hour < "2026-12-2320" { // that is now
+				t.Errorf("%s to %s: %+v", x.from, x.to, r)
+			}
+		}
+		got := fmt.Sprintf("%d in %d %ss from %s %s to %s %s, %s:%d to %s:%d", u.Total.Input, len(u.Daily), u.Bar, first.Day[8:], first.Hour, last.Day[8:], last.Hour, u.From[5:], u.Hours[0], u.To[5:], u.Hours[1])
+		if got != x.want || drawn != u.Total.Input {
+			t.Errorf("%s to %s, %s: %s\nwant %s, %d are drawn", x.from, x.to, x.zone, got, x.want, drawn)
+		}
+	}
+	for _, q := range []string{"from=2026-12-22T08&to=2026-12-22T08", "from=2026-12-22T09&to=2026-12-22T08", "from=2026-12-22T08&to=2026-12-22T25", "from=2026-12-22T-1&to=2026-12-22", "from=2026-12-22Tx&to=2026-12-22", "from=2026-12-22T&to=2026-12-22", "from=2026-12-22", "from=2010-01-01&to=2026-12-22"} {
+		if code, _ := w.admn.do("GET", "/api/usage?"+q, ""); code != 400 {
+			t.Errorf("%s: %d", q, code)
+		}
+	}
+}
+
 // Whatever costs the most comes first, and the factor of a model is part of its cost.
 func TestWeightedCost(t *testing.T) {
 	w := newWorld(t)

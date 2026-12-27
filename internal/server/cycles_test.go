@@ -20,6 +20,7 @@ type cyclePage struct {
 	Daily         []timeRow
 	Cycles        []cycle
 	Outside       []string
+	Hours         [2]int
 }
 
 func (w *world) cycle(b *browser, query string) (u cyclePage) {
@@ -103,7 +104,7 @@ func TestRunningCycles(t *testing.T) {
 		{"cycle=5h&by=model&model=" + neon, "G=3", "14 23 16:45=2 23 19:45=1", "m gemini 12/23 16:53 - 12/23 21:53", "Gemini API key, 未知账号"},
 		{"cycle=weekly&by=account", "s=256 m=111", "5 19=8 23=359", "m gemini 12/19 20:00 - 12/26 20:00, m 3p 12/22 20:00 - 12/29 20:00, s gemini 12/23 08:00 - 12/30 08:00", "Gemini API key, s***e@gmail.com, 未知账号"},
 		{"cycle=weekly&by=model", "G=271 C=96", "5 19=8 23=359", "m gemini 12/19 20:00 - 12/26 20:00, m 3p 12/22 20:00 - 12/29 20:00, s gemini 12/23 08:00 - 12/30 08:00", "Gemini API key, s***e@gmail.com, 未知账号"},
-		{"cycle=weekly&by=model&model=" + opus, "C=96", "2 23=96", "m 3p 12/22 20:00 - 12/29 20:00", "s***e@gmail.com"},
+		{"cycle=weekly&by=model&model=" + opus, "C=96", "25 23 18:00=64 23 19:00=32", "m 3p 12/22 20:00 - 12/29 20:00", "s***e@gmail.com"},  // less than 36 hours
 		{"cycle=weekly&by=model&model=" + neon + "&account=" + spare, "G=256", "24 23 19:00=256", "s gemini 12/23 08:00 - 12/30 08:00", ""}, // it began today
 		{"cycle=5h&by=model&account=" + spare, "", "1", "", "s***e@gmail.com"},
 	} {

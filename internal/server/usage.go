@@ -187,6 +187,16 @@ func dayStart(y int, m time.Month, d int, loc *time.Location) time.Time {
 	return t
 }
 
+// hourStart is when an hour of a day begins. If the clocks skip it, that is when they do, and if it
+// comes twice, the first one counts.
+func hourStart(y int, m time.Month, d, h int, loc *time.Location) time.Time {
+	t, end := dayStart(y, m, d, loc), dayStart(y, m, d+1, loc)
+	for t.Before(end) && t.Hour() < h {
+		t = t.Add(15 * time.Minute) // no change of the clocks is in between
+	}
+	return t
+}
+
 // nextDay is when the day after a time begins.
 func nextDay(t time.Time) time.Time {
 	y, m, d := t.Date()
@@ -483,17 +493,21 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request, v *Viewer) error 
 		names[x.Key] = x.Name
 	}
 	date := func(t time.Time) string { return t.In(loc).Format(time.DateOnly) }
+	end := at.to.Add(-time.Second)
+	if at.cycles && at.back == 0 {
+		end = now.In(loc)
+	}
 	out := sums.answer()
 	maps.Copy(out, map[string]any{"bar": map[string]string{byDay: "day", byHour: "hour", byQuarter: "quarter"}[at.unit],
-		"from": date(at.from), "to": date(at.to.Add(-time.Second)), "today": date(now),
+		"from": date(at.from), "to": date(end), "hours": [2]int{at.from.Hour(), end.Hour() + 1}, "today": date(now),
 		"daily": daily, "choices": filters.choices(), "timezone": loc.String(),
 		"models": names}) // pages of 0.2.3 that are still open need these to draw, and only then load the new files
 	if at.cycles {
 		out["cycles"], out["outside"] = inOrder(sums.cycles, loc), inside(outside)
-		if at.back == 0 {
-			out["to"] = date(now)
-		} else if out["older"], err = s.older(ctx, g, at, sums.cycles); err != nil {
-			return err
+		if at.back > 0 {
+			if out["older"], err = s.older(ctx, g, at, sums.cycles); err != nil {
+				return err
+			}
 		}
 	}
 	return reply(w, out)
@@ -511,6 +525,9 @@ type times struct {
 	back     int    // how many cycles they are before the running ones
 	want     rights // that it takes
 }
+
+// hourly is how long a chart with a bar for each hour can be.
+const hourly = 36 * time.Hour
 
 // fit makes the charts begin with the first cycle in which something was used, and end with the last
 // one unless that is running.
@@ -534,12 +551,16 @@ func (at *times) fit(used map[*cycle]bool, now time.Time) {
 	at.chart = dayStart(y, m, d, loc)
 	if tomorrow := nextDay(at.chart); now.Before(tomorrow) {
 		at.unit, at.to = byHour, tomorrow
+	} else if at.to.Sub(at.from) < hourly {
+		if at.unit, at.chart = byHour, hourStart(y, m, d, at.from.Hour(), loc); at.back == 0 {
+			at.to = now.Add(time.Second)
+		}
 	}
 }
 
-// period reads what to sum up: the last few days, from one date to another, or the quota windows of
+// period reads what to sum up: the last few days, from one hour to another, or the quota windows of
 // one length, which are running or were so many before those. The chart starts earlier when there are
-// only a few days, because so few columns say little. A single day is shown by the hour instead.
+// only a few days, because so few columns say little. A day or little more is shown by the hour.
 func (s *Server) period(r *http.Request, v *Viewer, g *sight, now time.Time) (at times, err error) {
 	loc := now.Location()
 	y, m, d := now.Date()
@@ -571,14 +592,12 @@ func (s *Server) period(r *http.Request, v *Viewer, g *sight, now time.Time) (at
 		return at, nil
 	}
 	if a, b := r.FormValue("from"), r.FormValue("to"); a != "" || b != "" {
-		first, err := time.Parse(time.DateOnly, a)
-		last, wrong := time.Parse(time.DateOnly, b)
-		if err != nil || wrong != nil || last.Before(first) || last.Sub(first) > maxDays*24*time.Hour {
+		first, ok := hourOf(a, 0, loc)
+		last, fine := hourOf(b, 24, loc)
+		if !ok || !fine || !last.After(first) || last.Sub(first) > (maxDays+1)*24*time.Hour {
 			return at, bad("日期范围无效")
 		}
-		at.from = dayStart(first.Year(), first.Month(), first.Day(), loc)
-		at.to = dayStart(last.Year(), last.Month(), last.Day()+1, loc)
-		at.chart = at.from
+		at.from, at.to, at.chart = first, last, first
 	} else {
 		days, _ := strconv.Atoi(r.FormValue("days"))
 		if days < 1 || days > maxDays {
@@ -589,10 +608,24 @@ func (s *Server) period(r *http.Request, v *Viewer, g *sight, now time.Time) (at
 			at.chart = at.from
 		}
 	}
-	if nextDay(at.from).Equal(at.to) {
+	if at.to.Sub(at.from) < hourly {
 		at.unit = byHour
 	}
 	return at, nil
+}
+
+// hourOf reads an hour of a day, like 2026-12-27T08. That can be 24 as well, and a date alone means
+// another given one.
+func hourOf(text string, h int, loc *time.Location) (time.Time, bool) {
+	date, hour, given := strings.Cut(text, "T")
+	day, err := time.Parse(time.DateOnly, date)
+	if err == nil && given {
+		h, err = strconv.Atoi(hour)
+	}
+	if err != nil || h < 0 || h > 24 {
+		return time.Time{}, false
+	}
+	return hourStart(day.Year(), day.Month(), day.Day(), h, loc), true
 }
 
 // parts returns how a row is split further. Nothing appears there that the viewer may not

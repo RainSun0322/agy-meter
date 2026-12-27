@@ -24,11 +24,14 @@ export function slots(u) {
 let what = 'tokens', asTable = false;
 const show = (v, kind) => kind === 'cost' ? usd(v) : fmt(v);
 
-// bins sums up long periods by week or by month, so that the columns stay wide enough. A single
-// day comes as hours, and less as quarters. It also returns how a title begins, and what the
+// bins sums up long periods by week or by month, so that the columns stay wide enough. A day or
+// little more comes as hours, and less as quarters. It also returns how a title begins, and what the
 // times are.
 function bins(u, daily) {
-  if (daily[0]?.hour) return [daily.map(d => ({ ...d, name: d.hour })), u.bar === 'quarter' ? '每 15 分钟' : '每小时', '时间'];
+  if (daily[0]?.hour) {
+    const several = u.bar === 'hour' && daily[0].day !== daily.at(-1).day, date = d => d.day.slice(5).split('-').map(Number).join('/');
+    return [daily.map(d => ({ ...d, name: several ? `${date(d)} ${d.hour}` : d.hour, tick: several && d.hour === '00:00' ? date(d) : d.hour })), u.bar === 'quarter' ? '每 15 分钟' : '每小时', '时间'];
+  }
   const by = daily.length > 800 ? 'month' : daily.length > 120 ? 'week' : 'day', years = new Set(daily.map(d => d.day.slice(0, 4))).size > 1, out = [];
   for (const d of daily) {
     const [y, m, day] = d.day.split('-').map(Number), monday = new Date(Date.UTC(y, m - 1, day)).getUTCDay() === 1;
@@ -185,9 +188,9 @@ function columns(bars) {
     const width = box.clientWidth;
     if (!width || width === painted) return;
     painted = width;
-    const slotWidth = (width - LEFT) / bars.length, small = width < 480, hours = !!bars[0].hour, full = b => b.name.endsWith(':00');
-    const every = hours ? small ? 6 : 3 : Math.ceil(bars.length / (small ? 5 : 8)); // days are counted from the last one
-    const named = bars.every(full) || !hours ? i => (hours ? i : bars.length - 1 - i) % every === 0 : i => bars.some(full) ? full(bars[i]) : !i;
+    const slotWidth = (width - LEFT) / bars.length, small = width < 480, hours = !!bars[0].hour, full = b => b.hour.endsWith(':00');
+    const every = hours ? [1, 2, 3, 6, 12].find(n => bars.length / n <= (small ? 4.5 : 9)) : Math.ceil(bars.length / (small ? 5 : 8)); // days are counted from the last one
+    const named = !hours ? i => (bars.length - 1 - i) % every === 0 : bars.every(full) ? i => parseInt(bars[i].hour) % every === 0 : i => bars.some(full) ? full(bars[i]) : !i;
     const g = svg('svg', { role: 'img', 'aria-label': '用量' }), tip = el('div', { class: 'tip', hidden: true });
     for (let v = 0; v <= top * 1.001; v += step) {
       g.append(svg('line', { x1: LEFT, x2: width, y1: y(v), y2: y(v), stroke: 'var(--bd)' }), svg('text', { x: LEFT - 6, y: y(v) + 4, 'text-anchor': 'end' }, tick(v, bars[0].kind)));
@@ -195,8 +198,8 @@ function columns(bars) {
     bars.forEach((b, i) => {
       const [col, middle] = column(b, i, slotWidth, width, tip);
       g.append(col);
-      const room = width - b.name.length * 3.2; // keeps the last date inside
-      if (named(i)) g.append(svg('text', { x: Math.min(middle, room), y: HEIGHT - 6, 'text-anchor': 'middle' }, b.name));
+      const text = b.tick || b.name, room = width - text.length * 3.2; // keeps the last date inside
+      if (named(i)) g.append(svg('text', { x: Math.min(middle, room), y: HEIGHT - 6, 'text-anchor': 'middle' }, text));
     });
     box.replaceChildren(g, tip);
   }

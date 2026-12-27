@@ -70,7 +70,8 @@ input[type=checkbox],input[type=radio]{flex:none;width:15px;height:15px;margin:0
 .bar,.acts,.opts{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}
 .acts{gap:8px}
 .opts{gap:8px 18px}
-.dates{display:flex;align-items:center;gap:8px}
+.dates{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.dates>span{display:flex;gap:4px}
 .picks{display:flex;flex-wrap:wrap;align-items:center;gap:8px;width:100%}
 .picks select{max-width:220px}
 .picks .on{border-color:var(--pri);color:var(--pri);font-weight:600}
