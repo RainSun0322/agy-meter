@@ -176,23 +176,28 @@ function remaining(v) {
 }
 
 // spent has a card for each pool with what was used of it in the running week. If nothing is known
-// about the weeks, it is a single one with the last seven days. The usage page can only be narrowed
-// to pools of which the viewer may know all accounts.
+// about the weeks, it is a single one with the last seven days. Sums are divided by family, as each
+// has a quota of its own. The usage page can only be narrowed to pools of which the viewer may know
+// all accounts.
 function spent(u, pools = []) {
-  const title = [u.cycle ? '当前 7d 周期用量' : '7 天用量', unit(WEIGHTED)], left = without(u.outside, '账号');
+  const title = [u.cycle ? '当前 7d 周期用量' : '7 天用量', unit(WEIGHTED), u.outside.length > 0 && unit(without(u.outside, '账号'))];
   const to = (by, pick = {}) => el('a', { href: '#/usage', class: 'sm', onclick: () => Object.assign(S, { by, stack: 'model', cycle: u.cycle || '', back: 0, days: 7, pick }) }, '查看');
-  const sum = (x, ...more) => dotted(el('strong', {}, usd(x.total.weighted)), `${fmt(total(x.total))} token`, ...more);
-  // Nobody knows whose the rest is, so it is not there while only some of the users are shown. Of two
-  // pools that seem to have the same quota, one has it.
-  const rest = id => beyond(!S.only && pools.find(p => p.id === id && !p.same_as)?.gauges.filter(weekly) || []);
-  const ranks = (p, ...more) => {
-    const other = rest(p?.id), sums = [p?.rows.length > 0 && ['合计', sum(p, without(p.unpriced, '模型'), ...more)], other > 0 && [theirs(), el('strong', {}, usd(other))]].filter(Boolean);
-    return sums.length ? ranking(p, sums) : none('没有用量');
+  const families = [...new Set([...bucketsOf(pools).filter(weekly).map(b => b.family), ...Object.keys(u.families)])].sort((a, b) => place(FAMILY, a) - place(FAMILY, b));
+  const sum = x => [el('strong', {}, usd(x.weighted)), ' ', el('span', { class: 'mute' }, `${fmt(total(x))} token`)];
+  const sums = p => {
+    // Nobody knows whose the rest is, so it is not there while only some of the users are shown. Of
+    // two pools that seem to have the same quota, one has it.
+    const rest = !S.only && pools.find(x => x.id === p?.id && !x.same_as)?.gauges.filter(weekly) || [];
+    const used = f => p.families[f] && [sum(p.families[f]), ' ', without(p.families[f].without, '模型')];
+    const other = f => { const g = rest.find(g => g.family === f); return g?.other_usd > 0 && el('strong', {}, usd(g.other_usd)); };
+    const lines = [p?.rows.length > 0 && ['合计', used], beyond(rest) && [theirs(), other]].filter(Boolean);
+    if (!lines.length) return none('没有用量');
+    return [p.rows.length > 0 && ranking(p), el('div', { class: 'totals' }, table(lines, [['', ([name]) => el('strong', {}, name)], ...families.map(f => [FAMILY[f] || f, ([, of]) => of(f) || '–'])]))];
   };
-  if (u.pools.length < 2) return card(title, to(u.pools[0]?.by || 'model'), ranks(u.pools[0], left));
+  if (u.pools.length < 2) return card(title, to(u.pools[0]?.by || 'model'), sums(u.pools[0]));
   const pick = ({ id, name }) => pools.find(p => p.id === id)?.people?.every(m => !m.key.startsWith('u')) ? { pool: { key: String(id), name } } : {};
-  return [el('div', { class: 'bar' }, el('h2', {}, title), el('span', { class: 'end mute' }, sum(u, left))),
-    el('div', { class: 'cards pools' }, u.pools.map(p => card(p.name, to(p.by, pick(p)), ranks(p))))];
+  return [el('div', { class: 'bar' }, el('h2', {}, title), el('div', { class: 'end opts' }, families.filter(f => u.families[f]).map(f => el('span', {}, FAMILY[f] || f, ' ', sum(u.families[f]))))),
+    u.pools.map(p => card(p.name, to(p.by, pick(p)), sums(p)))];
 }
 
 async function overview() {
@@ -324,9 +329,9 @@ const updated = p => latest(p) && `${ago(latest(p).at)}更新`;
 const usedBy = (people, g) => (g.members || []).filter(m => people.some(x => x.key === m.key)).reduce((a, m) => a + m.usd, 0);
 const gaugeCell = g => [el('div', { class: 'left' }, el('strong', {}, pct(g.remaining)), warning(g.remaining)), meter(g.remaining, bucketName(g)), sub(reset(g))];
 
-// beyond is what was used of some windows, but by nobody who is shown. Readings are not precise
+// beyond reports whether some windows were used by somebody who is not shown. Readings are not precise
 // enough to tell very little from nothing. For sub-users it includes what they may not see.
-const beyond = gauges => gauges.some(g => g.other_usd > g.capacity_usd * .005) ? gauges.reduce((a, g) => a + g.other_usd, 0) : 0;
+const beyond = gauges => gauges.some(g => g.other_usd > g.capacity_usd * .005);
 const theirs = () => admin() ? '未统计' : '其他';
 const dotted = (...parts) => parts.filter(Boolean).flatMap((x, i) => i ? [' · ', x] : [x]);
 

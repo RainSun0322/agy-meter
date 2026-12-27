@@ -95,12 +95,11 @@ export function chart(u, rows, ...controls) {
   ])), any ? view(u, bars, rows || head, rows ? lanes : columns, title) : none('没有用量'));
 }
 
-// ranking compares the rows by their cost. Below them are sums, each with its name.
-export function ranking(u, sums) {
+// ranking compares the rows by their cost.
+export function ranking(u) {
   const bars = divided(u, barsOf(u), 'cost'), alone = u.by === u.stack, box = lanes(bars, alone);
   box.classList.add('ranks');
-  box.append(...sums.map(([name, sum]) => el('div', { class: 'lane sum' }, el('strong', {}, name), el('span', {}, sum))));
-  return [!alone && bars.length > 0 && legend(bars), box];
+  return [!alone && legend(bars), box];
 }
 
 // dailyOf shows the days or hours of one row.

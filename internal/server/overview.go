@@ -16,11 +16,13 @@ type spent struct {
 	name         string
 	users        bool
 	who, onModel *tally
+	families     families
 }
 
 func (x *spent) add(c cell) {
 	x.who.add(c)
 	x.onModel.add(c)
+	x.families.add(c, x.onModel.model)
 }
 
 func (x *spent) answer() map[string]any {
@@ -29,16 +31,37 @@ func (x *spent) answer() map[string]any {
 		t = x.who
 	}
 	out := t.answer()
-	out["id"], out["name"] = x.id, x.name
+	out["id"], out["name"], out["families"] = x.id, x.name, x.families
 	return out
+}
+
+// families sums up usage by family of models, as each has a quota of its own.
+type families map[string]*familySum
+
+type familySum struct {
+	sum
+	Without []string `json:"without,omitempty"` // models that nobody knows a price for
+}
+
+func (x families) add(c cell, model *axis) {
+	k := family(c.model)
+	if x[k] == nil {
+		x[k] = new(familySum)
+	}
+	x[k].add(c)
+	name := model.name(c.model)
+	if i, listed := slices.BinarySearch(x[k].Without, name); !c.priced && !listed {
+		x[k].Without = slices.Insert(x[k].Without, i, name)
+	}
 }
 
 // spendings is what the overview shows of the usage.
 type spendings struct {
-	Cycle   string           `json:"cycle,omitempty"` // empty for the last seven days
-	Pools   []map[string]any `json:"pools"`
-	Total   sum              `json:"total"`
-	Outside []string         `json:"outside"` // whose usage belongs to no week that is known
+	Cycle    string           `json:"cycle,omitempty"` // empty for the last seven days
+	Pools    []map[string]any `json:"pools"`
+	Total    sum              `json:"total"`
+	Families families         `json:"families"`
+	Outside  []string         `json:"outside"` // whose usage belongs to no week that is known
 }
 
 // spending sums up the running week of each quota pool on its own. If nothing is known about the
@@ -93,10 +116,10 @@ func (s *Server) spentIn(ctx context.Context, g *sight, want rights, from, to ti
 	if several {
 		who = user
 	}
-	out, pools, outside := &spendings{Pools: []map[string]any{}}, map[int64]*spent{}, map[string]bool{}
+	out, pools, outside := &spendings{Pools: []map[string]any{}, Families: families{}}, map[int64]*spent{}, map[string]bool{}
 	pool := func(id int64, name string) *spent {
 		if pools[id] == nil {
-			pools[id] = &spent{id, name, several, newTally(who, model, model), newTally(model, model, model)}
+			pools[id] = &spent{id, name, several, newTally(who, model, model), newTally(model, model, model), families{}}
 		}
 		return pools[id]
 	}
@@ -116,6 +139,7 @@ func (s *Server) spentIn(ctx context.Context, g *sight, want rights, from, to ti
 			pool(c.cycle.pool, c.cycle.Pool).add(c)
 		}
 		out.Total.add(c)
+		out.Families.add(c, model)
 	})
 	if err != nil {
 		return nil, err

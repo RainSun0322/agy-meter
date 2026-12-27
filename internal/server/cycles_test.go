@@ -255,18 +255,28 @@ func TestCyclesMatchTheQuotaPage(t *testing.T) {
 				}
 			}
 			var most struct { // the overview, with the weeks of each pool
-				Total sum
-				Pools []struct {
-					ID    int64
-					Name  string
-					Total sum
-					Rows  []usageRow
+				Total    sum
+				Families families
+				Pools    []struct {
+					ID       int64
+					Name     string
+					Total    sum
+					Families families
+					Rows     []usageRow
 				}
 			}
 			b.ok("GET", "/api/spending", "", &most)
-			all, i := 0., 0
+			all, i, each := 0., 0, map[string]float64{}
+			divided := func(where string, got families, want map[string]float64) { // the quota page has a column for each family
+				t.Helper()
+				for f, usd := range want {
+					if x := got[f]; usd > 0 && x == nil || x != nil && !near(x.Weighted, usd) {
+						t.Errorf("seed %d, %s, %s: %+v of %s on the overview, and $%g on the quota page", seed, who, where, x, f, usd)
+					}
+				}
+			}
 			for _, p := range v.Pools {
-				used, known, owner := map[string]float64{}, false, map[string]string{}
+				used, known, owner, column := map[string]float64{}, false, map[string]string{}, map[string]float64{}
 				for _, m := range p.People {
 					owner[m.Key] = m.Owner
 				}
@@ -274,6 +284,8 @@ func TestCyclesMatchTheQuotaPage(t *testing.T) {
 					for _, m := range g.Members {
 						if known = known || g.Window == "weekly"; g.Window == "weekly" && m.USD > 0 {
 							used[owner[m.Key]] += m.USD
+							column[g.Family] += m.USD
+							each[g.Family] += m.USD
 						}
 					}
 				}
@@ -290,6 +302,7 @@ func TestCyclesMatchTheQuotaPage(t *testing.T) {
 				if all, i = all+sum, i+1; !near(got.Total.Weighted, sum) {
 					t.Errorf("seed %d, %s: $%g of %s on the overview, and $%g on the quota page", seed, who, got.Total.Weighted, p.Name, sum)
 				}
+				divided(p.Name, got.Families, column)
 				for _, r := range got.Rows {
 					if who == "boss" && !near(used[r.Name], r.Weighted) {
 						t.Errorf("seed %d: %s used $%g of %s on the overview, and %v on the quota page", seed, r.Name, r.Weighted, p.Name, used)
@@ -299,8 +312,41 @@ func TestCyclesMatchTheQuotaPage(t *testing.T) {
 			if i != len(most.Pools) || !near(most.Total.Weighted, all) {
 				t.Errorf("seed %d, %s: %d pools with $%g on the overview, want %d with $%g", seed, who, len(most.Pools), most.Total.Weighted, i, all)
 			}
+			divided("in all", most.Families, each)
 		}
 	}
+}
+
+// The sums of the overview are divided by family, and say which models they leave out.
+func TestOverviewByFamily(t *testing.T) {
+	w := newWorld(t)
+	calls := []api.Call{}
+	for i, model := range []string{"gemini-4-neon", "claude-opus-5-5", "mystery-2", "mystery-1", "mystery-2", "gemini-99-secret"} {
+		calls = append(calls, w.call(i+1, "main", model, 1e6, 0))
+	}
+	calls = append(calls, w.call(9, "", "gemini-4-neon", 1e6, 0)) // nobody knows whose it is
+	d := w.device(0, "pc")
+	d.send(api.Report{Accounts: []api.Account{acct("main", true)}, Usage: calls})
+	want := func(when, expected string) {
+		t.Helper()
+		var got struct {
+			Families families
+			Pools    []struct{ Families families }
+		}
+		w.admn.ok("GET", "/api/spending", "", &got)
+		text := ""
+		for _, x := range []families{got.Families, got.Pools[0].Families} {
+			for _, f := range []string{"gemini", "3p"} {
+				text += fmt.Sprintf("%s $%g %d %v, ", f, x[f].Weighted, x[f].Total(), x[f].Without)
+			}
+		}
+		if len(got.Pools) != 1 || text != expected+expected {
+			t.Errorf("%s: %s", when, text)
+		}
+	}
+	want("seven days", "gemini $6 3000000 [Gemini 99 Secret], 3p $4 4000000 [Mystery 1 Mystery 2], ")
+	d.send(api.Report{Accounts: []api.Account{acct("main", true)}, Quota: w.gauges("main", w.now, .5, .5, .5, .5)})
+	want("a week of the quota", "gemini $3 2000000 [Gemini 99 Secret], 3p $4 4000000 [Mystery 1 Mystery 2], ")
 }
 
 // When a window began tells something about the quota.
