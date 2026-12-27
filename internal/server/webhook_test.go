@@ -287,3 +287,53 @@ func TestFamilyIsAnnouncedOnce(t *testing.T) {
 		t.Error(got)
 	}
 }
+
+// Until a message arrives, more than an hour can pass. Whoever has lost their rights by then does
+// not get it any more.
+func TestRightsAreCheckedAtEveryAttempt(t *testing.T) {
+	for _, x := range []struct{ name, change, want string }{
+		{"as before", see("own=uqad group=q"), "quota_low:gemini-weekly:50 quota_low:gemini-weekly:50"},
+		{"without the group", see("own=uqad"), "quota_low:gemini-weekly:50"},
+		{"without any quota", see("own=uad group=uad"), ""},
+		{"switched off", `"active":false`, ""},
+		{"with other names", see("own=uqad group=q"), "quota_low:gemini-weekly:50 quota_low:gemini-weekly:50"},
+		{"in one pool", see("own=uqad group=q"), "quota_low:gemini-weekly:50 quota_low:gemini-weekly:50"},
+	} {
+		w, in := newWorld(t), newInbox(t)
+		w.s.hooks.public = w.s.hooks.any
+		bob, id := w.sub("bob", ","+see("own=uqad group=q"))
+		hers, his := w.device(0, "pc"), w.device(id, "vps") // both belong to the same group
+		bob.ok("POST", "/api/webhooks", `{"name":"h","kind":"json","url":"`+in.url+`","thresholds":[50]}`, nil)
+		in.status = 503
+		w.week(hers, "main", .4, w.now.Add(48*time.Hour))
+		w.week(his, "bobs", .3, w.now.Add(50*time.Hour))
+		if n := len(in.take()); n != 2 {
+			t.Fatalf("%s: %d attempts", x.name, n)
+		}
+		w.admn.ok("PUT", fmt.Sprintf("/api/admin/users/%d", id), "{"+x.change+"}", nil)
+		v := w.pools(w.admn, "")
+		main, bobs := v.Pools[0].ID, v.Pools[1].ID
+		switch x.name {
+		case "with other names":
+			w.admn.ok("PUT", fmt.Sprintf("/api/admin/pools/%d", main), `{"name":"family"}`, nil)
+		case "in one pool":
+			w.admn.ok("PUT", fmt.Sprintf("/api/admin/pools/%d", main), fmt.Sprintf(`{"into":%d}`, bobs), nil)
+		}
+		in.status = 200
+		w.now = w.now.Add(2 * time.Minute)
+		w.s.hooks.deliver(context.Background())
+		got := in.take()
+		if events(got) != x.want {
+			t.Errorf("%s: %q, want %q", x.name, events(got), x.want)
+		}
+		if strings.Contains(fmt.Sprint(got), "pool_id") {
+			t.Errorf("%s: more than there used to be: %s", x.name, got)
+		}
+		w.admn.ok("PUT", fmt.Sprintf("/api/admin/users/%d", id), "{"+see("own=uqad group=q")+`,"active":true}`, nil)
+		w.now = w.now.Add(24 * time.Hour)
+		w.s.hooks.deliver(context.Background())
+		if got := in.take(); len(got) != 0 {
+			t.Errorf("%s: it came back later: %s", x.name, got)
+		}
+	}
+}

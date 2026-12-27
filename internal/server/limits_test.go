@@ -530,3 +530,26 @@ func TestLimitMessage(t *testing.T) {
 		}
 	}
 }
+
+// A message about a limit takes the right to see the usage, too.
+func TestLimitMessagesThatWait(t *testing.T) {
+	h, in := newHome(t), newInbox(t)
+	h.s.hooks.public = h.s.hooks.any
+	h.limit(h.family, fmt.Sprintf(`{"%d":{"gemini-weekly":20}}`, h.id))
+	h.bob.ok("POST", "/api/webhooks", fmt.Sprintf(`{"name":"h","kind":"json","url":"%s","thresholds":[55],"on_limit":true,"pools":[%d],"buckets":["gemini-weekly"]}`, in.url, h.family), nil)
+	in.status = 503
+	h.s.hooks.deliver(context.Background())
+	h.report(.5, h.spend("kid", "gemini-4-neon", 30))
+	h.s.hooks.evaluate(context.Background(), true)
+	h.s.hooks.deliver(context.Background())
+	if got := events(in.take()); got != "quota_low:gemini-weekly:55 limit_exceeded:gemini-weekly:0" {
+		t.Fatal(got)
+	}
+	in.status = 200
+	h.admn.ok("PUT", fmt.Sprintf("/api/admin/users/%d", h.id), "{"+see("own=qad")+"}", nil)
+	h.now = h.now.Add(2 * time.Minute)
+	h.s.hooks.deliver(context.Background())
+	if got := events(in.take()); got != "quota_low:gemini-weekly:55" {
+		t.Error(got)
+	}
+}

@@ -59,6 +59,8 @@ type message struct {
 	Limit     float64 `json:"limit,omitempty"` // in percent, like the threshold
 	ResetAt   string  `json:"reset_at,omitempty"`
 	Time      string  `json:"time"`
+
+	PoolID int64 `json:"pool_id,omitempty"` // only while the message waits
 }
 
 // kinds shape a message for the service behind the address.
@@ -354,7 +356,7 @@ func (n *notifier) judge(ctx context.Context, h *webhook, p *pool, g *gauge, now
 			}
 		}
 		for _, m := range out {
-			m.Pool, m.Bucket, m.Remaining = p.Name, g.Bucket, g.Remaining
+			m.Pool, m.PoolID, m.Bucket, m.Remaining = p.Name, p.ID, g.Bucket, g.Remaining
 			if err := post(tx, h, m, now); err != nil {
 				return err
 			}
@@ -386,7 +388,7 @@ func (n *notifier) report(ctx context.Context, h *webhook, l *limited, now time.
 		if _, err := tx.Exec(`INSERT OR REPLACE INTO limit_state VALUES(?,?,?,?,?)`, h.ID, l.Pool, l.User, l.Bucket, l.From); err != nil || told {
 			return err
 		}
-		m := message{Event: "limit_exceeded", Title: "超出周额度上限：" + l.Name, Pool: l.PoolName, Bucket: l.Bucket, Remaining: l.Remaining, User: l.Name, Used: l.Used, Limit: l.Limit,
+		m := message{Event: "limit_exceeded", Title: "超出周额度上限：" + l.Name, Pool: l.PoolName, PoolID: l.Pool, Bucket: l.Bucket, Remaining: l.Remaining, User: l.Name, Used: l.Used, Limit: l.Limit,
 			Text: fmt.Sprintf("%s已使用「%s」%s额度的 %s，超过了 %s%% 的上限。", l.Name, l.PoolName, bucketName(l.Family, l.Window), beyond(l.Used, l.Limit), strconv.FormatFloat(l.Limit, 'f', -1, 64))}
 		if at := time.Unix(l.ResetAt, 0); l.ResetAt > 0 {
 			m.ResetAt = at.UTC().Format(time.RFC3339)
@@ -437,16 +439,26 @@ func (n *notifier) deliver(ctx context.Context) {
 			n.s.log.Print(err)
 			return
 		}
+		drop := func() { n.s.db.ExecContext(ctx, `DELETE FROM deliveries WHERE id=?`, id) }
 		hs, err := n.s.webhooks(ctx, `w.id=?`, hook)
 		var m message
 		if err != nil || len(hs) == 0 || !hs[0].Active || json.Unmarshal([]byte(text), &m) != nil {
-			n.s.db.ExecContext(ctx, `DELETE FROM deliveries WHERE id=?`, id)
+			drop()
 			continue
 		}
 		v, err := n.s.viewer(ctx, hs[0].user)
 		if err != nil {
 			return
 		}
+		allowed, err := n.mayKnow(ctx, v, m)
+		if err != nil {
+			return
+		}
+		if !allowed {
+			drop()
+			continue
+		}
+		m.PoolID = 0
 		err = n.send(ctx, hs[0], v.Admin, m)
 		if ctx.Err() != nil {
 			return
@@ -462,6 +474,21 @@ func (n *notifier) deliver(ctx context.Context) {
 			return
 		}
 	}
+}
+
+// mayKnow reports whether somebody still has the right to get a message, which may have waited for
+// more than an hour. A pool that is gone was merged into another one.
+func (n *notifier) mayKnow(ctx context.Context, v *Viewer, m message) (bool, error) {
+	want := rights{Quota: true, Usage: m.Event == "limit_exceeded"}
+	if !v.Active || !v.may(want) {
+		return false, nil
+	}
+	g, err := n.s.sight(ctx, v)
+	if err != nil {
+		return false, err
+	}
+	in := func(a *account) bool { return a.Pool == m.PoolID }
+	return !slices.ContainsFunc(g.sorted, in) || slices.ContainsFunc(g.sorted, func(a *account) bool { return in(a) && g.account(a.ID, want) }), nil
 }
 
 func (n *notifier) record(ctx context.Context, id int64, err error) {
