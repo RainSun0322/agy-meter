@@ -2,6 +2,8 @@ package server
 
 import (
 	"fmt"
+	"io"
+	"log"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -283,5 +285,272 @@ func TestWhoMayUseCycles(t *testing.T) {
 		if known := strings.Contains(text, "m***n"); known {
 			t.Errorf("%q: %s", scopes, text)
 		}
+	}
+}
+
+// Day 100 is today, and slots do not matter here.
+func TestWeekAgo(t *testing.T) {
+	at := func(days ...float64) (out []int64) {
+		for _, d := range days {
+			out = append(out, int64(d*86400))
+		}
+		return
+	}
+	for _, x := range []struct {
+		name  string
+		from  float64 // of the running week
+		known []int64
+		used  []int64
+		want  []string // for one week ago, two weeks ago and so on
+	}{
+		{"one after another", 97, at(83, 90, 97), at(83, 89, 90, 96, 97, 99), []string{"90-97", "83-90", "none", "none"}},
+		{"the next one began later", 97, at(80, 89, 97), at(80, 86, 89, 95, 97), []string{"89-96", "80-87", "none"}},
+		{"a week without any use", 97, at(80, 97), at(80, 86, 97), []string{"none", "80-87", "none"}},
+		{"ended early", 97, at(86, 93, 97), at(86, 92, 93, 96, 97), []string{"93-97", "86-93", "none"}},
+		{"no reading", 97, at(97), at(84, 89.5, 91, 96.5, 97), []string{"about 90-97", "about 83-90", "none"}},
+		{"no reading, and a break before", 97, at(97), at(89.75, 90, 96.5, 97), []string{"about 89.75-96.75", "none"}},
+		{"no reading for a while", 97, at(70, 97), at(70, 76, 80, 85, 97), []string{"none", "about 80-87", "70-77", "none"}},
+		{"used shortly after the end", 97, at(89, 97), at(89, 96.5, 97), []string{"89-96", "none"}},
+		{"not begun yet", 99, at(90), at(90, 95), []string{"90-97", "none"}},
+		{"nobody knows since when", 0, at(73, 80), at(73, 80, 86, 95), []string{"?", "80-87", "73-80", "none"}},
+		{"never a reading", 0, nil, at(90, 99), []string{"?", "?"}},
+		{"never used", 99, nil, nil, []string{"none"}},
+	} {
+		for i, want := range x.want {
+			c, known := weekAgo(i+1, int64(x.from*86400), 100*86400, x.known, x.used)
+			got := "?"
+			if known && c == nil {
+				got = "none"
+			}
+			if c != nil && !c.lost {
+				got = fmt.Sprintf("%g-%g", float64(c.from)/86400, float64(c.to)/86400)
+			}
+			if c != nil && c.About {
+				got = "about " + got
+			}
+			if got != want {
+				t.Errorf("%s: %s %d weeks ago, want %s", x.name, got, i+1, want)
+			}
+		}
+	}
+}
+
+// Quotas are played through whose weeks begin with the first use after the last one has ended, or
+// after Google has reset it early. With a reading in every week, all of them are known. With readings
+// in the last two weeks only, like after an upgrade, the others have to be worked out.
+func TestEarlierWeeks(t *testing.T) {
+	const day = 86400
+	type played struct {
+		from, to     int64
+		tokens       map[string]int64 // by account
+		pool, family string
+	}
+	for seed := range uint64(16) {
+		r, w, readings := rand.New(rand.NewPCG(seed, 11)), newWorld(t), []bool{true, false}[seed%2]
+		w.now = w.now.Add(time.Duration(r.IntN(7*day)) * time.Second)
+		now, n := w.now.Unix(), 0
+		devs, reps := map[string]*dev{"a1": w.device(0, "pc"), "a2": w.device(0, "vps"), "a3": w.device(0, "nas")}, map[string]*api.Report{}
+		email := func(name string) string { return name + "***@gmail.com" }
+		for name := range devs {
+			reps[name] = &api.Report{Accounts: []api.Account{{Key: key(name), Email: email(name), Current: true}}}
+		}
+		all := [][]*played{}
+		for _, members := range [][]string{{"a1"}, {"a2", "a3"}} {
+			for _, f := range []string{"gemini", "3p"} {
+				var weeks []*played
+				var seen []func() // readings, by week
+				for t := now - int64(60+r.IntN(40))*day; t < now-600; t += 600 + r.Int64N([]int64{3600, 14 * 3600, 26 * 3600, 12 * day}[min(3, r.IntN(24)/7)]) {
+					t += 5 + r.Int64N(45) - t%60 // neither a minute nor a slot ends in the next seconds
+					name := members[r.IntN(len(members))]
+					if len(weeks) == 0 || t >= weeks[len(weeks)-1].to || readings && r.IntN(80) == 0 {
+						weeks = append(weeks, &played{from: t, to: t + week, tokens: map[string]int64{}, pool: email(members[0]), family: f})
+						end := t + week
+						seen = append(seen, func() {
+							reps[name].Quota = append(reps[name].Quota, api.Reading{Acct: key(name), Bucket: f + "-weekly", Window: "weekly", Remaining: .5, ResetAt: end + int64(r.IntN(2)), At: t + 5})
+						})
+					}
+					n++
+					c := w.call(n, name, map[string]string{"gemini": "gemini-4-neon", "3p": "claude-opus-5-5"}[f], 1000+r.Int64N(1e6), 0)
+					c.TS = t
+					x := weeks[len(weeks)-1]
+					x.tokens[email(name)] += c.Input
+					if r.IntN(3) == 0 {
+						first := seen[len(seen)-1]
+						seen[len(seen)-1] = func() {
+							first()
+							reps[name].Quota = append(reps[name].Quota, api.Reading{Acct: key(name), Bucket: f + "-weekly", Window: "weekly", Remaining: .4, ResetAt: x.to, At: t + 5})
+						}
+					}
+					reps[name].Usage = append(reps[name].Usage, c)
+				}
+				for i, tell := range seen {
+					if readings || i >= len(seen)-2 {
+						tell()
+					}
+				}
+				all = append(all, weeks)
+			}
+		}
+		for name, d := range devs {
+			for rep := reps[name]; len(rep.Usage) > 0 || len(rep.Quota) > 0; {
+				u, q := min(len(rep.Usage), api.MaxBatch), min(len(rep.Quota), api.MaxBatch)
+				if code, _ := d.send(api.Report{Accounts: rep.Accounts, Usage: rep.Usage[:u], Quota: rep.Quota[:q]}); code != 200 {
+					t.Fatal(code)
+				}
+				rep.Usage, rep.Quota = rep.Usage[u:], rep.Quota[q:]
+			}
+		}
+		w.s.db.Exec(`UPDATE accounts SET pool_id=(SELECT pool_id FROM accounts WHERE email LIKE 'a2%') WHERE email LIKE 'a3%'; UPDATE pools SET name='a2***@gmail.com' WHERE id=(SELECT pool_id FROM accounts WHERE email LIKE 'a2%')`)
+
+		// What each number of weeks should show, if all are known.
+		want, sums, last := map[int]map[string]int64{}, map[string]int64{}, 0
+		times := map[int][]string{}
+		loc := time.FixedZone("", 8*3600)
+		for _, weeks := range all {
+			ago, next := 0, now
+			for i := len(weeks) - 1; i >= 0; i-- {
+				x := weeks[i]
+				if i < len(weeks)-1 || x.to <= now {
+					ago += 1 + int((next-min(x.to, next))/week)
+				}
+				if want[ago] == nil {
+					want[ago] = map[string]int64{}
+				}
+				for name, tokens := range x.tokens {
+					want[ago][name] += tokens
+					sums[name] += tokens
+				}
+				times[ago] = append(times[ago], fmt.Sprintf("%s %s %s %s", x.pool, x.family, time.Unix(x.from, 0).In(loc).Format("1/2 15:04"), time.Unix(min(x.to, next), 0).In(loc).Format("1/2 15:04")))
+				if ago == 0 {
+					times[ago][len(times[ago])-1] = fmt.Sprintf("%s %s %s %s", x.pool, x.family, time.Unix(x.from, 0).In(loc).Format("1/2 15:04"), time.Unix(x.to, 0).In(loc).Format("1/2 15:04"))
+				}
+				next, last = x.from, max(last, ago)
+			}
+		}
+		for ago := 0; ago <= last+2; ago++ {
+			u := w.cycle(w.admn, fmt.Sprintf("cycle=weekly&by=account&back=%d", ago))
+			got, drawn, told := map[string]int64{}, int64(0), []string{}
+			for _, x := range u.Rows {
+				got[x.Name] = x.Input
+				sums[x.Name] -= x.Input
+			}
+			for _, d := range u.Daily {
+				for _, tokens := range d.Tokens {
+					drawn += tokens
+				}
+			}
+			for _, c := range u.Cycles {
+				told = append(told, fmt.Sprintf("%s %s %s %s", c.Pool, c.Family, c.From, c.To))
+				if c.About && (readings || ago == 0) {
+					t.Errorf("seed %d, %d weeks ago: %+v should be known", seed, ago, c)
+				}
+			}
+			slices.Sort(told)
+			slices.Sort(times[ago])
+			if drawn != u.Total.Input || len(u.Outside) > 0 || (len(u.Rows) == 0) != (len(u.Cycles) == 0) {
+				t.Errorf("seed %d, %d weeks ago: %d in the chart and %d in all, without %v, in %v", seed, ago, drawn, u.Total.Input, u.Outside, u.Cycles)
+			}
+			if readings && (fmt.Sprint(got) != fmt.Sprint(want[ago]) || !slices.Equal(told, times[ago])) {
+				t.Errorf("seed %d, %d weeks ago: %v in %v\nwant %v in %v", seed, ago, got, told, want[ago], times[ago])
+			}
+		}
+		for name, left := range sums { // each call belongs to one week
+			if left != 0 {
+				t.Errorf("seed %d: %d tokens of %s are missing", seed, left, name)
+			}
+		}
+	}
+}
+
+// An account that has joined others keeps the weeks it had before.
+func TestWeeksBeforeJoining(t *testing.T) {
+	w := newWorld(t)
+	devs, start, n := map[string]*dev{"main": w.device(0, "pc"), "spare": w.device(0, "vps")}, w.now, 0
+	after := func(days int) time.Time { return start.AddDate(0, 0, days) }
+	for _, x := range []struct {
+		day     int
+		account string
+		tokens  int64
+		began   int // the week that agy shows
+	}{
+		{0, "main", 1, 0}, {3, "spare", 10, 3}, {6, "main", 2, 0}, {8, "main", 4, 8}, {9, "spare", 20, 3}, {11, "spare", 40, 11}, {13, "spare", 80, 11}, {14, "main", 8, 8},
+		{16, "main", 16, 16}, {17, "spare", 160, 16}, // it is one of the family now
+	} {
+		w.now = after(x.day)
+		n++
+		c := w.call(n, x.account, "gemini-4-neon", x.tokens, 0)
+		c.TS = w.now.Unix()
+		devs[x.account].send(api.Report{Accounts: []api.Account{acct(x.account, true)}, Usage: []api.Call{c}, Quota: []api.Reading{
+			{Acct: key(x.account), Bucket: "gemini-weekly", Window: "weekly", Remaining: .5, ResetAt: after(x.began + 7).Unix(), At: w.now.Unix()}}})
+	}
+	ps := w.pools(w.admn, "")
+	into, from := ps.find(t, "m***n@gmail.com").ID, ps.find(t, "s***e@gmail.com").ID
+	w.admn.ok("PUT", fmt.Sprintf("/api/admin/pools/%d", from), fmt.Sprintf(`{"into":%d}`, into), nil)
+	for back, want := range []string{
+		"[m***n@gmail.com=16 s***e@gmail.com=160] in [1/8 20:00-1/15 20:00], 2027-01-08 to 2027-01-09, older: <nil>",
+		"[m***n@gmail.com=12 s***e@gmail.com=120] in [12/31 20:00-1/7 20:00 1/3 20:00-1/8 20:00], 2026-12-31 to 2027-01-08, older: true",
+		"[m***n@gmail.com=3 s***e@gmail.com=30] in [12/23 20:00-12/30 20:00 12/26 20:00-1/2 20:00], 2026-12-23 to 2027-01-02, older: true",
+		"[] in [], 2026-12-12 to 2026-12-26, older: false",
+	} {
+		var u struct {
+			cyclePage
+			Older any
+		}
+		w.admn.ok("GET", fmt.Sprintf("/api/usage?cycle=weekly&by=account&back=%d", back), "", &u)
+		rows, cs := []string{}, []string{}
+		for _, r := range u.Rows {
+			rows = append(rows, fmt.Sprintf("%s=%d", r.Name, r.Input))
+		}
+		for _, c := range u.Cycles {
+			cs = append(cs, c.From+"-"+c.To)
+		}
+		slices.Sort(rows)
+		if got := fmt.Sprintf("%v in %v, %s to %s, older: %v", rows, cs, u.From, u.To, u.Older); got != want {
+			t.Errorf("%d back:\n%s\n%s", back, got, want)
+		}
+	}
+	for _, q := range []string{"cycle=weekly&back=-1", "cycle=weekly&back=x", "cycle=weekly&back=9999", "cycle=5h&back=1"} {
+		if code, _ := w.admn.do("GET", "/api/usage?"+q, ""); code != 400 {
+			t.Errorf("%s: %d", q, code)
+		}
+	}
+}
+
+// Up to 0.2.7 only the last reading was kept.
+func TestWeeksOfOlderVersions(t *testing.T) {
+	dir := t.TempDir()
+	open := func() *Server {
+		s, err := Open(Config{Data: dir, Log: log.New(io.Discard, "", 0)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	weeks := func(s *Server) (out string) {
+		s.db.QueryRow(`SELECT group_concat(account_id||' '||bucket||' '||reset_at||' '||at,', ') FROM weeks`).Scan(&out)
+		return
+	}
+	s := open()
+	if _, err := s.db.Exec(`INSERT INTO users(username,group_id,salt,created_at) VALUES('boss',1,x'00',0);
+		INSERT INTO pools(name) VALUES('p');
+		INSERT INTO accounts(user_id,key,email,pool_id,seen_at) VALUES(1,'k','m***n',1,0);
+		INSERT INTO quota VALUES(1,'gemini-weekly',.5,2000000,1500000,1),(1,'gemini-5h',.5,1510000,1500000,1),(1,'3p-weekly',1,0,1500000,1);
+		DROP TABLE weeks`); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	for _, x := range []struct{ query, want string }{
+		{``, "1 gemini-weekly 2000000 1500000"},
+		{`UPDATE quota SET reset_at=2600000, at=2100000 WHERE bucket='gemini-weekly'`, "1 gemini-weekly 2000000 1500000, 1 gemini-weekly 2600000 2100000"}, // by an older version
+		{`DELETE FROM accounts`, ""},
+	} {
+		s = open()
+		s.db.Exec(x.query)
+		s.Close()
+		s = open()
+		if got := weeks(s); got != x.want {
+			t.Errorf("%q, want %q", got, x.want)
+		}
+		s.Close()
 	}
 }

@@ -91,17 +91,24 @@ func (c *cell) weighted() float64 { return c.usd * c.factor }
 // cells sums up the usage in [from, to) that may be seen with the given rights, and passes it
 // on piece by piece, because there can be many. The key is an expression over the usage table,
 // such as one for the day, or "0". Usage is always split by model and price, so that costs add
-// up exactly. A nil accounts slice means all of them. What was used before a running cycle began is
-// left out.
-func (s *Server) cells(ctx context.Context, g *sight, want rights, from, to int64, running cycles, key string, accounts []int64, each func(cell)) error {
+// up exactly. A nil accounts slice means all of them. What an account used outside its cycle is left
+// out.
+func (s *Server) cells(ctx context.Context, g *sight, want rights, from, to int64, within cycles, key string, accounts []int64, each func(cell)) error {
 	factor, err := s.factors(ctx)
 	if err != nil {
 		return err
 	}
 	epoch, args := "0", []any{}
 	bounds := append([]int64{from}, s.prices.changes(from, to)...)
-	for _, x := range running {
-		bounds = append(bounds, max(from, x.start()))
+	for _, x := range within {
+		if x == nil {
+			continue
+		}
+		for _, t := range []int64{x.start(), x.end()} {
+			if from < t && t < to {
+				bounds = append(bounds, t)
+			}
+		}
 	}
 	slices.Sort(bounds)
 	bounds = slices.Compact(bounds)
@@ -134,8 +141,12 @@ func (s *Server) cells(ctx context.Context, g *sight, want rights, from, to int6
 			continue // the device was added a moment ago; the next answer will have it
 		}
 		c.model = s.mainModel(c.id)
-		if c.cycle = running[spender{c.who[0], family(c.model)}]; c.cycle != nil && bounds[ep] < c.cycle.start() {
+		x, known := within[spender{c.who[0], family(c.model)}]
+		if known && (x == nil || bounds[ep] < x.start() || bounds[ep] >= x.end()) {
 			continue
+		}
+		if known && !x.lost {
+			c.cycle = x
 		}
 		p, priced := s.prices.at(c.model, bounds[ep], tier)
 		c.usd, c.factor, c.priced = p.cost(*t), factor.of(c.model), priced
@@ -216,6 +227,71 @@ func (x *column) add(part string, c cell) {
 	x.Tokens[part] += c.tokens.Total()
 	x.Cost[part] += c.weighted()
 	x.USD += c.usd
+}
+
+// tally sums up usage by one dimension, the rows, and divides the sums by another.
+type tally struct {
+	split, divide, model *axis
+
+	total    sum
+	rows     map[string]*usageRow
+	series   map[string]*usageRow // what the rows are divided into
+	unpriced map[string]bool      // models
+	cycles   map[*cycle]bool      // in which something was used
+}
+
+func newTally(split, divide, model *axis) *tally {
+	return &tally{split: split, divide: divide, model: model, rows: map[string]*usageRow{}, series: map[string]*usageRow{}, unpriced: map[string]bool{}, cycles: map[*cycle]bool{}}
+}
+
+// place returns the row of a dimension that a cell belongs to.
+func place(in map[string]*usageRow, a *axis, c cell) *usageRow {
+	k := a.key(c)
+	if in[k] == nil {
+		in[k] = &usageRow{Key: k, Name: a.name(k)}
+		if f := c.factor; a.by == "model" {
+			in[k].Factor = &f
+		}
+	}
+	return in[k]
+}
+
+func (x *tally) add(c cell) *usageRow {
+	row := place(x.rows, x.split, c)
+	if row.Column == nil {
+		b := newColumn()
+		row.Column = &b
+	}
+	row.add(c)
+	row.Column.add(place(x.series, x.divide, c).Key, c)
+	x.total.add(c)
+	x.cycles[c.cycle] = true
+	if !c.priced {
+		x.unpriced[x.model.name(c.model)] = true
+	}
+	return row
+}
+
+// bySize puts the largest rows first.
+func bySize(a, b *usageRow) int {
+	return cmp.Or(cmp.Compare(b.Weighted, a.Weighted), cmp.Compare(b.Total(), a.Total()), cmp.Compare(a.Key, b.Key))
+}
+
+// answer is what the panel draws.
+func (x *tally) answer() map[string]any {
+	rows, layers := slices.AppendSeq([]*usageRow{}, maps.Values(x.rows)), []layer{}
+	slices.SortFunc(rows, bySize)
+	for _, l := range slices.SortedFunc(maps.Values(x.series), bySize) {
+		layers = append(layers, layer{l.Key, l.Name, l.Factor})
+	}
+	return map[string]any{"by": x.split.by, "stack": x.divide.by, "total": x.total, "rows": rows, "series": layers, "unpriced": inside(x.unpriced)}
+}
+
+// inside lists what a set holds, in order.
+func inside(set map[string]bool) []string {
+	out := slices.AppendSeq([]string{}, maps.Keys(set))
+	slices.Sort(out)
+	return out
 }
 
 // timeRow is the column of a day, or of an hour or a quarter if it says which.
@@ -316,22 +392,8 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request, v *Viewer) error 
 			return err
 		}
 	}
-	split, divide, model := axes[by], axes[stack], axes["model"]
-	var total sum
-	partOf := g.parts(by, at.want)
-	rows, series := map[string]*usageRow{}, map[string]*usageRow{}
-	missing := map[string]bool{}
-	used, outside := map[*cycle]bool{}, map[string]bool{} // and whose usage belongs to no cycle that is known
-	place := func(in map[string]*usageRow, a *axis, c cell) *usageRow {
-		k := a.key(c)
-		if in[k] == nil {
-			in[k] = &usageRow{Key: k, Name: a.name(k)}
-			if f := c.factor; a.by == "model" {
-				in[k].Factor = &f
-			}
-		}
-		return in[k]
-	}
+	split, sums, partOf := axes[by], newTally(axes[by], axes[stack], axes["model"]), g.parts(by, at.want)
+	outside := map[string]bool{} // whose usage belongs to no cycle that is known
 	count := func(c cell) {
 		if at.cycles && c.cycle == nil {
 			if filters.wanted(c) {
@@ -342,25 +404,13 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request, v *Viewer) error 
 		if !filters.pass(c) {
 			return
 		}
-		used[c.cycle] = true
-		row := place(rows, split, c)
-		if row.Column == nil {
-			x := newColumn()
-			row.Column = &x
-		}
-		row.add(c)
-		row.Column.add(place(series, divide, c).Key, c)
-		part := partOf(c)
+		row, part := sums.add(c), partOf(c)
 		i := slices.IndexFunc(row.Parts, func(p *usageRow) bool { return p.Key == part.Key })
 		if i < 0 {
 			i = len(row.Parts)
 			row.Parts = append(row.Parts, &part)
 		}
 		row.Parts[i].add(c)
-		total.add(c)
-		if !c.priced {
-			missing[model.name(c.model)] = true
-		}
 	}
 	var daily []*timeRow
 	var barOf func(int64) string
@@ -373,15 +423,15 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request, v *Viewer) error 
 		if at.cycles && c.cycle == nil || !filters.pass(c) {
 			return
 		}
-		bar, part := barOf(c.key), place(series, divide, c)
+		bar, part := barOf(c.key), place(sums.series, sums.divide, c)
 		if !add(bar, part.Key, c) {
 			return
 		}
 		part.add(c)
 		k := split.key(c)
-		if add, wanted := open[k]; wanted && rows[k] != nil {
+		if add, wanted := open[k]; wanted && sums.rows[k] != nil {
 			if add == nil {
-				rows[k].Daily, add = calendar(at.chart, at.to, now, at.unit)
+				sums.rows[k].Daily, add = calendar(at.chart, at.to, now, at.unit)
 				open[k] = add
 			}
 			add(bar, part.Key, c)
@@ -389,26 +439,21 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request, v *Viewer) error 
 	}
 	each := func(c cell) { count(c); draw(c) }
 	if at.cycles || at.chart.Before(at.from) { // the chart does not show just what counts
-		if err := s.cells(ctx, g, at.want, at.from.Unix(), at.to.Unix(), at.running, "0", nil, count); err != nil {
+		if err := s.cells(ctx, g, at.want, at.from.Unix(), at.to.Unix(), at.within, "0", nil, count); err != nil {
 			return err
 		}
 		each = draw
 	}
 	if at.cycles {
-		at.fit(used, now.In(loc))
+		at.fit(sums.cycles, now.In(loc))
 	}
 	expr, name := barKey(at.chart, at.to, at.unit)
 	barOf = name
 	daily, add = calendar(at.chart, at.to, now, at.unit)
-	if err := s.cells(ctx, g, at.want, at.chart.Unix(), at.to.Unix(), at.running, expr, nil, each); err != nil {
+	if err := s.cells(ctx, g, at.want, at.chart.Unix(), at.to.Unix(), at.within, expr, nil, each); err != nil {
 		return err
 	}
-	bySize := func(a, b *usageRow) int {
-		return cmp.Or(cmp.Compare(b.Weighted, a.Weighted), cmp.Compare(b.Total(), a.Total()), cmp.Compare(a.Key, b.Key))
-	}
-	list := slices.AppendSeq([]*usageRow{}, maps.Values(rows))
-	slices.SortFunc(list, bySize)
-	for _, row := range list {
+	for _, row := range sums.rows {
 		if len(row.Parts) == 1 && (row.Parts[0].Key == row.Key || row.Parts[0].Key == "") {
 			row.Parts = nil // says no more than the row itself
 		}
@@ -419,20 +464,23 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request, v *Viewer) error 
 		}
 		slices.SortFunc(row.Parts, bySize)
 	}
-	layers, names := []layer{}, map[string]string{} // the largest first
-	for _, x := range slices.SortedFunc(maps.Values(series), bySize) {
-		layers, names[x.Key] = append(layers, layer{x.Key, x.Name, x.Factor}), x.Name
+	names := map[string]string{}
+	for _, x := range sums.series {
+		names[x.Key] = x.Name
 	}
 	date := func(t time.Time) string { return t.In(loc).Format(time.DateOnly) }
-	out := map[string]any{"by": by, "stack": stack, "bar": map[string]string{byDay: "day", byHour: "hour", byQuarter: "quarter"}[at.unit],
+	out := sums.answer()
+	maps.Copy(out, map[string]any{"bar": map[string]string{byDay: "day", byHour: "hour", byQuarter: "quarter"}[at.unit],
 		"from": date(at.from), "to": date(at.to.Add(-time.Second)), "today": date(now),
-		"total": total, "rows": list, "daily": daily, "series": layers, "unpriced": slices.Sorted(maps.Keys(missing)),
-		"choices": filters.choices(), "timezone": loc.String(),
-		"models": names} // pages of 0.2.3 that are still open need these to draw, and only then load the new files
+		"daily": daily, "choices": filters.choices(), "timezone": loc.String(),
+		"models": names}) // pages of 0.2.3 that are still open need these to draw, and only then load the new files
 	if at.cycles {
-		names := slices.AppendSeq([]string{}, maps.Keys(outside))
-		slices.Sort(names)
-		out["cycles"], out["outside"], out["to"] = inOrder(used, loc), names, date(now)
+		out["cycles"], out["outside"] = inOrder(sums.cycles, loc), inside(outside)
+		if at.back == 0 {
+			out["to"] = date(now)
+		} else if out["older"], err = s.older(ctx, g, at, sums.cycles); err != nil {
+			return err
+		}
 	}
 	return reply(w, out)
 }
@@ -444,19 +492,25 @@ type times struct {
 	from, to time.Time
 	chart    time.Time // where the charts begin
 	unit     string    // what their bars stand for
-	cycles   bool      // only what was used in the running ones counts
-	running  cycles
+	cycles   bool      // only what was used in one of these counts
+	within   cycles
+	back     int    // how many cycles they are before the running ones
 	want     rights // that it takes
 }
 
-// fit makes the charts begin with the first cycle in which something was used.
+// fit makes the charts begin with the first cycle in which something was used, and end with the last
+// one unless that is running.
 func (at *times) fit(used map[*cycle]bool, now time.Time) {
 	loc := now.Location()
-	at.from = now
+	first, last := now.Unix(), int64(0)
 	for x := range used {
-		if t := time.Unix(x.start(), 0).In(loc); t.Before(at.from) {
-			at.from = t
-		}
+		first, last = min(first, x.start()), max(last, x.end())
+	}
+	if at.back == 0 || len(used) > 0 {
+		at.from = time.Unix(first, 0).In(loc)
+	}
+	if at.back > 0 && len(used) > 0 {
+		at.to = time.Unix(last, 0).In(loc)
 	}
 	if at.unit == byQuarter {
 		at.chart = time.Unix(at.from.Unix()/900*900, 0).In(loc)
@@ -469,16 +523,17 @@ func (at *times) fit(used map[*cycle]bool, now time.Time) {
 	}
 }
 
-// period reads what to sum up: the last few days, from one date to another, or the running quota
-// windows of one length. The chart starts earlier when there are only a few days, because so few
-// columns say little. A single day is shown by the hour instead.
+// period reads what to sum up: the last few days, from one date to another, or the quota windows of
+// one length, which are running or were so many before those. The chart starts earlier when there are
+// only a few days, because so few columns say little. A single day is shown by the hour instead.
 func (s *Server) period(r *http.Request, v *Viewer, g *sight, now time.Time) (at times, err error) {
 	loc := now.Location()
 	y, m, d := now.Date()
 	midnight := func(day int) time.Time { return time.Date(y, m, day, 0, 0, 0, 0, loc) }
 	at.want, at.unit = rights{Usage: true}, byDay
 	if window := r.FormValue("cycle"); window != "" {
-		if window != "5h" && window != "weekly" {
+		at.back, err = strconv.Atoi(cmp.Or(r.FormValue("back"), "0"))
+		if window != "5h" && window != "weekly" || err != nil || at.back < 0 || at.back > maxDays/7 || at.back > 0 && window != "weekly" {
 			return at, bad("未知的周期")
 		}
 		at.cycles, at.want.Quota = true, true // when a window began tells something about the quota
@@ -488,9 +543,18 @@ func (s *Server) period(r *http.Request, v *Viewer, g *sight, now time.Time) (at
 		if window == "5h" {
 			at.unit = byQuarter
 		}
-		at.from, at.to = now.Add(-windowLength(window)-slot*time.Second), now.Add(slot*time.Second) // a window can begin within a slot
-		at.running, err = s.running(r.Context(), g, window)
-		return at, err
+		if at.within, err = s.cyclesOf(r.Context(), g, window, at.back); err != nil {
+			return at, err
+		}
+		length := int64(windowLength(window) / time.Second)
+		first, last := now.Unix()-int64(at.back+1)*length-slot, now.Unix()-int64(at.back)*length+slot // a window can begin within a slot
+		for _, x := range at.within {
+			if at.back > 0 && x != nil && !x.lost {
+				first, last = min(first, x.start()), max(last, x.end())
+			}
+		}
+		at.from, at.to = time.Unix(first, 0).In(loc), time.Unix(last, 0).In(loc)
+		return at, nil
 	}
 	if a, b := r.FormValue("from"), r.FormValue("to"); a != "" || b != "" {
 		at.from, err = time.ParseInLocation(time.DateOnly, a, loc)

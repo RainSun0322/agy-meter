@@ -330,6 +330,11 @@ func (s *Server) store(ctx context.Context, d *device, in *api.Report, out *api.
 				at=excluded.at, device_id=excluded.device_id WHERE excluded.at>=at`, acct, q.Bucket, q.Remaining, reset, at, d.id); err != nil {
 				return err
 			}
+			if reset > 0 && strings.HasSuffix(q.Bucket, weekly) {
+				if err := keepWeek(tx, acct, q.Bucket, reset, at); err != nil {
+					return err
+				}
+			}
 			// The status line only knows bucket ids; their meaning comes from agy usage.
 			if _, err := tx.Exec(`INSERT INTO buckets VALUES(?,?,?,?) ON CONFLICT DO UPDATE SET grp=excluded.grp, win=excluded.win, models=excluded.models WHERE excluded.win<>''`,
 				q.Bucket, clip(q.Group, 60), clip(q.Window, 20), clip(q.Models, 400)); err != nil {

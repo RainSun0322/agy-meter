@@ -57,10 +57,13 @@ main{display:grid;grid-template-columns:minmax(0,1fr);gap:16px;max-width:1152px;
 .end{margin-left:auto}
 .seg{display:inline-flex;border:1px solid var(--bd);border-radius:8px;background:var(--bg);overflow:hidden}
 .seg button{border:0;background:none;padding:5px 12px;color:var(--mfg);cursor:pointer}
-.seg button+button{border-left:1px solid var(--bd)}
+.seg button+button,.seg>span,.seg>span+button{border-left:1px solid var(--bd)}
+.seg button:disabled{opacity:.4;cursor:default}
 @media (max-width:480px){.seg button{padding:5px 8px;white-space:nowrap}}
 .seg button:focus-visible{outline-offset:-2px}
 .seg [aria-pressed=true]{background:var(--mut);color:var(--fg);font-weight:600}
+.seg>span{padding:5px 12px}
+.seg .more{padding:0;color:inherit}
 select,input:not([type=checkbox],[type=radio]){max-width:100%;border:1px solid var(--bd);border-radius:8px;background:var(--bg);padding:6px 10px}
 input[type=number]{width:110px}
 input[type=checkbox],input[type=radio]{flex:none;width:15px;height:15px;margin:0;accent-color:var(--pri)}

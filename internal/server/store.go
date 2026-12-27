@@ -72,6 +72,8 @@ CREATE TABLE IF NOT EXISTS device_accounts(device_id INTEGER NOT NULL REFERENCES
 CREATE TABLE IF NOT EXISTS buckets(bucket TEXT PRIMARY KEY, grp TEXT NOT NULL, win TEXT NOT NULL, models TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS quota(account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, bucket TEXT NOT NULL, remaining REAL NOT NULL,
   reset_at INTEGER NOT NULL, at INTEGER NOT NULL, device_id INTEGER, PRIMARY KEY(account_id, bucket)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS weeks(account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, bucket TEXT NOT NULL, reset_at INTEGER NOT NULL,
+  at INTEGER NOT NULL, PRIMARY KEY(account_id, bucket, reset_at)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS pool_pairs(a INTEGER NOT NULL REFERENCES pools(id) ON DELETE CASCADE, b INTEGER NOT NULL REFERENCES pools(id) ON DELETE CASCADE, PRIMARY KEY(a, b)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS models(model TEXT PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS model_main(model TEXT PRIMARY KEY, main TEXT NOT NULL) WITHOUT ROWID;
@@ -206,6 +208,11 @@ func (s *Server) migrate() error {
 	// Up to 0.2.5 only the slot of a call was kept. This also makes up for a return to one of those.
 	if _, err := s.db.Exec(`INSERT INTO last_call SELECT device_id,account_id,max(t) FROM usage WHERE account_id>0 AND t<=? GROUP BY 1,2
 		ON CONFLICT DO UPDATE SET at=excluded.at WHERE excluded.at>at`, s.now().Unix()); err != nil {
+		return err
+	}
+	// The same goes for weeks, of which older versions only know the last one.
+	if _, err := s.db.Exec(`INSERT INTO weeks SELECT account_id,bucket,reset_at,at FROM quota q WHERE bucket LIKE '%' || ? AND reset_at>0
+		AND NOT EXISTS(SELECT 1 FROM weeks w WHERE w.account_id=q.account_id AND w.bucket=q.bucket AND abs(w.reset_at-q.reset_at)<=120)`, weekly); err != nil {
 		return err
 	}
 	_, err := s.db.Exec(`INSERT INTO groups(name) SELECT '我的设备' WHERE NOT EXISTS (SELECT 1 FROM groups)`)
