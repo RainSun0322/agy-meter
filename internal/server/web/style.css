@@ -159,7 +159,8 @@ tr:has(+.below)>*{border-bottom:0}
 .quota tbody th{color:var(--fg);font-size:inherit;white-space:normal;overflow-wrap:anywhere}
 .quota .part>*{padding-top:3px;padding-bottom:3px;font-variant-numeric:tabular-nums}
 .quota .part th{color:var(--mfg);font-weight:400}
-.ago{margin-left:4px;opacity:.8}
+.who{display:block;opacity:.8}
+.who span,.brief th .sm>*{white-space:nowrap}
 .quota .part span{white-space:nowrap}
 .brief .sum strong{font-size:15px}
 .brief tbody.sum th strong{font-size:inherit}
@@ -183,6 +184,8 @@ tr:has(+.below)>*{border-bottom:0}
   .quota .part>*{padding:1px 8px 1px 0}
   .quota .part>td{white-space:normal}
   .quota .part th{padding-top:6px}
+  .who{display:inline;margin-left:6px}
+  .quota .part td>div{margin-top:2px}
   .brief thead{display:block}
   .brief thead tr{display:grid;grid-template-columns:repeat(var(--n),minmax(0,1fr))}
   .brief thead th{padding:0 8px 10px 0;white-space:pre-line}

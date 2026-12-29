@@ -25,6 +25,8 @@ type limited struct {
 	ResetAt   int64   `json:"reset_at"` // 0 before the first reading of a new week
 	Remaining float64 `json:"remaining"`
 
+	RefilledAt int64 `json:"refilled_at,omitempty"` // when Google has reset the quota in between, from when on it counts
+
 	known bool // what was used: it takes a plan, a baseline and a week that is running
 }
 
@@ -68,7 +70,7 @@ func (s *Server) limits(ctx context.Context, g *sight, pools []*pool) ([]*limite
 			var here []*limited
 			for _, l := range out {
 				if l.Pool == p.ID && l.Bucket == x.Bucket {
-					l.PoolName, l.Family, l.Window, l.From, l.ResetAt, l.Remaining = names[p.ID], x.Family, x.Window, x.From, x.ResetAt, x.Remaining
+					l.PoolName, l.Family, l.Window, l.From, l.RefilledAt, l.ResetAt, l.Remaining = names[p.ID], x.Family, x.Window, x.From, x.RefilledAt, x.ResetAt, x.Remaining
 					here = append(here, l)
 				}
 			}
@@ -83,7 +85,7 @@ func (s *Server) limits(ctx context.Context, g *sight, pools []*pool) ([]*limite
 				}
 			}
 			spent := map[int64]float64{} // by user
-			err := s.cells(ctx, g, seen, x.From-x.From%slot, s.now().Unix()+slot, nil, "0", ids, func(c cell) {
+			err := s.cells(ctx, g, seen, x.since()-x.since()%slot, s.now().Unix()+slot, nil, "0", ids, func(c cell) {
 				if family(c.model) == x.Family {
 					spent[g.devices[c.who[1]].user] += c.weighted()
 				}

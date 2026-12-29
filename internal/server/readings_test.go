@@ -76,8 +76,8 @@ func TestReadingsFromBeforeARest(t *testing.T) {
 		{"months ago", said{.1, -2000, .2, -2100}, right},
 		{"this week, but yesterday", said{.8, 96, .2, -20}, right},
 		{"this week, an hour ago", said{.55, 96, .9, 2}, "55% 96h, 90% 2h, $30"},
-		{"before the window of five hours", said{.45, 96, 1, 0}, "45% 96h, 100% -, $30"},
-		{"before the week", said{1, 0, 1, 0}, "100% -, 100% -, $0"},
+		{"before the window of five hours", said{.45, 96, 1, 0}, "45% 96h, 100% 2h, $30"},
+		{"before the week", said{1, 0, 1, 0}, "100% 96h, 100% 2h, $30"}, // so that was not it, but a reset
 		{"a week that Google has ended early", said{.3, 48, .7, 2}, "30% 48h, 70% 2h, $30"},
 	} {
 		w := newWorld(t)
@@ -147,7 +147,8 @@ func TestReadingsThatGoUp(t *testing.T) {
 	step(w.screen(said{1, 0, 1, 0}, "main"), "43% 96h, 61% 2h") // Google was generous, or it is from last week
 	step(w.screen(said{.98, 96, .95, 2}, "main"), "98% 96h, 95% 2h")
 	step(w.asked(said{.44, 96, .66, 2}, "main"), "44% 96h, 66% 2h") // "agy usage" does not repeat anything
-	step(w.asked(said{1, 0, 1, 0}, "main"), "100% -, 100% -")
+	step(w.asked(said{1, 0, 1, 0}, "main"), "100% 96h, 100% 2h")
+	step(w.screen(said{1, 0, 1, 0}, "main"), "100% 96h, 100% 2h")
 	step(w.asked(said{.97, 96, .9, 2}, "main"), "97% 96h, 90% 2h")
 	step(w.asked(said{.6, 30, .5, 3}, "main"), "60% 30h, 50% 3h") // the account has another quota now
 }
@@ -232,13 +233,32 @@ func TestReadingsOfAnotherQuota(t *testing.T) {
 		who  *dev
 		rep  api.Report
 		want string
-	}{{h.mum, h.asked(said{1, 0, 1, 0}, "mum"), "100% -, 100% -, $0"}, {h.dad, h.asked(said{.98, 96, .9, 2}, "dad"), "98% 96h, 90% 2h, $0"}, {h.mum, h.screen(said{.97, 96, .8, 2}, "mum"), "97% 96h, 80% 2h, $0"}} {
+	}{{h.mum, h.asked(said{1, 0, 1, 0}, "mum"), "100% 96h, 100% 2h, $0"}, {h.dad, h.asked(said{.98, 96, .9, 2}, "dad"), "98% 96h, 90% 2h, $0"}, {h.mum, h.screen(said{.97, 96, .8, 2}, "mum"), "97% 96h, 80% 2h, $0"}} {
 		h.now = h.now.Add(time.Second)
 		for j := range x.rep.Quota {
 			x.rep.Quota[j].At = h.now.Unix()
 		}
 		if x.who.send(x.rep); h.shows("home") != x.want {
 			t.Errorf("reset for everybody, %d: %s, want %s", i, h.shows("home"), x.want)
+		}
+	}
+	// Until somebody uses it, that shows no more than that all is left. So nobody has to be asked if
+	// new windows begin after all, or if she has a quota of her own, which was never used.
+	h = setUp()
+	h.mum.send(h.asked(said{1, 0, 1, 0}, "mum"))
+	h.now = h.now.Add(time.Minute)
+	if h.dad.send(h.screen(said{.99, 168, .98, 5}, "dad")); h.shows("home") != "99% 168h, 98% 5h, $0" {
+		t.Error("new windows after a reset:", h.shows("home"))
+	}
+	h = setUp()
+	h.mum.send(h.asked(said{1, 0, 1, 0}, "mum"))
+	h.admn.ok("PUT", "/api/admin/accounts/2", `{"pool":0}`, nil)
+	if got, own := h.shows("home"), h.shows("mum***@gmail.com"); got != right || own != "100% -, 100% -, $0" {
+		t.Errorf("one that was never used: %s and %s", got, own)
+	}
+	for _, p := range h.pools(h.admn, "").Pools {
+		if p.SameAs != 0 {
+			t.Error("one that was never used seems to be shared:", p.Name)
 		}
 	}
 	// What is over is not worth a question.
@@ -296,6 +316,7 @@ func TestOutdatedReadingsAreNotAnnounced(t *testing.T) {
 // in time, whatever a screen says first after a rest, what is new gets there, and nobody is asked.
 func TestReadingsOverMonths(t *testing.T) {
 	type quota struct{ week, five state }
+	found := 0 // how often the panel had to know about a reset, and did
 	for seed := range uint64(6) {
 		r, w := rand.New(rand.NewPCG(seed, 5)), newWorld(t)
 		w.s.db.Exec(`UPDATE sessions SET expires_at=1<<40`)
@@ -343,19 +364,57 @@ func TestReadingsOverMonths(t *testing.T) {
 			v := w.pools(w.admn, "")
 			w.admn.ok("PUT", fmt.Sprintf("/api/admin/pools/%d", v.Pools[1].ID), fmt.Sprintf(`{"into":%d}`, v.Pools[0].ID), nil)
 		}
-		shows := func(x quota) string { // by now
+		w.plan("dad***@gmail.com", "pro")
+		shows := func(x quota) string { // by now; the panel knows more than agy when all is left
 			for _, s := range []*state{&x.week, &x.five} {
-				if s.reset <= w.now.Unix() {
+				if s.left == 1 || s.reset <= w.now.Unix() {
 					s.left, s.reset = max(s.left, map[bool]float64{true: 1}[s.reset > 0]), 0
 				}
 			}
 			return fmt.Sprintf("%.6f until %d, %.6f until %d", x.week.left, x.week.reset, x.five.left, x.five.reset)
 		}
+		resets := 0
 		knows := int64(0) // when the answer was given that the panel shows
+		// When Google reset the quota, if that has not shown yet, when it showed the last time, or -1 if
+		// that was not clear enough. What had been left until then, and when that week ends.
+		reset, noticed, week, ends := int64(0), int64(0), 0., int64(0)
+		five, proven := int64(0), int64(0) // five hours can go on when the week is over
 		check := func(what string, now *quota) {
 			t.Helper()
 			p := w.pools(w.admn, "").Pools[0]
 			a, b := p.gauge("gemini-weekly"), p.gauge("gemini-5h")
+			defer func() {
+				at, more := w.now.Unix(), a.Remaining-week
+				if a.ResetAt != ends || ends == 0 { // another week, of which nobody knows how it was before
+					if ends, noticed = a.ResetAt, 0; knows >= reset {
+						reset = 0
+					}
+				}
+				switch {
+				case reset > 0 && knows >= reset:
+					if reset = 0; noticed > 0 && at-noticed < 6*3600 {
+						break // it is taken for the same one
+					}
+					if more > .42 || more > .13 && a.Remaining > .96 {
+						noticed, five, proven = at, at, at
+						if len(names) > 1 && a.Remaining == 1 { // one of them alone could mean a quota of their own
+							proven = 1 << 40
+						}
+					} else if more > .08 {
+						noticed = -1
+					}
+				case noticed > 0 && a.Remaining < 1 && proven > at:
+					proven = at
+				case noticed == 0 || at-proven >= 60 && noticed > 0:
+					if noticed > 0 {
+						found++
+					}
+					if a.RefilledAt != noticed || b.RefilledAt > 0 && b.RefilledAt != five {
+						t.Fatalf("seed %d, %s: reset at %d and %d, not at %d", seed, what, a.RefilledAt, b.RefilledAt, noticed)
+					}
+				}
+				week = a.Remaining
+			}()
 			got := shows(quota{state{left: a.Remaining, reset: a.ResetAt}, state{left: b.Remaining, reset: b.ResetAt}})
 			i := len(answers) - 1
 			for i >= 0 && shows(answers[i]) != got {
@@ -368,7 +427,7 @@ func TestReadingsOverMonths(t *testing.T) {
 				t.Fatalf("seed %d, %s: the panel shows %s, not %s", seed, what, got, shows(*now))
 			}
 		}
-		screens, resets := make([]quota, len(names)), 0
+		screens := make([]quota, len(names))
 		for i := range screens {
 			screens[i] = ask()
 		}
@@ -407,12 +466,17 @@ func TestReadingsOverMonths(t *testing.T) {
 			case 7:
 				if r.IntN(4) == 0 {
 					is.week.left, is.five.left = 1, 1
-					resets++
+					if resets++; is.week.reset > w.now.Unix() {
+						reset = w.now.Unix()
+					}
 				}
 			}
 		}
 		if resets == 0 {
 			t.Errorf("seed %d: no reset", seed)
 		}
+	}
+	if t.Log(found); found == 0 {
+		t.Error("no reset was found")
 	}
 }

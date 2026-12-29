@@ -496,6 +496,9 @@ func (s *Server) saveAccount(w http.ResponseWriter, r *http.Request, v *Viewer) 
 			if err := must(tx.Exec(`UPDATE accounts SET pool_id=? WHERE id=?`, pool, id)); err != nil {
 				return err
 			}
+			if _, err := tx.Exec(`UPDATE quota SET reset_at=0 WHERE account_id=? AND remaining>=?`, id, whole); err != nil {
+				return err // that was the end of a window of the pool that it leaves
+			}
 			if err := adopt(tx, id); err != nil {
 				return err
 			}

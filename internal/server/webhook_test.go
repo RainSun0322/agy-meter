@@ -97,6 +97,52 @@ func TestThresholdsFireOncePerWindow(t *testing.T) {
 	step(.29, "quota_low:gemini-weekly:30")
 }
 
+// When Google resets a quota, its window goes on. That is told all the same, and thresholds count
+// again.
+func TestResetsWithinAWindow(t *testing.T) {
+	type at struct {
+		left  float64
+		after time.Duration
+		want  string
+	}
+	const low, again = "quota_low:gemini-weekly:30", "quota_reset:gemini-weekly:0"
+	for name, x := range map[string]struct {
+		thresholds string
+		steps      []at
+	}{
+		"back to all":            {"30,10", []at{{.25, 0, low}, {1, time.Second, ""}, {1, time.Minute, again}, {1, time.Hour, ""}, {.98, time.Minute, ""}, {.29, time.Hour, low}, {.09, time.Hour, "quota_low:gemini-weekly:10"}}},
+		"in use meanwhile":       {"30,10", []at{{.25, 0, low}, {.72, time.Minute, ""}, {.65, time.Minute, again}, {.3, time.Hour, low}}},
+		"even below a threshold": {"80,30", []at{{.25, 0, low}, {.75, time.Minute, ""}, {.74, time.Minute, again + " quota_low:gemini-weekly:80"}, {.29, time.Hour, low}}},
+		"something is back":      {"30,10", []at{{.25, 0, low}, {.45, time.Minute, ""}, {.45, time.Hour, ""}, {.28, time.Minute, ""}, {.65, time.Hour, ""}, {.65, time.Hour, ""}, {.26, time.Minute, ""}}},
+		"only for some seconds":  {"30,10", []at{{.25, 0, low}, {.9, time.Hour, ""}, {.25, 5 * time.Second, ""}, {.9, time.Hour, ""}, {.24, 5 * time.Second, ""}}},
+		"a high threshold":       {"98", []at{{.97, 0, "quota_low:gemini-weekly:98"}, {.97, time.Hour, ""}, {.96, time.Hour, ""}, {1, time.Hour, ""}, {1, time.Hour, ""}}},
+		"a threshold of 85":      {"85", []at{{.8, 0, "quota_low:gemini-weekly:85"}, {.97, time.Hour, ""}, {.96, time.Minute, again}, {.85, time.Hour, "quota_low:gemini-weekly:85"}}},
+		"used up":                {"30,0", []at{{0, 0, "quota_low:gemini-weekly:0"}, {.39, time.Hour, ""}, {.39, time.Hour, ""}, {.99, time.Hour, ""}, {.99, time.Hour, again}}},
+	} {
+		w, in := newWorld(t), newInbox(t)
+		d, reset := w.device(0, "pc"), w.now.Add(100*time.Hour)
+		w.week(d, "main", .99, reset)
+		w.plan("m***n@gmail.com", "pro")
+		w.admn.ok("POST", "/api/webhooks", `{"name":"h","kind":"json","url":"`+in.url+`","thresholds":[`+x.thresholds+`],"on_reset":true}`, nil)
+		for i, s := range x.steps {
+			w.now = w.now.Add(s.after)
+			end := reset
+			if s.left == 1 {
+				end = time.Unix(0, 0) // the client leaves it out
+			}
+			w.week(d, "main", s.left, end)
+			w.s.hooks.evaluate(context.Background(), true)
+			w.s.hooks.deliver(context.Background())
+			if got := events(in.take()); got != s.want {
+				t.Errorf("%s, step %d, %g left: told %q, want %q", name, i+1, s.left, got, s.want)
+			}
+		}
+		if g := w.pools(w.admn, "").Pools[0].gauge("gemini-weekly"); g.ResetAt != reset.Unix() || g.From != reset.Unix()-7*86400 {
+			t.Errorf("%s: the window is %+v", name, g)
+		}
+	}
+}
+
 func TestMessageText(t *testing.T) {
 	w, in := newWorld(t), newInbox(t)
 	d := w.device(0, "pc")

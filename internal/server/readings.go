@@ -36,8 +36,17 @@ const (
 // full reports whether all is left. That does not mean that the window has not begun.
 func (r state) full() bool { return r.reset == 0 && r.left > .999 }
 
+// whole is how much is left when clients no longer say when the window ends. What is stored then has
+// been carried over from the reading before.
+const whole = .999999
+
 // goesWith compares a reading with an earlier one of a window of this length.
 func (r state) goesWith(c state, length int64) int {
+	for _, x := range []*state{&r, &c} {
+		if x.left >= whole {
+			x.reset = 0
+		}
+	}
 	began := r.reset - length
 	switch {
 	case r.reset > 0 && c.reset > 0 && abs(r.reset-c.reset) <= 120:
@@ -153,7 +162,8 @@ func (x *snapshot) take(tx *sql.Tx) error {
 			return err // if it was outdated, the answer has arrived long before that
 		}
 	}
-	if foreign && !own && len(others) > 0 {
+	moved := foreign && !own
+	if moved && len(others) > 0 {
 		switch agreed, err := x.agreed(tx, others, last); {
 		case err != nil:
 			return err
@@ -167,8 +177,17 @@ func (x *snapshot) take(tx *sql.Tx) error {
 		}
 	}
 	for bucket, r := range x.states {
+		ends, before := r.reset, last[bucket]
+		if !moved && before.reset > x.at && (r.left >= whole || r.agrees(before)) { // as far as one can tell, the window goes on
+			if r.left >= whole {
+				ends = before.reset
+			}
+			if err := x.risen(tx, bucket, r, before, len(others) == 0); err != nil {
+				return err
+			}
+		}
 		if _, err := tx.Exec(`INSERT INTO quota VALUES(?,?,?,?,?,?) ON CONFLICT DO UPDATE SET remaining=excluded.remaining, reset_at=excluded.reset_at,
-			at=excluded.at, device_id=excluded.device_id WHERE excluded.at>=at`, x.account, bucket, r.left, r.reset, x.at, x.device); err != nil {
+			at=excluded.at, device_id=excluded.device_id WHERE excluded.at>=at`, x.account, bucket, r.left, ends, x.at, x.device); err != nil {
 			return err
 		}
 		if r.reset > 0 && strings.HasSuffix(bucket, weekly) {

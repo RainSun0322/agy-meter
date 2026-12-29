@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"slices"
@@ -78,15 +79,19 @@ type gauge struct {
 	Assumed bool `json:"assumed,omitempty"`
 	// From is when the running window began. Without a reading since, it is when the last one ended
 	// or none had begun. It is missing if there may have been others in the meantime. Members and
-	// OtherUSD cover the time since then.
-	From int64 `json:"from,omitempty"`
+	// OtherUSD cover the time since then, or since Google has reset the quota in between. What covers
+	// all of the window is only there in that case.
+	From       int64 `json:"from,omitempty"`
+	RefilledAt int64 `json:"refilled_at,omitempty"`
 
 	Units       float64  `json:"units,omitempty"` // how many Pro plans it is worth, if that is known
 	CapacityUSD float64  `json:"capacity_usd,omitempty"`
 	Members     []member `json:"members,omitempty"`
 	OtherUSD    float64  `json:"other_usd"` // used, but by nobody listed in Members
+	OtherAllUSD float64  `json:"other_all_usd,omitempty"`
 
 	account, device int64
+	gone            float64 // the share that was used before the quota was reset in between
 }
 
 // member is an account, or a user where the accounts may not be named.
@@ -95,6 +100,7 @@ type member struct {
 	Name  string  `json:"name"`
 	USD   float64 `json:"usd"`
 	Share float64 `json:"share,omitempty"` // of the pool's capacity, when known
+	All   float64 `json:"all_usd,omitempty"`
 }
 
 // person is what a member is apart from the windows.
@@ -129,6 +135,9 @@ type poolAccount struct {
 	Name string `json:"name"`
 }
 
+// since is from when on usage counts for what is left.
+func (g *gauge) since() int64 { return max(g.From, g.RefilledAt) }
+
 func (p *pool) gauge(bucket string) *gauge {
 	for _, g := range p.Gauges {
 		if g.Bucket == bucket {
@@ -150,7 +159,7 @@ func sameQuota(a, b map[string]*gauge, now int64) int {
 	equal, exact := 0, false
 	for id, x := range a {
 		y := b[id]
-		if y == nil || x.ResetAt == 0 || y.ResetAt == 0 || x.ResetAt <= now || y.ResetAt <= now {
+		if y == nil || x.ResetAt <= now || y.ResetAt <= now || max(x.Remaining, y.Remaining) >= whole {
 			continue // a window that is over or has not started says nothing
 		}
 		if abs(x.ResetAt-y.ResetAt) > 120 {
@@ -253,6 +262,9 @@ func (s *Server) loadPools(ctx context.Context) ([]*pool, error) {
 	}
 	for _, p := range all {
 		sort.Slice(p.Gauges, func(i, j int) bool { return gaugeOrder(p.Gauges[i]) < gaugeOrder(p.Gauges[j]) })
+	}
+	if err := s.refill(ctx, index); err != nil {
+		return nil, err
 	}
 	return all, s.compare(ctx, all, now)
 }
@@ -536,23 +548,33 @@ func (s *Server) shares(ctx context.Context, g *sight, p *pool, base map[string]
 		if x.From == 0 {
 			continue
 		}
-		spent := map[string]float64{}
-		sum := 0.0
-		err := s.cells(ctx, g, seen, x.From-x.From%slot, s.now().Unix()+slot, nil, "0", ids, func(c cell) {
+		spent, before := map[string]float64{}, map[string]float64{} // the reset, if there was one
+		sum, sumBefore := 0.0, 0.0
+		err := s.cells(ctx, g, seen, x.From-x.From%slot, s.now().Unix()+slot, nil, fmt.Sprintf("t<%d", x.since()-x.since()%slot), ids, func(c cell) {
 			if family(c.model) != x.Family {
 				return
 			}
-			if sum += c.weighted(); g.accounts[c.who[0]].Pool == p.ID {
+			to, all := spent, &sum
+			if c.key == 1 {
+				to, all = before, &sumBefore
+			}
+			if *all += c.weighted(); g.accounts[c.who[0]].Pool == p.ID {
 				k, _ := who(c.who[0], c.who[1])
-				spent[k] += c.weighted()
+				to[k] += c.weighted()
 			}
 		})
 		if err != nil {
 			return err
 		}
 		x.OtherUSD = max(0, used-sum)
+		if x.RefilledAt > 0 {
+			x.OtherAllUSD = x.OtherUSD + max(0, x.CapacityUSD*x.gone-sumBefore)
+		}
 		for k, q := range present {
 			m := member{Key: k, Name: q.Name, USD: spent[k]}
+			if x.RefilledAt > 0 {
+				m.All = spent[k] + before[k]
+			}
 			if x.CapacityUSD > 0 {
 				m.Share = m.USD / x.CapacityUSD
 			}

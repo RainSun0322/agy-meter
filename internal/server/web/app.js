@@ -190,11 +190,11 @@ function remaining(v) {
     return card(['剩余额度', unit(updated(pools[0]))], to, el('div', { class: 'tiles' }, pools[0].gauges.map(g =>
       tile(bucketName(g), [pct(g.remaining), warning(g.remaining)], meter(g.remaining, bucketName(g)), sub(reset(g)), mine(pools[0], g, v.limits)))));
   }
-  const others = p => (p.people || []).some(m => m.user === self().user.id) ? [] : new Set((p.people || []).map(m => m.owner));
+  const owners = p => (p.people || []).some(m => m.user === self().user.id) ? [] : new Set((p.people || []).map(m => m.owner));
   const row = (name, about, cell) => el('tr', {}, el('th', { scope: 'row' }, el('strong', {}, name), sub(dotted(...about))), buckets.map(b => el('td', {}, cell(b) || '–')));
   return card('剩余额度', to, el('table', { class: 'quota brief', style: `--n:${buckets.length}` },
     el('thead', {}, el('tr', {}, el('th'), buckets.map(b => el('th', { scope: 'col' }, bucketName(b, '\n'))))),
-    pools.map(p => el('tbody', {}, row(p.name, [admin() && !p.plan && link('设置套餐', () => editPool(p)), ...others(p), updated(p)], b => {
+    pools.map(p => el('tbody', {}, row(p.name, [admin() && !p.plan && link('设置套餐', () => editPool(p)), ...owners(p), updated(p)], b => {
       const g = p.gauges.find(g => g.bucket === b.bucket);
       return g && gaugeCell(g);
     }))),
@@ -218,7 +218,7 @@ function spent(u, pools = []) {
     // two pools that seem to have the same quota, one has it.
     const rest = !S.only && pools.find(x => x.id === p?.id && !x.same_as)?.gauges.filter(weekly) || [];
     const used = f => p.families[f] && [sum(p.families[f]), ' ', without(p.families[f].without, '模型')];
-    const other = f => { const g = rest.find(g => g.family === f); return g?.other_usd > 0 && el('strong', {}, usd(g.other_usd)); };
+    const other = f => { const g = rest.find(g => g.family === f); return g && others(g) > 0 && el('strong', {}, usd(others(g))); };
     const lines = [p?.rows.length > 0 && ['合计', used], beyond(rest) && [theirs(), other]].filter(Boolean);
     if (!lines.length) return none('没有用量');
     return [p.rows.length > 0 && ranking(p), el('div', { class: 'totals' }, table(lines, [['', ([name]) => el('strong', {}, name)], ...families.map(f => [FAMILY[f] || f, ([, of]) => of(f) || '–'])]))];
@@ -356,12 +356,13 @@ const inOrder = (a, b) => place(FAMILY, a.family) - place(FAMILY, b.family) || p
 const bucketsOf = pools => [...new Map(pools.flatMap(p => p.gauges).map(g => [g.bucket, g])).values()].sort(inOrder);
 const latest = p => p.gauges.reduce((a, g) => g.at > (a?.at || 0) ? g : a, null);
 const updated = p => latest(p) && `${ago(latest(p).at)}更新`;
-const usedBy = (people, g) => (g.members || []).filter(m => people.some(x => x.key === m.key)).reduce((a, m) => a + m.usd, 0);
+const usedBy = (people, g, what = 'usd') => (g.members || []).filter(m => people.some(x => x.key === m.key)).reduce((a, m) => a + (m[what] || 0), 0);
 const gaugeCell = g => [el('div', { class: 'left' }, el('strong', {}, pct(g.remaining)), warning(g.remaining)), meter(g.remaining, bucketName(g)), sub(reset(g))];
 
 // beyond reports whether some windows were used by somebody who is not shown. Readings are not precise
 // enough to tell very little from nothing. For sub-users it includes what they may not see.
-const beyond = gauges => gauges.some(g => g.other_usd > g.capacity_usd * .005);
+const others = g => g.other_all_usd ?? g.other_usd; // in all of the window, also before Google has reset the quota in between
+const beyond = gauges => gauges.some(g => others(g) > g.capacity_usd * .005);
 const theirs = () => admin() ? '未统计' : '其他';
 const dotted = (...parts) => parts.filter(Boolean).flatMap((x, i) => i ? [' · ', x] : [x]);
 
@@ -374,32 +375,35 @@ function usedOf(l) {
 }
 const ofLimit = l => `${usedOf(l)} / ${l.limit}%`;
 
-// One block of rows per pool: what is left of each window, then who used how much of it.
+// One block of rows per pool: what is left of each window, then who used how much of it. If Google has
+// reset the quota in between, that is since then, with all of the window below.
 function poolRows(p, buckets, limits) {
   const at = b => p.gauges.find(g => g.bucket === b.bucket);
   const cells = make => buckets.map(b => el('td', { 'data-label': bucketName(b, '\n') }, at(b) ? make(at(b)) : '–'));
   const people = p.people || [];
-  const share = (g, x, user) => {
-    const l = limits.find(l => l.user === user && l.bucket === g.bucket);
+  const part = (g, x, l) => {
     if (!x && !l) return '–';
     const text = !(g.capacity_usd > 0) ? l && `上限 ${l.limit}%` : l ? ofLimit(l) : pct(x / g.capacity_usd);
     return [usd(x), ' ', text && el('span', { class: l?.over ? 'err' : 'mute' }, text), l?.over && [' ', state('超出', 'var(--des)')]];
   };
-  const of = user => people.filter(m => m.user === user), size = m => p.gauges.reduce((a, g) => a + usedBy([m], g), 0);
+  const share = (g, x, all, user) => [part(g, x, limits.find(l => l.user === user && l.bucket === g.bucket)),
+    g.refilled_at > 0 && all > 0 && el('div', { class: 'mute' }, el('span', {}, '全周期'), ' ', part(g, all))];
+  const of = user => people.filter(m => m.user === user), size = m => p.gauges.reduce((a, g) => a + usedBy([m], g, g.refilled_at ? 'all_usd' : 'usd'), 0);
   const several = new Set(people.map(m => m.owner)).size > 1; // whose accounts these are is only told to administrators
   const rows = people.sort((a, b) => size(b) - size(a) || (b.last || 0) - (a.last || 0)).filter(m => p.shared || m.last || limits.length).map(m => [
-    [m.name, several && ` · ${m.owner}`, m.last && [' ', el('span', { class: 'ago', title: date(m.last) }, `${ago(m.last)}调用`)]], g => share(g, usedBy([m], g), of(m.user).length === 1 && m.user)]);
+    [m.name, (several || m.last) && el('span', { class: 'who' }, dotted(several && el('span', {}, m.owner), m.last && el('span', { title: date(m.last) }, `${ago(m.last)}调用`)))],
+    g => share(g, usedBy([m], g), usedBy([m], g, 'all_usd'), of(m.user).length === 1 && m.user)]);
   for (const l of new Map(limits.map(l => [l.user, l])).values()) { // a limit is for all accounts of somebody
-    if (of(l.user).length > 1) rows.push([`${l.name} 合计`, g => share(g, usedBy(of(l.user), g), l.user)]);
+    if (of(l.user).length > 1) rows.push([`${l.name} 合计`, g => share(g, usedBy(of(l.user), g), usedBy(of(l.user), g, 'all_usd'), l.user)]);
   }
-  if (people.length && beyond(p.gauges)) rows.push([theirs(), g => share(g, g.other_usd)]);
+  if (people.length && beyond(p.gauges)) rows.push([theirs(), g => share(g, g.other_usd, g.other_all_usd)]);
   const plan = p.plan === 'custom' ? `自定义 ${p.units}x` : p.plan && PLANS[p.plan];
   return el('tbody', {},
     el('tr', {}, el('th', { scope: 'row' }, el('strong', {}, p.name),
       el('div', { class: 'sm mute' }, plan, admin() && [plan && ' · ', link(plan ? '编辑' : '设置套餐', () => editPool(p)), people.length > 0 && p.gauges.some(weekly) && [' · ', link('上限', () => editLimits(p, limits))]]),
       !people.length && p.accounts?.length > 1 && sub(p.accounts.map(a => a.name).join('、')),
       latest(p) && sub(dotted(updated(p), latest(p).device))),
-    cells(gaugeCell)),
+    cells(g => [gaugeCell(g), g.refilled_at > 0 && el('div', { class: 'sm mute', title: date(g.refilled_at) }, `${ago(g.refilled_at)}官方重置`)])),
     rows.map(([name, cell]) => el('tr', { class: 'part sm' }, el('th', { scope: 'row' }, name), cells(cell))));
 }
 
@@ -441,17 +445,21 @@ async function quota() {
 /* ---------- banner ---------- */
 // It asks administrators about accounts whose readings do not go with their pool, and names every
 // limit that is exceeded. Once closed, a limit stays away until there is another one, or the same is
-// exceeded again: in a new week, or after it was not in the meantime.
+// exceeded again: in a new week, or after it was not in the meantime, for example because Google has
+// reset the quota.
 let alerts = [], odd = [], closed = {}, asking = 0;
 try { closed = JSON.parse(localStorage.getItem('closed') || '{}'); } catch { /* private mode */ }
 const idOf = a => `${self().user.id}|${a.pool}|${a.user}|${a.bucket}`, week = 7 * 86400 - 600; // from one start to the next
-const standing = () => alerts.filter(a => !(Math.abs(a.from - closed[idOf(a)]) < week));
+const standing = () => alerts.filter(a => {
+  const [from, refilled = 0] = [closed[idOf(a)]].flat();
+  return !(Math.abs(a.from - from) < week) || refilled !== (a.refilled_at || 0);
+});
 function keep(entries) {
   closed = Object.fromEntries(entries);
   try { localStorage.setItem('closed', JSON.stringify(closed)); } catch { /* private mode */ }
 }
 const hush = button('关闭', () => {
-  keep([...Object.entries(closed), ...standing().map(a => [idOf(a), a.from])]);
+  keep([...Object.entries(closed), ...standing().map(a => [idOf(a), [a.from, a.refilled_at || 0]])]);
   banner();
 }, 'small');
 

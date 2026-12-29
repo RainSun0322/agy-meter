@@ -261,6 +261,9 @@ func (n *notifier) evaluate(ctx context.Context, limits bool) {
 func (n *notifier) check(ctx context.Context, limits bool) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if err := n.s.settleResets(ctx); err != nil {
+		return err
+	}
 	hooks, err := n.s.webhooks(ctx, `w.active=1`)
 	if err != nil || len(hooks) == 0 {
 		return err
