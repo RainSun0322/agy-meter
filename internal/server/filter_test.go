@@ -15,6 +15,7 @@ type usagePage struct {
 	Rows     []usageRow
 	Daily    []timeRow
 	Series   []layer
+	Stack    string
 	Unpriced []string
 	Choices  map[string][]option
 }

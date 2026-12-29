@@ -1,4 +1,4 @@
-import { API_COST, WEIGHTED, apiCost, el, factor, fmt, none, seg, svg, table, unpriced, usd, weightedCost } from './ui.js';
+import { API_COST, WEIGHTED, apiCost, el, factor, fmt, none, pct, svg, table, unpriced, usd, weightedCost } from './ui.js';
 
 // Whatever the bars are divided by keeps its colour, no matter what is filtered. The common
 // models have a fixed one. Everything else takes a free colour and keeps it in this browser
@@ -19,13 +19,12 @@ export function slots(u) {
   return key => FIXED[id(key)] || kept[id(key)] || GREY;
 }
 
-// What the charts of the usage page show, and whether they are tables. Both hold for all of them.
-// Every bar says in "kind" what it stands for.
-let what = 'tokens', asTable = false;
+// What bars stand for: their weighted cost, tokens or calls. Each says so in "kind".
+const KINDS = ['cost', 'tokens', 'calls'];
 const show = (v, kind) => kind === 'cost' ? usd(v) : fmt(v);
 
 // bins sums up long periods by week or by month, so that the columns stay wide enough. A day or
-// little more comes as hours, and less as quarters. It also returns how a title begins, and what the
+// little more comes as hours, and less as quarters. It also returns how long a column is, and what the
 // times are.
 function bins(u, daily) {
   if (daily[0]?.hour) {
@@ -36,11 +35,11 @@ function bins(u, daily) {
   for (const d of daily) {
     const [y, m, day] = d.day.split('-').map(Number), monday = new Date(Date.UTC(y, m - 1, day)).getUTCDay() === 1;
     if (!out.length || by === 'day' || by === 'week' && monday || by === 'month' && day === 1) {
-      out.push({ name: (years ? `${y}/` : '') + (by === 'month' ? m : `${m}/${day}`), usd: 0, tokens: {}, cost: {} });
+      out.push({ name: (years ? `${y}/` : '') + (by === 'month' ? m : `${m}/${day}`), usd: 0, tokens: {}, calls: {}, cost: {} });
     }
     const b = out.at(-1);
     b.usd += d.usd;
-    for (const k of ['tokens', 'cost']) for (const [s, v] of Object.entries(d[k])) b[k][s] = (b[k][s] || 0) + v;
+    for (const k of KINDS) for (const [s, v] of Object.entries(d[k])) b[k][s] = (b[k][s] || 0) + v;
   }
   return [out, ...{ day: ['每日', '日期'], week: ['每周', '开始日期'], month: ['每月', '月份'] }[by]];
 }
@@ -57,68 +56,61 @@ function together(parts) {
 function divided(u, bars, kind) {
   const slot = slots(u), series = u.series.filter(s => bars.some(b => b[kind][s.key] > 0)).map(s => ({ ...s, slot: slot(s.key) }));
   series.sort((a, b) => a.slot - b.slot || a.name.localeCompare(b.name));
-  return bars.map(b => ({ ...b, kind, total: add(b.tokens), weighted: add(b.cost), sum: add(b[kind]),
+  return bars.map(b => ({ ...b, kind, total: add(b.tokens), weighted: add(b.cost), called: add(b.calls), sum: add(b[kind]),
     parts: series.map(s => ({ ...s, colour: `var(--s${s.slot})`, v: b[kind][s.key] || 0 })) }));
 }
 
 const key = colour => el('i', { class: 'key', style: `background:${colour}` });
 
-// legend names the colours if there are several.
-function legend(bars) {
-  const names = together(bars[0].parts).map(s => el('span', {}, key(s.colour), s.name, factor(s)));
-  return names.length > 1 && el('div', { class: 'legend sm' }, names);
+// legend names the colours if there are several, and can say how much each of them is in all.
+function legend(bars, sums) {
+  const names = together(bars[0].parts.map((p, i) => ({ ...p, v: add(bars.map(b => b.parts[i].v)) })));
+  return names.length > 1 && el('div', { class: 'legend sm' }, names.map(p => el('span', {}, key(p.colour), p.name, factor(p), sums && [' ', el('strong', {}, show(p.v, bars[0].kind))])));
 }
 
-// view draws bars, or lists them in a table.
-function view(u, bars, head, draw, title) {
-  const box = el('div', { class: 'view' });
-  box.fill = () => {
-    const list = divided(u, bars, what);
-    title?.();
-    if (asTable) return box.replaceChildren(sheet(draw === columns ? list.filter(b => !b.later).reverse() : list, head));
-    if (!list[0].parts.length) return box.replaceChildren(none('没有数据'));
-    box.replaceChildren(...[legend(list), draw(list)].filter(Boolean));
-  };
-  box.fill();
+const barsOf = u => u.rows.map(r => ({ ...r.column, row: r, name: r.name, factor: r.factor, unpriced: r.unpriced }));
+
+// timeline has a column for each day or hour. The controls stand next to the legend.
+export function timeline(u, kind, asTable, ...controls) {
+  const [days, each, head] = bins(u, u.daily), bars = divided(u, days, kind);
+  return [el('div', { class: 'keys' }, legend(bars) || el('span'), el('div', { class: 'opts sm mute' }, !['每日', '每小时'].includes(each) && el('span', {}, each), controls)),
+    asTable ? times(bars, head) : bars[0].parts.length ? columns(bars) : none('没有数据')];
+}
+
+// times lists the days, the latest first, in about as much room as the columns take.
+const times = (bars, head) => el('div', { class: 'times' }, sheet(bars.filter(b => !b.later).reverse(), head));
+
+// comparison has a bar for each row. What more(row) returns is shown below it once it was opened, and
+// name(row) can say more than its name.
+export function comparison(u, kind, asTable, head, { name, isOpen, toggle, more }) {
+  const bars = divided(u, barsOf(u), kind).sort((a, b) => b.sum - a.sum), all = add(bars.map(b => b.sum));
+  if (asTable) return sheet(bars, head);
+  const box = lanes(bars, u.by === u.stack, b => ({ name: name(b.row), share: all > 0 && !(kind === 'cost' && unpriced(b)) && pct(b.sum / all), open: isOpen(b.row), toggle: () => toggle(b.row), more: () => more(b.row) }));
+  box.classList.add('folding');
   return box;
-}
-
-const barsOf = u => u.rows.map(r => ({ ...r.column, name: r.name, factor: r.factor, unpriced: r.unpriced }));
-
-// chart is the card with the days or hours, or with the rows if it is told what they are.
-export function chart(u, rows, ...controls) {
-  const [days, each, head] = bins(u, u.daily), h2 = el('h2');
-  const bars = rows ? barsOf(u) : days;
-  const title = () => h2.textContent = (rows ? `各${rows}` : each) + (what === 'cost' ? WEIGHTED : ' token');
-  title();
-  const any = bars.some(b => add(b.tokens) > 0), fill = () => document.querySelectorAll('.view').forEach(x => x.fill());
-  return el('section', { class: 'card' }, el('header', {}, h2, el('div', { class: 'acts' }, controls, any && [
-    seg([['tokens', 'token'], ['cost', WEIGHTED]], what, v => { what = v; fill(); }, '指标'),
-    seg([[false, '图表'], [true, '表格']], asTable, v => { asTable = v; fill(); }, '显示方式'),
-  ])), any ? view(u, bars, rows || head, rows ? lanes : columns, title) : none('没有用量'));
 }
 
 // ranking compares the rows by their cost.
 export function ranking(u) {
-  const bars = divided(u, barsOf(u), 'cost'), alone = u.by === u.stack, box = lanes(bars, alone);
+  const bars = divided(u, barsOf(u), 'cost').sort((a, b) => b.sum - a.sum), alone = u.by === u.stack, box = lanes(bars, alone);
   box.classList.add('ranks');
   return [!alone && legend(bars), box];
 }
 
-// dailyOf shows the days or hours of one row.
-export function dailyOf(u, row) {
-  const [days, , head] = bins(u, row.daily);
-  return view(u, days, head, columns);
+// dailyOf shows the days or hours of one row, and what it is divided into.
+export function dailyOf(u, row, kind) {
+  const bars = divided(u, bins(u, row.daily)[0], kind);
+  return bars[0].parts.length > 0 && [legend(bars, true), columns(bars, 130)];
 }
 
 const sheet = (bars, head) => table(bars, [
-  [head, b => [b.name, factor(b)]], [WEIGHTED, weightedCost, 'num'], [API_COST, apiCost, 'num'], ['总 token', b => fmt(b.total), 'num'],
+  [head, b => [b.name, factor(b)]], [WEIGHTED, weightedCost, 'num'], [API_COST, apiCost, 'num'], ['总 token', b => fmt(b.total), 'num'], ['调用', b => fmt(b.called), 'num'],
   ...bars[0].parts.map((s, i) => [[s.name, factor(s)], b => b.parts[i].v ? show(b.parts[i].v, b.kind) : '–', 'num']),
 ]);
 
 // explain fills the tooltip of a bar.
 function explain(tip, b, parts) {
-  const more = [b.kind === 'cost' ? ['总 token', fmt(b.total)] : [WEIGHTED, weightedCost(b)], [API_COST, apiCost(b)]];
+  const more = [b.kind !== 'cost' && [WEIGHTED, weightedCost(b)], [API_COST, apiCost(b)], b.kind !== 'tokens' && ['总 token', fmt(b.total)], b.kind !== 'calls' && ['调用', fmt(b.called)]].filter(Boolean);
   tip.replaceChildren(el('div', {}, el('strong', {}, b.name), el('strong', {}, show(b.sum, b.kind))),
     ...parts.map(p => el('div', {}, el('span', { style: `--c:${p.colour}` }, p.name), el('strong', {}, show(p.v, b.kind)))),
     ...more.map(([name, v]) => el('div', { class: 'mute' }, name, el('strong', {}, v))));
@@ -126,39 +118,42 @@ function explain(tip, b, parts) {
 }
 
 // lanes grow to the right, which leaves room for names of any length. If every one has a colour
-// of its own, that comes before the name.
-function lanes(bars, alone) {
+// of its own, that comes before the name. Those that fold say with "about" how, and can be opened.
+function lanes(bars, alone, about) {
   const most = Math.max(...bars.map(b => b.sum)), tip = el('div', { class: 'tip', hidden: true });
-  const box = el('div', { class: 'lanes' }, bars.sort((a, b) => b.sum - a.sum).map(b => {
-    const parts = b.parts.filter(p => p.v > 0), text = b.kind === 'cost' && unpriced(b) ? apiCost(b) : show(b.sum, b.kind);
-    const lane = el('div', { class: 'lane', role: 'img', tabindex: 0, 'aria-label': `${b.name} ${text}` },
-      el('span', {}, alone && key(parts[0]?.colour || `var(--s${GREY})`), b.name, factor(b)),
-      el('div', {}, el('div', { style: `width:calc((100% - 74px)*${b.sum / most || 0})` }, together(parts).map(p => el('i', { style: `flex-grow:${p.v / b.sum * 100};--c:${p.colour}` }))), el('span', {}, text)));
+  const box = el('div', { class: 'lanes' }, bars.map(b => {
+    const parts = b.parts.filter(p => p.v > 0), text = b.kind === 'cost' && unpriced(b) ? apiCost(b) : show(b.sum, b.kind), a = about?.(b);
+    const stripe = el('div', { style: `width:calc((100% - var(--room))*${b.sum / most || 0})` }, together(parts).map(p => el('i', { style: `flex-grow:${p.v / b.sum * 100};--c:${p.colour}` })));
+    const lane = el('div', { class: 'lane', ...!a && { role: 'img', tabindex: 0, 'aria-label': `${b.name} ${text}` } },
+      el('span', {}, alone && key(parts[0]?.colour || `var(--s${GREY})`), a?.name || b.name, factor(b)),
+      el('div', {}, stripe, a ? el('strong', {}, text) : el('span', {}, text), a?.share && el('span', { class: 'mute' }, a.share)),
+      a && el('button', { type: 'button', class: 'fold', 'aria-expanded': String(a.open), 'aria-label': `${b.name} 明细` }));
     const at = x => {
-      const a = lane.getBoundingClientRect(), h = tip.offsetHeight, up = a.bottom + h > innerHeight && a.top > h;
+      const r = lane.getBoundingClientRect(), h = tip.offsetHeight, up = r.bottom + h > innerHeight && r.top > h;
       tip.style.top = lane.offsetTop + (up ? -h : lane.offsetHeight) + 'px';
       tip.style.left = Math.max(0, Math.min(x, box.clientWidth - tip.offsetWidth)) + 'px';
     };
-    const open = () => { explain(tip, b, alone ? [] : parts); at(lane.lastChild.offsetLeft); }, hide = () => tip.hidden = true;
+    const open = ev => { if (a && ev.pointerType === 'touch') return; explain(tip, b, alone ? [] : parts); at(stripe.parentElement.offsetLeft); }, hide = () => tip.hidden = true;
     lane.addEventListener('pointermove', ev => at(ev.clientX - box.getBoundingClientRect().left + 14));
-    for (const [k, f] of [['pointerenter', open], ['focus', open], ['pointerleave', hide], ['blur', hide]]) lane.addEventListener(k, f);
-    return lane;
+    for (const [k, f] of [['pointerenter', open], !a && ['focus', open], ['pointerleave', hide], ['blur', hide]].filter(Boolean)) lane.addEventListener(k, f);
+    if (a) lane.addEventListener('click', ev => { if (!ev.target.closest('.more, .pop, a') && !String(getSelection())) a.toggle(); });
+    return [lane, a?.open && el('div', { class: 'below' }, a.more())];
   }), tip);
   return box;
 }
 
-const HEIGHT = 220, TOP = 8, BOTTOM = 22, LEFT = 44;
+const TOP = 8, BOTTOM = 22, LEFT = 44;
 
 function tick(v, kind) {
   const short = v < 1e4 ? v.toLocaleString('en-US', { maximumFractionDigits: 4 }) : fmt(v).replace(/\.0+(?=[KMB])/, '').replace(/(\.\d)0(?=[KMB])/, '$1');
   return kind === 'cost' ? '$' + short : short;
 }
 
-function columns(bars) {
+function columns(bars, HEIGHT = 220) {
   const max = Math.max(...bars.map(b => b.sum)), size = 10 ** Math.floor(Math.log10(max / 3));
   const step = [1, 2, 2.5, 5, 10].map(x => x * size).find(x => max / x <= 4) || max, top = Math.ceil(max / step) * step;
   const y = v => TOP + (HEIGHT - TOP - BOTTOM) * (1 - v / top);
-  const box = el('div', { class: 'plot' });
+  const box = el('div', { class: 'plot', style: `--h:${HEIGHT}px` });
 
   function column(b, i, slotWidth, width, tip) {
     const bar = Math.min(24, Math.max(2, slotWidth * .62)), x = LEFT + slotWidth * i + (slotWidth - bar) / 2;

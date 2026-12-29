@@ -75,6 +75,10 @@ input[type=checkbox],input[type=radio]{flex:none;width:15px;height:15px;margin:0
 .dates{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
 .dates>span{display:flex;gap:4px}
 .picks{display:flex;flex-wrap:wrap;align-items:center;gap:8px;width:100%}
+.btn[aria-expanded=true]{border-color:var(--pri);color:var(--pri)}
+.chip{display:inline-flex;align-items:center;gap:6px;border-radius:99px;background:var(--mut);padding:3px 6px 3px 11px;font-size:12px}
+.chip button{border:0;border-radius:99px;background:none;padding:0 5px;color:var(--mfg);cursor:pointer}
+.chip button:hover{color:var(--fg)}
 .picks select{max-width:220px}
 .picks .on{border-color:var(--pri);color:var(--pri);font-weight:600}
 .picks option{color:var(--fg);font-weight:400}
@@ -107,9 +111,6 @@ details summary{margin:10px 0;color:var(--mfg);cursor:pointer}
 .state::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--c)}
 .low{display:grid;gap:6px;margin-top:18px;border-top:1px solid var(--bd);padding-top:14px;list-style:none}
 .low li{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 12px}
-.sums{grid-template-columns:repeat(4,minmax(0,1fr))}
-.note{white-space:nowrap} /* applies to the figure next to it as well */
-@media (min-width:1080px){.sums{grid-template-columns:repeat(8,minmax(0,1fr))}}
 @media (max-width:480px){.tiles{grid-template-columns:1fr 1fr}}
 
 /* tables */
@@ -127,9 +128,6 @@ input:disabled{cursor:default;opacity:.5}
 td.wrap,td .wrap{min-width:180px;white-space:normal;overflow-wrap:anywhere}
 .key{display:inline-block;width:10px;height:10px;margin-right:8px;border-radius:3px;vertical-align:-1px}
 sub{margin-left:4px;color:var(--mfg);font-size:max(10px,.8em);line-height:0}
-.share{height:4px;min-width:120px;margin-top:6px;border-radius:2px;background:var(--mut);overflow:hidden}
-.share i{display:block;height:100%;border-radius:2px}
-
 .num .link+.link{margin-left:14px}
 @media (max-width:600px){
   .windows table{table-layout:fixed}
@@ -138,17 +136,6 @@ sub{margin-left:4px;color:var(--mfg);font-size:max(10px,.8em);line-height:0}
   .windows td:first-child{white-space:pre-line}
   .windows input{width:100%;max-width:110px}
 }
-.head{display:flex;gap:6px}
-.head>div{flex:1}
-.fold{flex:none;width:22px;height:21px;margin-left:-6px;border:0;border-radius:6px;background:none;padding:0;color:var(--mfg);cursor:pointer}
-.fold:hover{background:var(--mut);color:var(--fg)}
-.fold::before{content:"";display:block;width:6px;height:6px;margin:0 auto;border:solid;border-width:0 1.5px 1.5px 0;transform:translateX(-1px) rotate(-45deg)}
-.fold[aria-expanded=true]::before{transform:translateY(-1px) rotate(45deg)}
-.wide{container-type:inline-size;overflow-y:hidden}
-tr:has(+.below)>*{border-bottom:0}
-.below>td{padding:4px 0 16px}
-.below>td>div{position:sticky;left:0;width:100cqw}
-
 .quota{table-layout:fixed}
 .quota thead th{border:0;padding-top:0}
 .quota thead th:first-child{width:23%}
@@ -203,10 +190,50 @@ tr:has(+.below)>*{border-bottom:0}
 .pop .scroll+.scroll{margin-top:14px}
 .pop th,.pop td{padding-top:5px;padding-bottom:5px}
 
+/* usage */
+.metrics{display:flex;align-items:flex-start;gap:4px 40px;margin:-4px 0 16px}
+.metric button{border:0;border-bottom:2px solid transparent;background:none;padding:4px 0 6px;text-align:left;cursor:pointer}
+.metric button>span{display:block;color:var(--mfg);font-size:12px}
+.metric b{display:block;font-size:24px;font-weight:600;line-height:1.3;font-variant-numeric:tabular-nums}
+.metric [aria-pressed=true]{border-color:var(--pri)}
+.metric [aria-pressed=true]>span{color:var(--pri)}
+.metric>div{margin-top:6px}
+.metric>div>*{white-space:nowrap}
+.keys{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:4px 20px;margin-bottom:8px}
+.keys .legend{margin:0}
+.keys>:last-child{margin-left:auto}
+.keys select{border:0;background:none;padding:2px 0;font-size:12px}
+.keys option{color:var(--fg)}
+.pair{display:inline-flex;gap:10px}
+.pair .link{color:var(--mfg)}
+.pair [aria-pressed=true]{color:var(--fg);font-weight:600}
+.times{max-height:285px;overflow:auto}
+.usage td{padding-top:6px;padding-bottom:6px}
+.times .scroll{overflow:visible}
+.times thead th{position:sticky;top:0;background:var(--bg)}
+.tabs{display:flex;gap:22px;margin:16px 0 10px;border-bottom:1px solid var(--bd);overflow-x:auto;scrollbar-width:none}
+.tabs button{border:0;border-bottom:2px solid transparent;border-radius:0;background:none;padding:6px 0 9px;color:var(--mfg);white-space:nowrap;cursor:pointer}
+.tabs button:hover{background:none;color:var(--fg)}
+.tabs button:focus-visible{outline-offset:-2px}
+.tabs [aria-pressed=true]{border-color:var(--pri);color:var(--fg);font-weight:600}
+.card>.last{display:none}
+.facts{display:flex;flex-wrap:wrap;gap:4px 24px;margin-bottom:10px;font-variant-numeric:tabular-nums}
+.facts strong{color:var(--fg)}
+@media (max-width:600px){
+  .metrics{display:grid;grid-template-columns:repeat(3,auto);justify-content:start;gap:8px 24px}
+  .metric{display:contents}
+  .metric b{font-size:20px}
+  .metric>div{grid-row:2;grid-column:1/-1;margin:0}
+  .metric button[aria-pressed=false]+div{display:none}
+  .tabs{gap:17px}
+  .tabs .end{display:none}
+  .card>.last{display:block;margin:12px 0 0 auto}
+}
+
 /* chart */
 .legend{display:flex;flex-wrap:wrap;gap:4px 18px;margin-bottom:8px}
-.plot{position:relative;height:220px}
-.plot svg{display:block;width:100%;height:220px;overflow:visible}
+.plot{position:relative;height:var(--h)}
+.plot svg{display:block;width:100%;height:var(--h);overflow:visible}
 .plot text{fill:var(--mfg);font-size:11px;font-variant-numeric:tabular-nums}
 .col{outline:none}
 .hit{fill:transparent}
@@ -216,7 +243,7 @@ tr:has(+.below)>*{border-bottom:0}
 .tip span{display:flex;align-items:center;gap:7px;color:var(--mfg)}
 .tip span::before{content:"";width:10px;height:2px;background:var(--c)}
 
-.lanes{position:relative;display:grid;grid-template-columns:fit-content(38%) minmax(0,1fr);column-gap:16px}
+.lanes{position:relative;display:grid;grid-template-columns:fit-content(38%) minmax(0,1fr);column-gap:16px;--room:74px}
 .lane{display:grid;grid-column:1/-1;grid-template-columns:subgrid;align-items:center;margin:0 -8px;border-radius:6px;padding:5px 8px}
 .lane:hover,.lane:focus{outline:none;background:var(--mut)}
 .lane>span{overflow-wrap:anywhere}
@@ -227,12 +254,21 @@ tr:has(+.below)>*{border-bottom:0}
 /* the names and the sums below are as wide as the first columns of the table with the quota */
 .ranks{grid-template-columns:calc(23% - 16px) minmax(0,1fr)}
 .ranks+.totals{margin-top:14px}
+.folding{grid-template-columns:fit-content(38%) minmax(0,1fr) 22px;--room:122px}
+.folding .lane{padding:6px 8px;cursor:pointer}
+.fold{justify-self:end;width:22px;height:22px;border:0;border-radius:6px;background:none;padding:0;color:var(--mfg);cursor:pointer}
+.fold::before{content:"";display:block;width:6px;height:6px;margin:0 auto;border:solid;border-width:0 1.5px 1.5px 0;transform:translateX(-1px) rotate(-45deg)}
+.fold[aria-expanded=true]::before{transform:translateY(-1px) rotate(45deg)}
+.below{grid-column:2/-1;min-width:0;padding:4px 0 18px}
 .totals table{table-layout:fixed}
 .totals th{padding-top:0}
 .totals th:first-child{width:23%}
 .totals td{border:0;padding-bottom:0;vertical-align:top}
 @media (max-width:600px){
   .lane{grid-template-columns:1fr}
+  .folding .lane{grid-template-columns:minmax(0,1fr) 22px;row-gap:2px}
+  .folding .lane>span{grid-column:1/-1}
+  .below{grid-column:1/-1}
   .totals th:first-child{width:58px}
   .totals :is(th,td){padding-right:8px}
   .totals td{white-space:normal}

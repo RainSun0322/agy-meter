@@ -68,6 +68,19 @@ func (f *filters) places() *filters {
 	return &filters{list: slices.DeleteFunc(slices.Clone(f.list), func(x *filter) bool { return x.by == "app" || x.by == "model" }), passed: map[origin]bool{}}
 }
 
+// several reports whether they leave more than one account.
+func (f *filters) several(g *sight, want rights) bool {
+	n, spots := 0, f.places()
+	for _, a := range g.sorted {
+		if slices.ContainsFunc(a.on, func(device int64) bool {
+			return g.cell(a.ID, device, want) && spots.wanted(cell{who: [3]int64{a.ID, device}})
+		}) {
+			n++
+		}
+	}
+	return n > 1
+}
+
 // pass is like wanted, and takes the cell into account for what there is to choose from.
 func (f *filters) pass(c cell) bool {
 	at := origin{c.who, c.model}

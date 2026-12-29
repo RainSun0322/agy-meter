@@ -234,11 +234,14 @@ type usageRow struct {
 // dimension that a request asks for.
 type column struct {
 	Tokens map[string]int64   `json:"tokens"`
+	Calls  map[string]int64   `json:"calls"`
 	Cost   map[string]float64 `json:"cost"` // weighted
 	USD    float64            `json:"usd"`  // in all, at API prices
 }
 
-func newColumn() column { return column{Tokens: map[string]int64{}, Cost: map[string]float64{}} }
+func newColumn() column {
+	return column{Tokens: map[string]int64{}, Calls: map[string]int64{}, Cost: map[string]float64{}}
+}
 
 // layer is a part that columns have.
 type layer struct {
@@ -249,6 +252,7 @@ type layer struct {
 
 func (x *column) add(part string, c cell) {
 	x.Tokens[part] += c.tokens.Total()
+	x.Calls[part] += c.tokens.Calls
 	x.Cost[part] += c.weighted()
 	x.USD += c.usd
 }
@@ -391,10 +395,11 @@ func (v *Viewer) dims() []string {
 
 // usage sums up the calls of some time by one dimension, the rows. The charts show the days, the
 // hours of a single day or the rows as columns, and what those are divided by is a second
-// dimension.
+// dimension. That can be left to the server.
 func (s *Server) usage(w http.ResponseWriter, r *http.Request, v *Viewer) error {
 	by, stack, dims := cmp.Or(r.FormValue("by"), "model"), cmp.Or(r.FormValue("stack"), "model"), v.dims()
-	if !slices.Contains(dims, by) || !slices.Contains(dims, stack) {
+	auto := stack == "auto"
+	if !slices.Contains(dims, by) || !auto && !slices.Contains(dims, stack) {
 		return errForbidden
 	}
 	ctx, loc, now := r.Context(), s.location(r.Context()), s.now()
@@ -413,6 +418,12 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request, v *Viewer) error 
 	if at.cycles {
 		if err := s.locate(ctx, g, &at, filters, now.In(loc)); err != nil {
 			return err
+		}
+	}
+	if auto {
+		stack = "model"
+		if by == stack && slices.Contains(dims, "account") && filters.several(g, at.want.with(rights{Accounts: true})) {
+			stack = "account"
 		}
 	}
 	axes := map[string]*axis{}

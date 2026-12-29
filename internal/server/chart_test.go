@@ -73,12 +73,12 @@ func TestDividedColumns(t *testing.T) {
 	} {
 		u := w.page(w.admn, x.query)
 		var rows []string
-		tokens, cost := int64(0), 0.
+		tokens, calls, cost, daily := int64(0), int64(0), 0., int64(0)
 		for _, r := range u.Rows {
 			name, _, _ := strings.Cut(r.Name, "***")
 			rows = append(rows, name+": "+u.parts(r.Column))
 			for k, n := range r.Column.Tokens {
-				tokens, cost = tokens+n, cost+r.Column.Cost[k]
+				tokens, calls, cost = tokens+n, calls+r.Column.Calls[k], cost+r.Column.Cost[k]
 			}
 			if !near(r.Column.USD, r.USD) {
 				t.Errorf("%s: %s costs $%g and $%g", x.query, r.Name, r.Column.USD, r.USD)
@@ -89,6 +89,14 @@ func TestDividedColumns(t *testing.T) {
 		}
 		if got := u.days(u.Daily); got != x.days {
 			t.Errorf("%s:\n got %s\nwant %s", x.query, got, x.days)
+		}
+		for _, d := range u.Daily {
+			for _, n := range d.Calls {
+				daily += n
+			}
+		}
+		if calls != u.Total.Calls || daily < calls || !strings.Contains(x.query, "days") && daily != calls {
+			t.Errorf("%s: %d calls in the rows and %d in the days, not %d", x.query, calls, daily, u.Total.Calls)
 		}
 		if tokens != u.Total.Total() || !near(cost, u.Total.Weighted) {
 			t.Errorf("%s: the columns add up to %d and $%g, not to %d and $%g", x.query, tokens, cost, u.Total.Total(), u.Total.Weighted)
@@ -108,6 +116,15 @@ func TestDividedColumns(t *testing.T) {
 		if code, _ := eve.do("GET", "/api/usage?stack="+stack, ""); code != 403 {
 			t.Errorf("%s: %d", stack, code)
 		}
+	}
+	// The server can choose it: accounts for models, if there are several, and else models.
+	for query, want := range map[string]string{"": "account", "&account=1": "model", "&device=1": "account", "&device=2": "model", "&model=" + opus: "account", "&by=account": "model", "&by=app": "model"} {
+		if u := w.page(w.admn, "stack=auto"+query); u.Stack != want {
+			t.Errorf("%q is divided by %s, not %s", query, u.Stack, want)
+		}
+	}
+	if u := w.page(eve, "stack=auto"); u.Stack != "model" {
+		t.Error("eve may not know accounts:", u.Stack)
 	}
 	if u := w.page(bob, "stack=account"); u.days(u.Daily) != "20: boss=4/$12, 22: boss=3/$8, 23: boss=14/$19" || len(u.Series) != 1 {
 		t.Errorf("%s %+v", u.days(u.Daily), u.Series)
