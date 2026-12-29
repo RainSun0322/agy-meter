@@ -74,6 +74,10 @@ CREATE TABLE IF NOT EXISTS quota(account_id INTEGER NOT NULL REFERENCES accounts
   reset_at INTEGER NOT NULL, at INTEGER NOT NULL, device_id INTEGER, PRIMARY KEY(account_id, bucket)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS weeks(account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, bucket TEXT NOT NULL, reset_at INTEGER NOT NULL,
   at INTEGER NOT NULL, PRIMARY KEY(account_id, bucket, reset_at)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS held(account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, bucket TEXT NOT NULL, remaining REAL NOT NULL,
+  reset_at INTEGER NOT NULL, at INTEGER NOT NULL, device_id INTEGER, since INTEGER NOT NULL, sure INTEGER NOT NULL, PRIMARY KEY(account_id, bucket)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS told(account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, bucket TEXT NOT NULL, reset_at INTEGER NOT NULL,
+  remaining REAL NOT NULL, PRIMARY KEY(account_id, bucket, reset_at, remaining)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS pool_pairs(a INTEGER NOT NULL REFERENCES pools(id) ON DELETE CASCADE, b INTEGER NOT NULL REFERENCES pools(id) ON DELETE CASCADE, PRIMARY KEY(a, b)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS models(model TEXT PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS model_main(model TEXT PRIMARY KEY, main TEXT NOT NULL) WITHOUT ROWID;
@@ -213,6 +217,10 @@ func (s *Server) migrate() error {
 	// The same goes for weeks, of which older versions only know the last one.
 	if _, err := s.db.Exec(`INSERT INTO weeks SELECT account_id,bucket,reset_at,at FROM quota q WHERE bucket LIKE '%' || ? AND reset_at>0
 		AND NOT EXISTS(SELECT 1 FROM weeks w WHERE w.account_id=q.account_id AND w.bucket=q.bucket AND abs(w.reset_at-q.reset_at)<=120)`, weekly); err != nil {
+		return err
+	}
+	// Nor do they keep what was told about the running windows.
+	if _, err := s.db.Exec(`INSERT OR IGNORE INTO told SELECT account_id,bucket,reset_at,remaining FROM quota WHERE reset_at>?`, s.now().Unix()); err != nil {
 		return err
 	}
 	// They also move accounts between pools without their limits.

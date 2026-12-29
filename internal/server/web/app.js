@@ -433,17 +433,16 @@ async function quota() {
     v.pools.filter(p => p.same_as).map(p => notice(`${p.name} 和 ${pool(p.same_as)} 共用额度？`,
       el('button', { class: 'btn primary', onclick: act(put(p.id, { into: p.same_as }), '已合并') }, '共用'),
       el('button', { class: 'btn', onclick: act(put(p.id, { apart: p.same_as })) }, '不共用'))),
-    v.pools.flatMap(p => (p.odd || []).map(a => notice(`${a.name} 与「${p.name}」的额度不一致`,
-      el('button', { class: 'btn', onclick: act(() => api('PUT', `/api/admin/accounts/${a.id}`, { pool: 0 }), '已移出') }, '移出')))),
     card(null, null, el('table', { class: 'quota', style: `--n:${buckets.length}` },
       el('thead', {}, el('tr', {}, el('th'), buckets.map(b => el('th', { scope: 'col' }, bucketName(b))))), v.pools.map(p => poolRows(p, buckets, (v.limits || []).filter(l => l.pool === p.id))))),
   ];
 }
 
 /* ---------- banner ---------- */
-// It names every limit that is exceeded. Once closed, it stays away until there is another one, or
-// the same is exceeded again: in a new week, or after it was not in the meantime.
-let alerts = [], closed = {}, asking = 0;
+// It asks administrators about accounts whose readings do not go with their pool, and names every
+// limit that is exceeded. Once closed, a limit stays away until there is another one, or the same is
+// exceeded again: in a new week, or after it was not in the meantime.
+let alerts = [], odd = [], closed = {}, asking = 0;
 try { closed = JSON.parse(localStorage.getItem('closed') || '{}'); } catch { /* private mode */ }
 const idOf = a => `${self().user.id}|${a.pool}|${a.user}|${a.bucket}`, week = 7 * 86400 - 600; // from one start to the next
 const standing = () => alerts.filter(a => !(Math.abs(a.from - closed[idOf(a)]) < week));
@@ -459,14 +458,19 @@ const hush = button('关闭', () => {
 function banner() {
   const ids = alerts.map(idOf), over = ([id]) => ids.includes(id) || !id.startsWith(`${self().user.id}|`), list = standing();
   if (!Object.entries(closed).every(over)) keep(Object.entries(closed).filter(over));
-  $('alerts').hidden = !list.length;
-  swap($('alerts'), [el('ul', { class: 'low' }, list.map(a => el('li', {}, state('超出周额度上限', 'var(--des)'), admin() && el('strong', {}, a.name),
-    el('span', {}, a.pool_name), el('span', {}, bucketName(a)), el('strong', {}, ofLimit(a)), a.reset_at > 0 && el('span', { class: 'mute' }, reset(a))))), hush]);
+  const answer = (a, name, body, done) => el('button', { class: 'btn small', onclick: act(() => api('PUT', `/api/admin/accounts/${a.id}`, body), done) }, name);
+  const question = a => el('li', {}, el('span', {}, `${a.name} 与「${a.pool_name}」的额度不一致，移出额度池？`),
+    el('span', { class: 'acts' }, answer(a, '移出', { pool: 0 }, '已移出'), answer(a, '仍共用', { shares: true })));
+  const limit = a => el('li', {}, state('超出周额度上限', 'var(--des)'), admin() && el('strong', {}, a.name),
+    el('span', {}, a.pool_name), el('span', {}, bucketName(a)), el('strong', {}, ofLimit(a)), a.reset_at > 0 && el('span', { class: 'mute' }, reset(a)));
+  $('alerts').hidden = !list.length && !odd.length;
+  $('alerts').classList.toggle('ask', !list.length);
+  swap($('alerts'), [el('ul', { class: 'low' }, odd.map(question), list.map(limit)), list.length > 0 && hush].filter(Boolean));
 }
 async function warn() {
-  const mine = ++asking, list = await api('GET', '/api/alerts' + (S.as ? `?as=${S.as.user.id}` : ''));
+  const mine = ++asking, both = await Promise.all([api('GET', '/api/alerts' + (S.as ? `?as=${S.as.user.id}` : '')), admin() ? api('GET', '/api/admin/odd') : []]);
   if (mine !== asking || !S.me) return;
-  alerts = list;
+  [alerts, odd] = both;
   banner();
 }
 

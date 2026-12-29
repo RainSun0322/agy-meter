@@ -316,37 +316,15 @@ func (s *Server) store(ctx context.Context, d *device, in *api.Report, out *api.
 				return err
 			}
 		}
-		for _, q := range in.Quota {
-			acct, ok := accts[q.Acct]
-			if !ok || acct <= 0 || q.Bucket == "" || len(q.Bucket) > 60 || !(q.Remaining >= 0 && q.Remaining <= 1) {
-				continue
-			}
-			at := min(q.At+skew, now)
-			reset := q.ResetAt
-			if reset > 0 && reset < at { // agy reports the epoch when nothing is scheduled
-				reset = 0
-			}
-			if _, err := tx.Exec(`INSERT INTO quota VALUES(?,?,?,?,?,?) ON CONFLICT DO UPDATE SET remaining=excluded.remaining, reset_at=excluded.reset_at,
-				at=excluded.at, device_id=excluded.device_id WHERE excluded.at>=at`, acct, q.Bucket, q.Remaining, reset, at, d.id); err != nil {
-				return err
-			}
-			if reset > 0 && strings.HasSuffix(q.Bucket, weekly) {
-				if err := keepWeek(tx, acct, q.Bucket, reset, at); err != nil {
-					return err
-				}
-			}
-			// The status line only knows bucket ids; their meaning comes from agy usage.
-			if _, err := tx.Exec(`INSERT INTO buckets VALUES(?,?,?,?) ON CONFLICT DO UPDATE SET grp=excluded.grp, win=excluded.win, models=excluded.models WHERE excluded.win<>''`,
-				q.Bucket, clip(q.Group, 60), clip(q.Window, 20), clip(q.Models, 400)); err != nil {
-				return err
-			}
+		if err := takeReadings(tx, d.id, accts, in.Quota, skew, now); err != nil {
+			return err
 		}
 		for key, id := range accts {
 			if id <= 0 || key == "" {
 				continue
 			}
 			var at sql.NullInt64
-			if err := tx.QueryRow(`SELECT max(at) FROM quota WHERE account_id=?`, id).Scan(&at); err != nil {
+			if err := tx.QueryRow(`SELECT max(at) FROM (SELECT at FROM quota WHERE account_id=?1 UNION ALL SELECT at FROM held WHERE account_id=?1 AND sure=1)`, id).Scan(&at); err != nil {
 				return err
 			}
 			if at.Valid {

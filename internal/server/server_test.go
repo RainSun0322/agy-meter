@@ -350,8 +350,8 @@ func TestQuotaIsNotAddedUpWithinAFamily(t *testing.T) {
 		odd[i].ResetAt += 9000
 	}
 	ws.send(api.Report{Accounts: []api.Account{acct("kids", true)}, Quota: odd})
-	if p := w.pools(w.admn, "").find(t, "m***n@gmail.com"); len(p.Odd) != 2 {
-		t.Errorf("odd %v", p.Odd)
+	if p := w.pools(w.admn, "").find(t, "m***n@gmail.com"); len(p.Odd) != 1 || p.Odd[0].Name != "k***s@gmail.com" || p.gauge("gemini-weekly").Remaining != .41 {
+		t.Errorf("odd %v, %+v", p.Odd, p.gauge("gemini-weekly"))
 	}
 }
 

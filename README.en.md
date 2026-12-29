@@ -51,7 +51,7 @@ Devices of other people can report to your server too. Create a sub-user on the 
 
 Once devices are reporting, a few things need your confirmation.
 
-If several accounts belong to one family group, they are looking at the same quota. When the readings of two accounts match, the page "额度" (quota) asks whether they share it. Answer "共用" (shared) to merge them into one quota pool, so that nothing is counted twice.
+If several accounts belong to one family group, they are looking at the same quota. When the readings of two accounts match, the page "额度" (quota) asks whether they share it. Answer "共用" (shared) to merge them into one quota pool, so that nothing is counted twice. If the readings of an account later turn out to be about another quota, they do not change the figures of the pool. Instead, a banner asks whether to take the account out ("移出"). If you are sure that it does share the quota, choose "仍共用" (still shared), and its reading applies.
 
 Next, check the plan of each pool. Pro and free plans are usually recognised; for Ultra you have to choose between 5x and 20x. Pools without a plan are left out of the total on the overview. By default, so are free plans, because there is no official ratio for them.
 
@@ -110,6 +110,8 @@ When a limit is exceeded, a banner appears at the top of the page. Administrator
 Usage reaches the server within seconds of a conversation. The panel refreshes itself once a minute; you can also refresh it by hand or switch this off. While a device is offline, its usage is stored locally and sent later. If you do not need it that quickly, change "上报间隔" (report interval) in the settings from "实时" (at once) to a fixed time between 5 minutes and one day.
 
 Quota works a little differently. While agy's terminal interface is open, the client sees every change it shows. The desktop app, the IDE, T3 Code and other editors offer nothing like that, so the client has to run the official `agy usage`. When it does so is up to "额度查询" (quota queries) in the settings. The default is "定时" (regularly): after new usage, the client asks once before it reports; without new usage, it goes on asking at the idle interval "空闲查询间隔", once an hour by default. "有新对话时" (after new conversations) does only the first half and never asks while idle. With "关闭" (off), the client does not run `agy usage` at all, and the quota is updated only while the terminal interface is open.
+
+If you come back to a terminal interface that has been left open, agy first reports the quota it saw last time, and the current one a few seconds later. The server remembers what has been reported before, so it recognises such outdated readings and does not let them replace newer figures. It is normal for the remaining quota to go up. agy sets quota aside for a call and gives part of it back afterwards, and when Google resets a quota, the time of the next regular reset stays the same.
 
 With a report interval, every report of usage brings a fresh reading of the quota. If usage is reported at once, the client asks every 15 minutes at most. It also asks once when an account appears for the first time. If an account is signed in on several devices, only the latest reading counts, and just one of them asks while they are idle. Devices follow a change of these settings within a few minutes.
 

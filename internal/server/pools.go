@@ -287,6 +287,14 @@ func (s *Server) compare(ctx context.Context, all []*pool, now int64) error {
 		}
 		return m
 	}
+	index := map[int64]*pool{}
+	for _, p := range all {
+		index[p.ID] = p
+	}
+	strange, err := s.strangers(ctx, index, now)
+	if err != nil {
+		return err
+	}
 	for i, p := range all {
 		for _, q := range all[:i] {
 			if q.SameAs == 0 && !apart[[2]int64{q.ID, p.ID}] && sameQuota(latest(p), latest(q), now) > 0 {
@@ -295,6 +303,12 @@ func (s *Server) compare(ctx context.Context, all []*pool, now int64) error {
 			}
 		}
 		if !p.Shared {
+			continue
+		}
+		if len(strange[p.ID]) > 0 {
+			for _, id := range strange[p.ID] {
+				p.Odd = append(p.Odd, poolAccount{ID: id})
+			}
 			continue
 		}
 		for id, m := range p.raw {

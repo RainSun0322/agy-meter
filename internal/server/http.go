@@ -169,7 +169,7 @@ func (s *Server) Handler() http.Handler {
 		"POST /api/admin/deploy": s.deployCode,
 		"POST /api/admin/groups": s.saveGroup, "PUT /api/admin/groups/{id}": s.saveGroup, "DELETE /api/admin/groups/{id}": s.deleteGroup,
 		"PUT /api/admin/devices/{id}": s.saveDevice, "DELETE /api/admin/devices/{id}": s.deleteDevice,
-		"PUT /api/admin/accounts/{id}": s.saveAccount, "PUT /api/admin/pools/{id}": s.savePool,
+		"PUT /api/admin/accounts/{id}": s.saveAccount, "PUT /api/admin/pools/{id}": s.savePool, "GET /api/admin/odd": s.odd,
 		"GET /api/admin/settings": s.getSettings, "PUT /api/admin/settings": s.saveSettings,
 		"GET /api/admin/prices": s.listPrices, "PUT /api/admin/prices": s.savePrice, "POST /api/admin/prices/refresh": s.refreshNow,
 	} {

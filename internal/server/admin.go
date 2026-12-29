@@ -456,8 +456,9 @@ func (s *Server) deleteDevice(w http.ResponseWriter, r *http.Request, v *Viewer)
 
 func (s *Server) saveAccount(w http.ResponseWriter, r *http.Request, v *Viewer) error {
 	var in struct {
-		Alias *string
-		Pool  *int64 // 0 gives the account a pool of its own
+		Alias  *string
+		Pool   *int64 // 0 gives the account a pool of its own
+		Shares bool   // it does have the quota of its pool, although its readings differ
 	}
 	if err := decode(r, &in); err != nil {
 		return err
@@ -495,7 +496,13 @@ func (s *Server) saveAccount(w http.ResponseWriter, r *http.Request, v *Viewer) 
 			if err := must(tx.Exec(`UPDATE accounts SET pool_id=? WHERE id=?`, pool, id)); err != nil {
 				return err
 			}
+			if err := adopt(tx, id); err != nil {
+				return err
+			}
 			return settle(tx, from, pool, *in.Pool == 0)
+		}
+		if in.Shares {
+			return belong(tx, id)
 		}
 		return nil
 	})
