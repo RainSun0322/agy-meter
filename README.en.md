@@ -62,6 +62,10 @@ Run it as the system user who normally runs agy. It first shows when the previou
 
 The cycle and the account come from the agy on that computer. If there is none, or if it is too old, the program falls back to the last 7 days and asks for the account. Just enter the email address; only its masked form ends up in the file.
 
+When you have received the files, click "导入用量" (import usage) on the same page; you can pick several at once. Before anything is imported, the panel shows what period a file covers, how much usage is in it, and which user and account it belongs to. You can change the last two. Every call counts only once, so files may overlap, and if the device is allowed to report one day, the history that has been imported is not counted again. All imports are listed under "导入记录" (import history). "撤销" (undo) removes everything that an import has added, except for what the device has reported itself or what is in other files, too.
+
+Only administrators can import. The files are plain text with one line per call, so anybody can look at what is in them. If a file is damaged on the way, or somebody has changed a number, it is refused. The program is public, however, so this check does not stop anyone who sets out to forge a file. Whether to trust it remains up to you.
+
 ## First steps
 
 Once devices are reporting, a few things need your confirmation.
@@ -78,7 +82,7 @@ Finally, there is the usage from before the installation. Conversation records d
 
 ## Where the numbers come from
 
-The smallest unit is a single model call. For each one, the client reads the input, cache reads, cache writes and output from agy's conversation database; the output includes thinking. Every call carries a unique id assigned by agy, so copying a conversation, or having the same conversation on several devices, does not count anything twice. The server adds the calls up in five-minute slots and does not keep them individually; all it notes besides is the time of each account's latest call.
+The smallest unit is a single model call. For each one, the client reads the input, cache reads, cache writes and output from agy's conversation database; the output includes thinking. Every call carries a unique id assigned by agy, so copying a conversation, or having the same conversation on several devices, does not count anything twice. The server adds the calls up in five-minute slots and does not keep them individually; all it notes besides is the time of each account's latest call. Imported files are the exception. To be able to undo an import, the server keeps a record of each call in it, also to within five minutes.
 
 "总 token" (total tokens) in the panel is the sum of those four figures. The total that agy shows leaves out cache reads and is therefore smaller.
 

@@ -269,7 +269,8 @@ type deviceView struct {
 	Unknown  int64    `json:"unknown_tokens,omitempty"` // usage without a known account
 	Fallback int64    `json:"unknown_to,omitempty"`     // account that such usage goes to
 	Accounts []choice `json:"accounts,omitempty"`
-	Usage    bool     `json:"usage"` // whether the viewer may see how much was used on it
+	Usage    bool     `json:"usage"`                 // whether the viewer may see how much was used on it
+	Imported int64    `json:"imported_at,omitempty"` // when the latest file from it was
 }
 
 type choice struct {
@@ -288,7 +289,8 @@ func (s *Server) devices(w http.ResponseWriter, r *http.Request, v *Viewer) erro
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT d.id,d.name,d.os,d.arch,d.version,d.agy,o.username,coalesce(d.group_id,o.group_id),d.group_id IS NOT NULL,d.seen_at,d.token IS NOT NULL,d.pending,d.problem,
 		coalesce((SELECT group_concat(account_id) FROM device_accounts WHERE device_id=d.id AND current=1),''),
-		coalesce((SELECT sum(input+cache_read+cache_write+output) FROM usage WHERE device_id=d.id AND account_id=0),0),coalesce(d.unknown_to,0)
+		coalesce((SELECT sum(input+cache_read+cache_write+output) FROM usage WHERE device_id=d.id AND account_id=0),0),coalesce(d.unknown_to,0),
+		coalesce((SELECT max(at) FROM imports WHERE device_id=d.id AND undone_at=0),0)
 		FROM devices d JOIN users o ON o.id=d.user_id ORDER BY d.token IS NULL,d.id`)
 	if err != nil {
 		return err
@@ -299,13 +301,13 @@ func (s *Server) devices(w http.ResponseWriter, r *http.Request, v *Viewer) erro
 	for rows.Next() {
 		d := new(deviceView)
 		var current string
-		if err := rows.Scan(&d.ID, &d.Name, &d.OS, &d.Arch, &d.Version, &d.Agy, &d.Owner, &d.Group, &d.OwnGroup, &d.Seen, &d.Active, &d.Pending, &d.Problem, &current, &d.Unknown, &d.Fallback); err != nil {
+		if err := rows.Scan(&d.ID, &d.Name, &d.OS, &d.Arch, &d.Version, &d.Agy, &d.Owner, &d.Group, &d.OwnGroup, &d.Seen, &d.Active, &d.Pending, &d.Problem, &current, &d.Unknown, &d.Fallback, &d.Imported); err != nil {
 			return err
 		}
 		if !g.device(d.ID, rights{Devices: true}) {
 			continue
 		}
-		d.Online = d.Active && now-d.Seen < offline
+		d.Online = d.Active && now-d.Seen < away
 		d.Outdated = d.Active && d.Version != "" && older(d.Version, offered())
 		var signedIn []string
 		for _, id := range strings.Split(current, ",") {
@@ -417,6 +419,9 @@ func (s *Server) saveDevice(w http.ResponseWriter, r *http.Request, v *Viewer) e
 			if _, err := tx.Exec(`DELETE FROM usage WHERE device_id=? AND account_id=0`, id); err != nil {
 				return err
 			}
+			if _, err := tx.Exec(`UPDATE import_calls SET account_id=? WHERE account_id=0 AND import_id IN (SELECT id FROM imports WHERE device_id=?)`, *in.Unknown, id); err != nil {
+				return err
+			}
 			if _, err := tx.Exec(`INSERT OR IGNORE INTO device_accounts VALUES(?,?,0,0)`, id, *in.Unknown); err != nil {
 				return err
 			}
@@ -437,22 +442,30 @@ func (s *Server) deleteDevice(w http.ResponseWriter, r *http.Request, v *Viewer)
 		if r.FormValue("data") != "1" {
 			return must(tx.Exec(`UPDATE devices SET token=NULL WHERE id=?`, id))
 		}
+		if err := s.takeAllBack(tx, id); err != nil {
+			return err
+		}
 		if err := must(tx.Exec(`DELETE FROM devices WHERE id=? AND token IS NULL`, id)); err != nil {
 			return err
 		}
-		const gone = `id NOT IN (SELECT account_id FROM device_accounts) AND id NOT IN (SELECT account_id FROM usage)`
-		if err := renamePools(tx, gone); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(`DELETE FROM accounts WHERE ` + gone); err != nil {
-			return err
-		}
-		return removeEmptyPools(tx)
+		return forgetAccounts(tx)
 	})
 	if err != nil {
 		return err
 	}
 	return done(w)
+}
+
+// forgetAccounts removes those that are on no device any more, and pools without any.
+func forgetAccounts(tx *sql.Tx) error {
+	const gone = `id NOT IN (SELECT account_id FROM device_accounts) AND id NOT IN (SELECT account_id FROM usage)`
+	if err := renamePools(tx, gone); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM accounts WHERE ` + gone); err != nil {
+		return err
+	}
+	return removeEmptyPools(tx)
 }
 
 func (s *Server) saveAccount(w http.ResponseWriter, r *http.Request, v *Viewer) error {

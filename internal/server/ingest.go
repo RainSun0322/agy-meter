@@ -15,12 +15,13 @@ import (
 	"unicode/utf8"
 
 	"agy-meter/internal/api"
+	"agy-meter/internal/offline"
 )
 
 const (
 	maxReport = 4 << 20 // after decompression
 	maxTokens = 1 << 32
-	offline   = 15 * 60 // seconds without a sign of life: three heartbeats were missed
+	away      = 15 * 60 // seconds without a sign of life: three heartbeats were missed
 )
 
 func readReport(w http.ResponseWriter, r *http.Request, v any) error {
@@ -224,18 +225,20 @@ func (s *Server) paceFor(ctx context.Context, device int64) (out api.Pace, err e
 	}
 	var before int64
 	err = s.db.QueryRowContext(ctx, `SELECT count(DISTINCT d.id) FROM device_accounts mine JOIN device_accounts x ON x.account_id=mine.account_id AND x.device_id<mine.device_id AND x.current=1
-		JOIN devices d ON d.id=x.device_id WHERE mine.device_id=? AND mine.current=1 AND d.token IS NOT NULL AND d.seen_at>?`, device, s.now().Unix()-offline).Scan(&before)
+		JOIN devices d ON d.id=x.device_id WHERE mine.device_id=? AND mine.current=1 AND d.token IS NOT NULL AND d.seen_at>?`, device, s.now().Unix()-away).Scan(&before)
 	out.Idle = int64(max(p.Idle, p.Every))*60 + before*600
 	return out, err
 }
 
-func validCall(c *api.Call, now int64) bool {
+func validCall(c *api.Call, now int64) bool { return len(c.ID) == 32 && plausible(c, now) }
+
+func plausible(c *api.Call, now int64) bool {
 	for _, n := range []int64{c.Input, c.CacheRead, c.CacheWrite, c.Output, c.Thinking} {
 		if n < 0 || n > maxTokens {
 			return false
 		}
 	}
-	return c.TS > 1577836800 && c.TS < now+86400 && c.Thinking <= c.Output && len(c.ID) == 32
+	return c.TS > 1577836800 && c.TS < now+86400 && c.Thinking <= c.Output
 }
 
 // store writes one report. Repeated reports change nothing: a call is only counted
@@ -264,11 +267,18 @@ func (s *Server) store(ctx context.Context, d *device, in *api.Report, out *api.
 			}
 		}
 		for _, a := range in.Accounts {
+			if err := takeOver(tx, d.user, a); err != nil {
+				return err
+			}
 			id, err := s.storeAccount(tx, d, a, now)
 			if err != nil {
 				return err
 			}
 			accts[a.Key] = id
+		}
+		var files bool // whether anything of this user came in files
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM imports WHERE user_id=? AND undone_at=0)`, d.user).Scan(&files); err != nil {
+			return err
 		}
 		last := map[int64]int64{} // when each account was used, by what is new in this report
 		for i := range in.Usage {
@@ -291,16 +301,19 @@ func (s *Server) store(ctx context.Context, d *device, in *api.Report, out *api.
 			model, name := canonical(clip(c.Model, 80), clip(c.Label, 80))
 			ts := c.TS + skew
 			if n, _ := res.RowsAffected(); n == 0 {
+				if files {
+					if err := outOfFiles(tx, d.user, raw); err != nil {
+						return err
+					}
+				}
 				if err := sortAgain(tx, d, raw, app, acct, known, model, c, ts, last); err != nil {
 					return err
 				}
 				continue
 			}
-			res, err = tx.Exec(`INSERT INTO models VALUES(?,?) ON CONFLICT(model) DO UPDATE SET name=excluded.name WHERE name=model AND excluded.name<>model`, model, name)
-			if err != nil {
+			if new, err := addModel(tx, model, name); err != nil {
 				return err
-			}
-			if n, _ := res.RowsAffected(); n > 0 {
+			} else if new {
 				fresh = append(fresh, model)
 			}
 			if err := addCall(tx, ts-ts%slot, d.id, acct, model, app, c); err != nil {
@@ -334,6 +347,16 @@ func (s *Server) store(ctx context.Context, d *device, in *api.Report, out *api.
 		return nil
 	})
 	return fresh, err
+}
+
+// addModel reports whether there is something new about a model.
+func addModel(tx *sql.Tx, model, name string) (bool, error) {
+	res, err := tx.Exec(`INSERT INTO models VALUES(?,?) ON CONFLICT(model) DO UPDATE SET name=excluded.name WHERE name=model AND excluded.name<>model`, model, name)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 func addCall(tx *sql.Tx, t, device, acct int64, model string, app int, c *api.Call) error {
@@ -400,6 +423,20 @@ func sortAgain(tx *sql.Tx, d *device, id []byte, app int, acct int64, known bool
 		app += unattributed
 	}
 	_, err = tx.Exec(`UPDATE seen SET app=? WHERE user_id=? AND id=?`, app, d.user, id)
+	return err
+}
+
+// takeOver gives an account that is only known from files the key under which a device reports it.
+func takeOver(tx *sql.Tx, user int64, a api.Account) error {
+	var salt []byte
+	err := tx.QueryRow(`SELECT salt FROM users WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM accounts WHERE user_id=?1 AND key=?2)`, user, a.Key).Scan(&salt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(`UPDATE accounts SET key=? WHERE user_id=? AND key=?`, a.Key, user, offline.AccountKey(salt, clip(a.Email, 100), 0))
 	return err
 }
 

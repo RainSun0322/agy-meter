@@ -33,16 +33,16 @@ const lookAs = as => Object.assign(S, { as, only: '', family: null, pick: {}, op
 // Every answer names the release of the panel it belongs to.
 let release = null, outdated = false;
 
-async function api(method, path, body) {
+async function api(method, path, body, headers = { 'Content-Type': 'application/json' }) {
   let r;
   try {
-    r = await fetch(path, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body && JSON.stringify(body) });
+    r = await fetch(path, { method, headers: body ? headers : {}, body: body instanceof Blob ? body : body && JSON.stringify(body) });
   } catch { throw new Error('无法连接服务端'); }
   const from = r.headers.get('X-Panel');
   outdated ||= !!(release && from && from !== release);
   release ||= from;
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw Object.assign(new Error(j.error || `请求失败（${r.status}）`), { status: r.status });
+  if (!r.ok) throw Object.assign(new Error(j.error || (r.status === 413 ? '文件太大，请分几段导出' : `请求失败（${r.status}）`)), { status: r.status });
   return j;
 }
 function get(path, query = {}) {
@@ -491,7 +491,7 @@ async function warn() {
 const system = d => `${{ windows: 'Windows', darwin: 'macOS', linux: 'Linux' }[d.os] || d.os} ${d.arch === 'amd64' ? 'x64' : d.arch}`;
 
 function status(d) {
-  if (!d.active) return state('已停用', 'var(--mfg)');
+  if (!d.active) return state(d.imported_at > d.seen_at ? `${ago(d.imported_at)}导入` : '已停用', 'var(--mfg)');
   if (d.online) return state('在线', 'var(--ok)');
   return state(d.seen_at ? `离线 ${ago(d.seen_at)}` : '未上报', 'var(--mfg)');
 }
@@ -522,11 +522,11 @@ const actions = (list, dim, name, change) => (admin() || list.some(x => x.usage)
   ['', x => [usageOf(dim, x), admin() && link(name, () => change(x))], 'num'];
 
 async function devices() {
-  const p = can(), [ds, as] = await Promise.all([p.devices && get('/api/devices'), p.accounts && get('/api/accounts')]);
+  const p = can(), [ds, as, files] = await Promise.all([p.devices && get('/api/devices'), p.accounts && get('/api/accounts'), admin() && api('GET', '/api/admin/imports')]);
   const size = {};
   for (const a of as || []) size[a.pool] = (size[a.pool] || 0) + 1;
   return [
-    ds && card('设备', admin() && button('添加设备', addDevice, 'primary'), ds.length ? table(ds, [
+    ds && card('设备', admin() && el('div', { class: 'acts' }, button('导入用量', importUsage), button('添加设备', addDevice, 'primary')), ds.length ? table(ds, [
       ['名称', d => [d.name, sub(system(d))]],
       ['状态', d => [status(d), d.pending > 0 && sub(`待上报 ${d.pending}`), d.problem && trouble(d)]],
       p.accounts && ['账号', d => [d.account || '–', unknown(d)]],
@@ -543,6 +543,7 @@ async function devices() {
       as.some(a => a.owner) && ['用户', a => a.owner, 'mute'],
       actions(as, 'account', '编辑', editAccount),
     ]) : none('没有账号')),
+    files?.length > 0 && card('导入记录', null, imported(files.slice(0, 10)), files.length > 10 && el('details', {}, el('summary', {}, `更早的（${files.length - 10}）`), imported(files.slice(10)))),
   ];
 }
 
@@ -553,6 +554,66 @@ function unknown(d) {
     { name: 'unknown', label: '归给', type: 'select', options: d.accounts.map(a => [a.id, a.name]) },
   ], { text: `${d.name}：${fmt(d.unknown_tokens)} token。归给账号后不能撤销。`, ok: '归给此账号', save: v => api('PUT', `/api/admin/devices/${d.id}`, { unknown: +v.unknown }) })
     .then(v => v && draw())) : text);
+}
+
+const between = x => `${date(x.from)} – ${date(x.to)}`;
+const imported = files => table(files, [
+  ['导入时间', x => date(x.at)], ['设备', x => x.device], S.me.users.length > 1 && ['用户', x => x.user, 'mute'], ['用量时间', between, 'mute'],
+  ['调用', x => fmt(x.calls), 'num'], ['token', x => fmt(x.tokens), 'num'],
+  ['', x => x.undone_at ? el('span', { class: 'mute' }, '已撤销') : link('撤销', () => confirmed('撤销导入', `「${x.device}」的 ${fmt(x.calls)} 次调用将从统计中移除。`, '撤销', () => api('DELETE', `/api/admin/imports/${x.id}`))), 'num'],
+]);
+
+// importUsage takes files of the offline program, one after another.
+function importUsage() {
+  const input = el('input', { type: 'file', accept: '.jsonl,.json,.txt', multiple: true, onchange: async () => {
+    const failed = [];
+    for (const file of input.files) {
+      try { if (!await importFile(file)) break; } catch (e) { failed.push(`${file.name}：${e.message}`); }
+    }
+    if (failed.length) show('没有导入', el('div', { class: 'err' }, failed.map(text => el('p', {}, text))));
+    await draw();
+  } });
+  input.click();
+}
+
+// importFile shows what is in a file before it counts. Whose usage it is, and which accounts it goes to,
+// can be changed. It returns whether to go on with the next one.
+async function importFile(file) {
+  const [body, headers] = window.CompressionStream ? [await new Response(file.stream().pipeThrough(new CompressionStream('gzip'))).blob(), { 'Content-Encoding': 'gzip' }] : [file, {}];
+  const send = query => api('POST', `/api/admin/imports?${new URLSearchParams(query)}`, body, headers);
+  const first = await send([['dry', 1]]), d = $('dialog');
+  return new Promise(resolve => {
+    const done = v => { d.close(); resolve(v); };
+    const row = (name, ...value) => el('div', { class: 'row' }, el('span', { class: 'mute' }, name), el('span', {}, value));
+    const field = (name, note, input) => el('label', {}, el('span', { class: 'lbl' }, name, note && el('span', { class: 'unit' }, note)), input);
+    const fill = x => {
+      const err = el('p', { class: 'err', role: 'alert' }), old = x.owner > 0 && !x.fresh.calls, again = x.calls - x.fresh.calls, go = el('button', { class: 'btn primary', disabled: !x.fresh.calls }, '导入');
+      const look = async owner => {
+        go.disabled = true;
+        try { fill(await send([['dry', 1], ['owner', owner]])); } catch (e) { err.textContent = e.message; }
+      };
+      const to = x.accounts.map(a => [a, select([[0, a.key ? '新账号' : '未知账号'], ...x.known.map(k => [k.id, k.name])], a.to)]);
+      const form = el('form', { onsubmit: async ev => {
+        ev.preventDefault();
+        go.disabled = true;
+        try {
+          const { fresh } = await send([['owner', x.owner], ...to.map(([a, box]) => ['to', `${a.key}:${box.value}`])]);
+          toast(`已导入 ${fmt(fresh.calls)} 次调用`);
+          done(true);
+        } catch (e) { err.textContent = e.message; go.disabled = false; }
+      } }, el('div', {}, row('时间', between(x)), row('导出', dotted(date(x.made_at), system(x))),
+        row('用量', old ? '没有新的用量' : x.owner ? dotted(`${fmt(x.fresh.calls)} 次调用`, `${fmt(total(x.fresh))} token`, usd(x.fresh.weighted)) : `${fmt(x.calls)} 次调用`,
+          x.owner > 0 && again > 0 && sub(`${fmt(again)} 次已经统计过`)),
+        (x.problem || x.others) && row('提示', el('span', { class: 'err' }, [...x.others ? [`这个文件已经导入给${x.others.join('、')}`] : [], ...x.problem ? x.problem.split('\n') : []].map(line => el('div', {}, line))))),
+      field('用户', null, select([...x.owner ? [] : [['', '请选择']], ...x.users.map(u => [u.id, u.name])], x.owner || '', look)),
+      x.owner > 0 && to.map(([a, box]) => field(a.email || '未知账号', `${fmt(a.calls)} 次调用`, box)),
+      err, el('div', { class: 'acts' }, button(old ? '跳过' : '取消', () => done(old)), go));
+      d.oncancel = () => resolve(false);
+      d.replaceChildren(el('h2', {}, `导入 ${x.device}`), form);
+      if (!d.open) d.showModal();
+    };
+    fill(first);
+  });
 }
 
 const UPDATE = { windows: '& "$HOME\\.agy-meter\\bin\\agy-meter.exe" update', other: '~/.agy-meter/bin/agy-meter update' };

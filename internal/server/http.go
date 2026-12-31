@@ -171,6 +171,7 @@ func (s *Server) Handler() http.Handler {
 		"PUT /api/admin/devices/{id}": s.saveDevice, "DELETE /api/admin/devices/{id}": s.deleteDevice,
 		"PUT /api/admin/accounts/{id}": s.saveAccount, "PUT /api/admin/pools/{id}": s.savePool, "GET /api/admin/odd": s.odd,
 		"GET /api/admin/settings": s.getSettings, "PUT /api/admin/settings": s.saveSettings,
+		"GET /api/admin/imports": s.listImports, "POST /api/admin/imports": s.saveImport, "DELETE /api/admin/imports/{id}": s.undoImport,
 		"GET /api/admin/prices": s.listPrices, "PUT /api/admin/prices": s.savePrice, "POST /api/admin/prices/refresh": s.refreshNow,
 	} {
 		m.HandleFunc(route, s.admin(h))
