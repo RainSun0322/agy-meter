@@ -1,1 +1,7 @@
-# 0
+# 0.3.2
+b8aa6bdfcd28e122d39ab25e7a30f3941569b963a20b4369ddacfdd2390fa1b0  agy-meter-offline-darwin-amd64
+0dec7f2ae7d853f43e12e4da48084d867b0c52a41ddb52544c8c8654f2af268a  agy-meter-offline-darwin-arm64
+cbf938f223ff3f7b457f1d0bb9ed7463ef0b897c5530b45a1be2c51d7f5a0fe3  agy-meter-offline-linux-amd64
+7622f60d8fae191f1711b17d96a747080ee0f0dfe4ebc3cd9228eb42bfbac24b  agy-meter-offline-linux-arm64
+871c6bbaffa440f2a05ac32a8979caea5c668141d556d7216f6dd41449da6091  agy-meter-offline-windows-amd64.exe
+8683615375f9d741d62137c62456b71afb59702db46843b2cf8c61acd18f23e6  agy-meter-offline-windows-arm64.exe
