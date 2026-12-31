@@ -218,5 +218,5 @@ func (s *Server) groupModels(ctx context.Context) error {
 		s.mains.Store(id, main)
 		s.log.Printf("模型 %s 归入 %s 统计", id, main)
 	}
-	return nil
+	return s.assignColours(ctx)
 }

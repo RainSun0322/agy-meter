@@ -2,7 +2,7 @@ import {
   $, API_COST, WEIGHTED, ago, apiCost, ask, button, card, closeDetails, code, copyable, date, details, detailsOpen, el, factor,
   fmt, level, link, meter, none, now, pct, seg, select, show, span, sub, swap, table, toast, total, unpriced, usd, weightedCost,
 } from './ui.js';
-import { comparison, dailyOf, paint, ranking, timeline } from './charts.js';
+import { comparison, dailyOf, paint, ranking, timeline, usual } from './charts.js';
 
 const FAMILY = { gemini: 'Gemini', '3p': 'Claude/GPT' };
 const WINDOW = { '5h': '5 小时', daily: '每日', weekly: '每周' };
@@ -796,6 +796,13 @@ function prices(st, ps) {
       f.at > 0 && el('span', { class: 'sm mute' }, `${f.source} · ${ago(f.at)}`), f.error && el('span', { class: 'sm err' }, '更新失败')));
 }
 
+// colours lets administrators choose the colour of every model in use, for all charts and for everybody.
+function colours(ps) {
+  const save = (p, colour) => run(() => settings({ model_colours: { [p.model]: colour } })), used = ps.filter(p => p.used);
+  return used.length > 0 && card('模型配色', null, el('div', { class: 'opts' }, used.map(p => el('span', { class: 'acts' }, el('label', { class: 'opt' },
+    el('input', { type: 'color', value: p.colour || usual(p.slot), onchange: ev => save(p, ev.target.value) }), p.name), p.colour && link('恢复默认', () => save(p, ''))))));
+}
+
 function editPrice(p) {
   const custom = p.rows.some(r => r.source === 'custom'), old = Object.fromEntries(PRICES.map(([, k]) => [k, p.now?.[k] ?? null]));
   const today = new Date().setHours(0, 0, 0, 0) / 1000;
@@ -837,7 +844,7 @@ async function preferences() {
   if (!S.me.user.admin) return [account];
   const [st, ps] = await Promise.all([api('GET', '/api/admin/settings'), api('GET', '/api/admin/prices')]);
   const zones = [...new Set([st.timezone, ...Intl.supportedValuesOf('timeZone')])].filter(Boolean).map(z => [z, z]);
-  return [baseline(st), multiples(st), prices(st, ps), card('设备上报', null,
+  return [baseline(st), multiples(st), prices(st, ps), colours(ps), card('设备上报', null,
     row('上报间隔', interval(st, 'report_every', '上报间隔', [0, 5, 10, 15, 30, 60])),
     row('额度查询', seg([['timed', '定时'], ['used', '有新对话时'], ['off', '关闭']], st.quota_query, v => run(() => settings({ quota_query: v })), '额度查询')),
     st.quota_query === 'timed' && row('空闲查询间隔', interval(st, 'quota_idle', '空闲查询间隔', [15, 30, 60, 120, 240, 720, 1440]))),

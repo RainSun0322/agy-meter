@@ -1,9 +1,9 @@
 :root{--page:#f6f7f8;--bg:#fff;--fg:#191b1e;--mfg:#63676e;--mut:#eef0f2;--bd:#e2e4e8;--pri:#2370cd;--prifg:#fff;--warn:#b45309;--des:#c92f30;--ok:#00770f;
-/* Colours of the models, in stacking order. No six colours stay distinguishable in every
-   subset for colour-blind readers; in this order neighbours and next neighbours do. */
---s1:#00b894;--s2:#257de0;--s3:#f2a600;--s4:#ee7fac;--s5:#6a4ce2;--s6:#008a17;--s7:#8a8a8a}
+/* Colours of the models, in stacking order. So many cannot stay distinguishable in every subset
+   for colour-blind readers; in this order neighbours and next neighbours do. The last is grey. */
+--s1:#00b894;--s2:#257de0;--s3:#f2a600;--s4:#ee7fac;--s5:#6a4ce2;--s6:#008a17;--s7:#882f07;--s8:#215aa2;--s9:#9d921a;--s10:#19aada;--s11:#921c89;--s12:#ec7348;--s13:#8a8a8a}
 @media (prefers-color-scheme:dark){:root{--page:#0f1011;--bg:#18191b;--fg:#ececee;--mfg:#9b9ea4;--mut:#26282b;--bd:#2c2e32;--pri:#519ced;--prifg:#0b0b0b;--warn:#fbb315;--des:#f07071;--ok:#53c556;
---s1:#00a888;--s2:#338ced;--s3:#d28e05;--s4:#e24d8b;--s5:#9887ef;--s6:#0aac23;--s7:#8a8a8a}}
+--s1:#00a888;--s2:#338ced;--s3:#d28e05;--s4:#e24d8b;--s5:#9887ef;--s6:#0aac23;--s7:#a14f09;--s8:#2b64c3;--s9:#889d37;--s10:#32abce;--s11:#b82cac;--s12:#ec5a1e;--s13:#8a8a8a}}
 
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%}
@@ -68,6 +68,7 @@ main{display:grid;grid-template-columns:minmax(0,1fr);gap:16px;max-width:1152px;
 .seg .more{padding:0;color:inherit}
 select,input:not([type=checkbox],[type=radio]){max-width:100%;border:1px solid var(--bd);border-radius:8px;background:var(--bg);padding:6px 10px}
 input[type=number]{width:110px}
+input[type=color]{width:34px;height:24px;border-radius:6px;padding:2px;cursor:pointer}
 input[type=checkbox],input[type=radio]{flex:none;width:15px;height:15px;margin:0;accent-color:var(--pri)}
 .bar,.acts,.opts{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}
 .acts{gap:8px}

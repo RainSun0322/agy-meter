@@ -1,23 +1,26 @@
 import { API_COST, WEIGHTED, apiCost, el, factor, fmt, none, pct, svg, table, unpriced, usd, weightedCost } from './ui.js';
 
-// Whatever the bars are divided by keeps its colour, no matter what is filtered. The common
-// models have a fixed one. Everything else takes a free colour and keeps it in this browser
-// until it clashes; beyond six they share grey.
-const GREY = 7, FIXED = {
-  'gemini-4-helium': 1, 'gemini-helium': 1, 'gemini-4-neon': 2, 'gemini-4-carbon': 3,
-  'claude-opus-5-5': 4, 'gemini-4-hydrogen': 5, 'claude-sonnet-5-5': 6,
-};
-export function slots(u) {
-  const id = key => u.stack === 'model' ? key : `${u.stack}:${key}`, all = u.series.map(s => id(s.key));
+// Whatever the bars are divided by keeps its colour, no matter what is filtered. The server tells
+// those of the models. Everything else takes a free colour and keeps it in this browser until it
+// clashes; beyond twelve they share grey.
+const GREY = 13, ORDER = [1, 2, 3, 4, 5, 6, 12, 10, 11, 7, 9, 8];
+function slots(u) {
+  if (u.stack === 'model') return s => s.slot || GREY;
+  const id = s => `${u.stack}:${s.key}`, all = u.series.map(id), used = new Set();
   let kept = {};
   try { kept = JSON.parse(localStorage.getItem('colours') || '{}'); } catch { /* private mode */ }
-  const used = new Set(all.map(k => FIXED[k]));
   const claim = (k, c) => c && !used.has(c) && used.add(c) && (kept[k] = c);
-  const open = all.filter(k => !FIXED[k]).filter(k => !claim(k, kept[k]));
-  for (const k of open) claim(k, [1, 2, 3, 4, 5, 6].find(i => !used.has(i))) || delete kept[k];
+  for (const k of all.filter(k => !claim(k, kept[k]))) claim(k, ORDER.find(i => !used.has(i))) || delete kept[k];
   try { localStorage.setItem('colours', JSON.stringify(kept)); } catch { /* private mode */ }
-  return key => FIXED[id(key)] || kept[id(key)] || GREY;
+  return s => kept[id(s)] || GREY;
 }
+
+// colourOf is what to paint with. One that somebody has chosen is made lighter or darker where it would
+// hardly show on the page.
+const colourOf = ({ slot, colour: c }) => c ? `light-dark(oklch(from ${c} min(l,.8) c h),oklch(from ${c} max(l,.5) c h))` : `var(--s${slot})`;
+
+// usual is the colour that a model has unless another one was chosen.
+export const usual = slot => getComputedStyle(document.documentElement).getPropertyValue(`--s${slot || GREY}`).trim();
 
 // What bars stand for: their weighted cost, tokens or calls. Each says so in "kind".
 const KINDS = ['cost', 'tokens', 'calls'];
@@ -54,10 +57,10 @@ function together(parts) {
 
 // divided splits bars up in the order of the colours.
 function divided(u, bars, kind) {
-  const slot = slots(u), series = u.series.filter(s => bars.some(b => b[kind][s.key] > 0)).map(s => ({ ...s, slot: slot(s.key) }));
+  const slot = slots(u), series = u.series.filter(s => bars.some(b => b[kind][s.key] > 0)).map(s => ({ ...s, slot: slot(s) }));
   series.sort((a, b) => a.slot - b.slot || a.name.localeCompare(b.name));
   return bars.map(b => ({ ...b, kind, total: add(b.tokens), weighted: add(b.cost), called: add(b.calls), sum: add(b[kind]),
-    parts: series.map(s => ({ ...s, colour: `var(--s${s.slot})`, v: b[kind][s.key] || 0 })) }));
+    parts: series.map(s => ({ ...s, colour: colourOf(s), v: b[kind][s.key] || 0 })) }));
 }
 
 const key = colour => el('i', { class: 'key', style: `background:${colour}` });

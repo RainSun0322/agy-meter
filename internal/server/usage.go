@@ -248,6 +248,8 @@ type layer struct {
 	Key    string   `json:"key"`
 	Name   string   `json:"name"`
 	Factor *float64 `json:"factor,omitempty"` // of a model
+	Slot   int      `json:"slot,omitempty"`   // its colour
+	Colour string   `json:"colour,omitempty"` // the one that was chosen instead
 }
 
 func (x *column) add(part string, c cell) {
@@ -310,7 +312,7 @@ func (x *tally) answer() map[string]any {
 	rows, layers := slices.AppendSeq([]*usageRow{}, maps.Values(x.rows)), []layer{}
 	slices.SortFunc(rows, bySize)
 	for _, l := range slices.SortedFunc(maps.Values(x.series), bySize) {
-		layers = append(layers, layer{l.Key, l.Name, l.Factor})
+		layers = append(layers, layer{l.Key, l.Name, l.Factor, x.divide.colours.slots[l.Key], x.divide.colours.chosen[l.Key]})
 	}
 	return map[string]any{"by": x.split.by, "stack": x.divide.by, "total": x.total, "rows": rows, "series": layers, "unpriced": inside(x.unpriced)}
 }
@@ -688,9 +690,10 @@ func (g *sight) userKey(device int64) string {
 
 // axis tells the rows of a dimension apart.
 type axis struct {
-	by    string
-	key   func(cell) string
-	names map[string]string // of the rows, once key has returned them
+	by      string
+	key     func(cell) string
+	names   map[string]string // of the rows, once key has returned them
+	colours colours           // of models
 }
 
 func (a *axis) name(key string) string {
@@ -704,7 +707,11 @@ func (a *axis) name(key string) string {
 func (s *Server) axis(ctx context.Context, g *sight, by string, want rights) (*axis, error) {
 	if by == "model" {
 		names, err := s.modelNames(ctx)
-		return &axis{by, func(c cell) string { return c.model }, names}, err
+		if err != nil {
+			return nil, err
+		}
+		colours, err := s.colours(ctx)
+		return &axis{by, func(c cell) string { return c.model }, names, colours}, err
 	}
 	names := map[string]string{}
 	for _, d := range g.devices {
@@ -756,7 +763,7 @@ func (s *Server) axis(ctx context.Context, g *sight, by string, want rights) (*a
 			return g.userKey(device)
 		}
 		return id(account, device, app)
-	}, names}, nil
+	}, names, colours{}}, nil
 }
 
 func (s *Server) modelNames(ctx context.Context) (map[string]string, error) {

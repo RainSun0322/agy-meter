@@ -675,7 +675,8 @@ func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request, v *Viewer)
 		Units    map[string]map[string]*float64 `json:"plan_units"` // merged; null brings the usual one back
 		Timezone *string                        `json:"timezone"`
 		Feed     *string                        `json:"price_feed"`
-		Factor   map[string]float64             `json:"quota_factor"` // merged; 1 removes an entry
+		Factor   map[string]float64             `json:"quota_factor"`  // merged; 1 removes an entry
+		Colours  map[string]string              `json:"model_colours"` // merged; empty for the usual one
 		pace
 	}{pace: old}
 	if err := decode(r, &in); err != nil {
@@ -695,6 +696,23 @@ func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request, v *Viewer)
 			}
 		}
 		if err := putSetting(ctx, s.db, "quota_factor", all); err != nil {
+			return err
+		}
+	}
+	if len(in.Colours) > 0 {
+		all, err := s.colours(ctx)
+		if err != nil {
+			return err
+		}
+		for m, x := range in.Colours {
+			if x = strings.ToLower(x); x != "" && !hexColour.MatchString(x) || m == "" || len(m) > 80 {
+				return bad("颜色需要是 #2370cd 这样的格式")
+			}
+			if all.chosen[m] = x; x == "" {
+				delete(all.chosen, m)
+			}
+		}
+		if err := putSetting(ctx, s.db, "model_colours", all.chosen); err != nil {
 			return err
 		}
 	}
@@ -771,10 +789,12 @@ type priceView struct {
 	Name   string    `json:"name"`
 	Family string    `json:"family"`
 	Used   bool      `json:"used"`
-	Factor float64   `json:"factor"`        // how many times the price a call takes from the quota
-	Now    *price    `json:"now"`           // nil when unknown
-	Rows   []price   `json:"rows"`          // everything on record, including future changes
-	IDs    []*idView `json:"ids,omitempty"` // under which it was recorded, if not just its own
+	Factor float64   `json:"factor"`           // how many times the price a call takes from the quota
+	Now    *price    `json:"now"`              // nil when unknown
+	Rows   []price   `json:"rows"`             // everything on record, including future changes
+	Slot   int       `json:"slot,omitempty"`   // its colour in charts, once it was used
+	Colour string    `json:"colour,omitempty"` // the one that was chosen instead
+	IDs    []*idView `json:"ids,omitempty"`    // under which it was recorded, if not just its own
 }
 
 // idView sums up everything that was recorded under one id.
@@ -822,6 +842,10 @@ func (s *Server) listPrices(w http.ResponseWriter, r *http.Request, v *Viewer) e
 	if err != nil {
 		return err
 	}
+	colours, err := s.colours(r.Context())
+	if err != nil {
+		return err
+	}
 	now := s.now().Unix()
 	s.prices.RLock()
 	all := map[string][]price{}
@@ -832,7 +856,7 @@ func (s *Server) listPrices(w http.ResponseWriter, r *http.Request, v *Viewer) e
 	out := []*priceView{}
 	covered := map[string]bool{}
 	add := func(model, name string, used bool) {
-		p := &priceView{Model: model, Name: name, Family: family(model), Used: used, Factor: factor.of(model), Rows: []price{}}
+		p := &priceView{Model: model, Name: name, Family: family(model), Used: used, Factor: factor.of(model), Rows: []price{}, Slot: colours.slots[model], Colour: colours.chosen[model]}
 		for _, a := range aliases(model) {
 			if !covered[a] {
 				p.Rows = append(p.Rows, all[a]...)
