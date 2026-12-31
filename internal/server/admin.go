@@ -236,7 +236,8 @@ func (s *Server) deployCode(w http.ResponseWriter, r *http.Request, v *Viewer) e
 	base := s.base(r)
 	return reply(w, map[string]any{"code": code.String(), "expires_at": expires.Unix(), "user": u.Name,
 		"unix":    "curl -fsSL " + base + "/install.sh | sh -s -- --token " + code.String(),
-		"windows": "$env:AGY_METER_TOKEN='" + code.String() + "'; irm " + base + "/install.ps1 | iex"})
+		"windows": "$env:AGY_METER_TOKEN='" + code.String() + "'; irm " + base + "/install.ps1 | iex",
+		"offline": base + "/dl/agy-meter-offline-"})
 }
 
 func (s *Server) revokeCode(w http.ResponseWriter, r *http.Request, v *Viewer) error {

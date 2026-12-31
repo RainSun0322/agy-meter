@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 编译全部客户端，并把它们内嵌进一个 linux/amd64 服务端。结果在 dist/。
+# 编译全部客户端和离线版，并把它们内嵌进一个 linux/amd64 服务端。结果在 dist/。
 # 用法：./build.sh            VERSION=1.2.3 ./build.sh
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -30,9 +30,9 @@ export CGO_ENABLED=0
 out=internal/server/clients
 mkdir -p dist "$out"
 
-# 不写入 git 信息：同样的源码总是得到同样的文件，客户端据此判断有没有更新。
+# 不写入 git 信息：同样的源码总是得到同样的文件，据此判断有没有变化。
 build() { # 系统 架构 文件名 程序 版本 [附加链接参数]
-  GOOS=$1 GOARCH=$2 go build -trimpath -buildvcs=false -ldflags "-s -w -X agy-meter/internal/api.Version=$5 ${6:-}" -o "dist/$3" "./cmd/$4"
+  GOOS=$1 GOARCH=$2 go build ${TAGS:+-tags "$TAGS"} -trimpath -buildvcs=false -ldflags "-s -w -X agy-meter/internal/api.Version=$5 ${6:-}" -o "dist/$3" "./cmd/$4"
 }
 clients() { # 版本
   echo "客户端 $1"
@@ -47,24 +47,45 @@ clients() { # 版本
     done
   done
 }
+# 离线版用 offline 标签编译，标签里的代码不会进入客户端，改动它不影响客户端的文件。
+offline() { # 版本
+  echo "离线版 $1"
+  for os in linux darwin windows; do
+    for arch in amd64 arm64; do
+      name=agy-meter-offline-$os-$arch
+      if [ $os = windows ]; then name=$name.exe; fi
+      TAGS=offline build $os $arch "$name" agy-meter-offline "$1"
+    done
+  done
+}
 sums() { (cd dist && sha256 $1 | LC_ALL=C sort -k2); } # 符合通配符的文件
 
-# clients.sum 记录最近一次有变化的客户端。编译结果和它相同，就沿用那个版本号，设备不会被提示更新，
-# 发布时也只放服务端；不同就使用新的版本号。
-rm -f dist/clients.sum
-CLIENT=$(sed -n '1s/^# //p' clients.sum)
-clients "$CLIENT"
-if [ "$(sums 'agy-meter-*-*')" != "$(sed 1d clients.sum)" ]; then
-  CLIENT=$VERSION
-  clients "$CLIENT"
-  (echo "# $CLIENT" && sums 'agy-meter-*-*') > dist/clients.sum
-  echo "客户端和 clients.sum 记录的不同。发布时请用 dist/clients.sum 替换它。"
-fi
+# clients.sum 和 offline.sum 记录最近一次有变化的客户端和离线版。编译结果和记录相同，就沿用那个版本号，
+# 设备不会被提示更新，发布时也不再放它们；不同就使用新的版本号。
+settle() { # 记录 通配符 编译的函数，得到的版本号放在 KEPT
+  rm -f "dist/$1"
+  KEPT=$(sed -n '1s/^# //p' "$1")
+  $3 "$KEPT"
+  if [ "$(sums "$2")" != "$(sed 1d "$1")" ]; then
+    KEPT=$VERSION
+    $3 "$KEPT"
+    (echo "# $KEPT" && sums "$2") > "dist/$1"
+    echo "和 $1 记录的不同。发布时请用 dist/$1 替换它。"
+  fi
+}
+settle clients.sum 'agy-meter-[!o]*-*' clients
+CLIENT=$KEPT
+settle offline.sum 'agy-meter-offline-*' offline
+OFFLINE=$KEPT
 rm -f "$out"/*.gz
 for f in dist/agy-meter-*-*; do gzip -9nc "$f" > "$out/$(basename "$f").gz"; done
 
 echo "服务端 $VERSION"
 build linux amd64 agy-meter-server agy-meter-server "$VERSION" "-X agy-meter/internal/server.clientVersion=$CLIENT"
 # 发布的就是 SHA256SUMS 里列出的文件。
-if [ "$CLIENT" = "$VERSION" ]; then sums 'agy-meter-*'; else sums agy-meter-server; fi > dist/SHA256SUMS
+{
+  if [ "$CLIENT" = "$VERSION" ]; then sums 'agy-meter-[!o]*-*'; fi
+  if [ "$OFFLINE" = "$VERSION" ]; then sums 'agy-meter-offline-*'; fi
+  sums agy-meter-server
+} > dist/SHA256SUMS
 ls -lh dist | awk 'NR>1{print "  " $5 "\t" $9}'

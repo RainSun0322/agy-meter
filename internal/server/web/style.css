@@ -99,6 +99,7 @@ input[type=checkbox],input[type=radio]{flex:none;width:15px;height:15px;margin:0
 .row>:last-child{min-width:0;overflow-wrap:anywhere}
 .cards .row>:first-child{width:64px}
 .row+.acts{margin-top:12px}
+.files{margin:12px 0}
 .foot{margin-top:14px}
 details summary{margin:10px 0;color:var(--mfg);cursor:pointer}
 

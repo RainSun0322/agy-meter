@@ -260,11 +260,13 @@ func older(version, than string) bool {
 type clientBuilds struct {
 	files map[string]api.File
 	data  map[string][]byte // gzipped, by file name
+	size  map[string]int64  // unpacked
 }
 
-// builds reads the embedded programs once. Targets are named like linux-amd64.
+// builds reads the embedded programs once. Targets are named like linux-amd64. The offline programs are
+// only there to be downloaded; nothing installs or updates them.
 var builds = sync.OnceValue(func() (b clientBuilds) {
-	b.files, b.data = map[string]api.File{}, map[string][]byte{}
+	b.files, b.data, b.size = map[string]api.File{}, map[string][]byte{}, map[string]int64{}
 	es, _ := clientFS.ReadDir("clients")
 	for _, e := range es {
 		name, ok := strings.CutSuffix(e.Name(), ".gz")
@@ -281,8 +283,10 @@ var builds = sync.OnceValue(func() (b clientBuilds) {
 		if err != nil {
 			continue
 		}
-		b.data[name] = z
-		b.files[strings.TrimSuffix(strings.TrimPrefix(name, "agy-meter-"), ".exe")] = api.File{SHA256: hex.EncodeToString(h.Sum(nil)), Size: n}
+		b.data[name], b.size[name] = z, n
+		if target := strings.TrimSuffix(strings.TrimPrefix(name, "agy-meter-"), ".exe"); !strings.HasPrefix(target, "offline-") {
+			b.files[target] = api.File{SHA256: hex.EncodeToString(h.Sum(nil)), Size: n}
+		}
 	}
 	return
 })
@@ -300,9 +304,8 @@ func (s *Server) clientFile(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	f := builds().files[strings.TrimSuffix(strings.TrimPrefix(name, "agy-meter-"), ".exe")]
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Length", strconv.FormatInt(f.Size, 10))
+	w.Header().Set("Content-Length", strconv.FormatInt(builds().size[name], 10))
 	io.Copy(w, g)
 	return nil
 }

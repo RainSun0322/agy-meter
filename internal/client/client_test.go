@@ -25,6 +25,7 @@ import (
 	"agy-meter/internal/agydb"
 	"agy-meter/internal/agydb/agydbtest"
 	"agy-meter/internal/api"
+	"agy-meter/internal/offline"
 )
 
 func TestMaskEmail(t *testing.T) {
@@ -40,6 +41,14 @@ func TestMaskEmail(t *testing.T) {
 	a, b := &Config{Salt: []byte("one")}, &Config{Salt: []byte("two")}
 	if a.AccountKey("X@gmail.com ") != a.AccountKey("x@gmail.com") || a.AccountKey("x@gmail.com") == b.AccountKey("x@gmail.com") {
 		t.Error("account key must ignore case and depend on the salt")
+	}
+}
+
+// What comes in a file must not count again when the device reports it one day.
+func TestOfflineIDs(t *testing.T) {
+	c := &Config{Salt: []byte("salt")}
+	if got := hex.EncodeToString(offline.CallID(c.Salt, "response")); got != c.callID("response") {
+		t.Errorf("%s, but reports have %s", got, c.callID("response"))
 	}
 }
 

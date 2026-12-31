@@ -558,12 +558,19 @@ function unknown(d) {
 const UPDATE = { windows: '& "$HOME\\.agy-meter\\bin\\agy-meter.exe" update', other: '~/.agy-meter/bin/agy-meter update' };
 const update = d => show(`更新 ${d.name}`, el('div', {}, copyable(UPDATE[d.os] || UPDATE.other)));
 
+// The offline program is no command, but a file for each system.
+const OFFLINE = { Windows: [['x64', 'windows-amd64.exe'], ['ARM64', 'windows-arm64.exe']], macOS: [['Apple 芯片', 'darwin-arm64'], ['Intel', 'darwin-amd64']], Linux: [['x64', 'linux-amd64'], ['ARM64', 'linux-arm64']] };
+
 function commands() {
   const c = S.code, box = el('div');
   const fill = () => {
+    const tabs = seg([['unix', 'Linux / macOS'], ['windows', 'Windows'], ['offline', '离线版']], S.os, os => { S.os = os; fill(); }, '系统');
+    if (S.os === 'offline') {
+      return box.replaceChildren(tabs, el('div', { class: 'files' }, Object.entries(OFFLINE).map(([name, files]) =>
+        el('div', { class: 'row' }, el('span', { class: 'mute' }, name), el('span', { class: 'opts' }, files.map(([arch, file]) => el('a', { href: c.offline + file }, arch)))))));
+    }
     const [text, copy] = copyable(c[S.os]);
-    box.replaceChildren(seg([['unix', 'Linux / macOS'], ['windows', 'Windows']], S.os, os => { S.os = os; fill(); }, '系统'),
-      text, el('div', { class: 'opts' }, copy, el('span', { class: 'sm mute' }, `${date(c.expires_at)} 前有效`)));
+    box.replaceChildren(tabs, text, el('div', { class: 'opts' }, copy, el('span', { class: 'sm mute' }, `${date(c.expires_at)} 前有效`)));
   };
   fill();
   return box;

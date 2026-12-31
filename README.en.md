@@ -47,6 +47,21 @@ Devices of other people can report to your server too. Create a sub-user on the 
 
 "数据范围" (data range) of a sub-user is a table. Each row is one part of the data: their own devices (自己的设备), their family group (所在家庭组), the group they belong to (所属分组), every other group, and everything (全部). For each row you decide separately whether to show usage (用量), quota (额度), accounts (账号) and devices (设备). A new sub-user sees everything about their own devices and nothing else. The family group means other users who share a quota with them, and covers only the accounts that share it; whatever those users do on other accounts stays out. Where accounts and devices are not shown, usage is summed up by user name. You could, for instance, let a family member see every detail of their own devices, the total usage and quota of the others in the family, and the detailed usage of some group without its quota. "预览" (preview) shows you the panel exactly as that person sees it. When you change these rights, a page that they have open soon follows.
 
+## Devices that cannot report by themselves
+
+Some companies do not allow software that uploads data on its own. For such computers there is an offline version. It is a separate program that does just one thing each time you run it: it writes the usage of some period into a file. It uploads nothing, needs no installation and does not stay in the background. Click "添加设备" (add device) on the devices page and choose "离线版" (offline version) to download it for each system, then pass on the program or the link. On Windows, a double click starts it. On Linux and macOS, make it executable first:
+
+```bash
+chmod +x agy-meter-offline-linux-amd64
+./agy-meter-offline-linux-amd64
+```
+
+macOS may block programs that were downloaded with a browser. Downloading with `curl -O <link>` avoids that.
+
+Run it as the system user who normally runs agy. It first shows when the previous 7d quota cycle began and ended, and how much each account used in it. Press Enter to confirm, and the file is written to the current directory, or type two dates to choose another period. Gemini and Claude/GPT have cycles of their own, so they are listed separately and can cover more than 7 days together. In scripts, set the period with `--from`, `--to` or `--days` and skip the question with `--yes`; `--help` lists all options.
+
+The cycle and the account come from the agy on that computer. If there is none, or if it is too old, the program falls back to the last 7 days and asks for the account. Just enter the email address; only its masked form ends up in the file.
+
 ## First steps
 
 Once devices are reporting, a few things need your confirmation.
@@ -123,6 +138,8 @@ There is one caveat about these automatic queries. The [current official FAQ](ht
 
 The client reads agy's conversation database and calls two official commands, `agy login --status` and `agy usage`. All it sends to the server is the time, model, token counts and app of each call, the remaining quota of the account, the masked email address, and the name and system of the device. To see for yourself, run `agy-meter scan --json` on a device. It prints exactly what would be reported, without sending it.
 
+The offline version reads the same things, but there is no code in it that could upload them. Its files have one thing that reports do not: the id that agy gives to each call. These ids are random and tell nothing about the conversation. The server uses them to recognise calls that it already has.
+
 ## Managing the client on a device
 
 The client is installed in `~/.agy-meter/bin/` and normally needs no attention. When it does, these commands help:
@@ -152,13 +169,15 @@ agy-meter-server -data <directory> reset-password <username>
 
 ```bash
 ./build.sh                     # builds the server and all clients into dist/; downloads Go into the project if needed
-. ./env.sh && go test ./...    # unit tests
+. ./env.sh && go test -tags offline ./...    # unit tests, including the offline version
 go test -tags e2e -v ./e2e     # end-to-end tests; needs agy, takes about 4 minutes
 ```
 
 agy's conversation database is undocumented and may change with any update, so it is a good idea to run the end-to-end tests again after agy has been updated. They connect the real agy to a simulated local endpoint and compare the numbers on the server. No sign-in is needed, and no quota is used. The design, the evidence behind it and the test records are in [PLAN.md](PLAN.md), in Chinese.
 
 ## Known limits
+
+The offline version only knows who is signed in when it runs. If you are about to switch accounts, export the usage first. Otherwise everything from before counts for the new account as well.
 
 The figures are slightly too low, because agy makes one extra model call per conversation to give it a title and leaves no record of it. Early versions of Antigravity (the IDE before 2.0 and the command line version before 1.0.4) stored conversations in `.pb` files. Their format was never published, so the history from that time cannot be read. Deleted conversations cannot be recovered either.
 
