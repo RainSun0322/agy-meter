@@ -108,7 +108,7 @@ func (s *Server) enroll(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 		if have >= limit {
-			return &fail{http.StatusForbidden, fmt.Sprintf("已达到设备数上限（%d 台），请先在面板中停用旧设备", limit)}
+			return &fail{http.StatusForbidden, fmt.Sprintf("已达到设备数上限（%d 台），请先卸载旧设备上的客户端，或由管理员停用旧设备", limit)}
 		}
 		// Names stay unique per owner, so that two servers called "ubuntu" can be told apart.
 		// A device that was uninstalled or switched off goes on under its old name and history.

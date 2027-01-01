@@ -45,7 +45,7 @@ func TestMove(t *testing.T) {
 	install := func(c *http.Client, base string) string {
 		t.Helper()
 		var code struct{ Unix string }
-		post(t, c, "POST", base+"/api/admin/deploy", "", &code)
+		post(t, c, "POST", base+"/api/deploy", "", &code)
 		if !strings.Contains(code.Unix, base+"/install.sh") {
 			t.Fatal(code.Unix)
 		}

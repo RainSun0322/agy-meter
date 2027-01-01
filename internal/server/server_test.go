@@ -111,7 +111,7 @@ type dev struct {
 
 func (w *world) device(owner int64, name string) *dev {
 	w.t.Helper()
-	path := "/api/admin/deploy"
+	path := "/api/deploy"
 	if owner != 0 {
 		path = fmt.Sprintf("/api/admin/users/%d/deploy", owner)
 	}
@@ -948,8 +948,8 @@ func TestOnlyAdministratorsChangeThings(t *testing.T) {
 	w := newWorld(t)
 	bob, bobID := w.sub("bob", "")
 	_, amyID := w.sub("amy", "")
-	// The only exception are one's own webhooks.
-	for _, p := range [][2]string{{"GET", "users"}, {"POST", "users"}, {"PUT", "users/1"}, {"DELETE", "users/1"}, {"POST", "users/1/link"}, {"POST", "users/1/deploy"}, {"POST", "deploy"},
+	// The only exceptions are one's own webhooks and devices.
+	for _, p := range [][2]string{{"GET", "users"}, {"POST", "users"}, {"PUT", "users/1"}, {"DELETE", "users/1"}, {"POST", "users/1/link"}, {"POST", "users/1/deploy"}, {"DELETE", "users/1/deploy"},
 		{"POST", "groups"}, {"PUT", "groups/1"}, {"DELETE", "groups/1"}, {"PUT", "devices/1"}, {"DELETE", "devices/1"}, {"PUT", "accounts/1"}, {"PUT", "pools/1"},
 		{"GET", "settings"}, {"PUT", "settings"}, {"GET", "prices"}, {"PUT", "prices"}, {"POST", "prices/refresh"}} {
 		if code, _ := bob.do(p[0], "/api/admin/"+p[1], "{}"); code != 403 {
@@ -1052,6 +1052,82 @@ func TestDeployCodesAndRevocation(t *testing.T) {
 	}
 	if code, _ := w.admn.do("DELETE", "/api/admin/users/1", ""); code != 404 {
 		t.Error("the administrator deleted themselves:", code)
+	}
+}
+
+// Who may deploy can get the command without an administrator, for devices of their own and no others.
+func TestSubUsersAddTheirOwnDevices(t *testing.T) {
+	w := newWorld(t)
+	bob, bobID := w.sub("bob", `,"device_limit":2,`+see("own=uqad"))
+	amy, amyID := w.sub("amy", `,"can_deploy":false`)
+	type answer struct {
+		Code, User     string
+		Devices, Limit *int
+	}
+	may := func(b *browser, query string) bool {
+		var me struct{ Deploy bool }
+		b.ok("GET", "/api/me"+query, "", &me)
+		return me.Deploy
+	}
+	if !may(w.admn, "") || !may(bob, "") || may(amy, "") || !may(w.admn, fmt.Sprint("?as=", bobID)) || may(w.admn, fmt.Sprint("?as=", amyID)) {
+		t.Error("the panel is told something else than what the administrator has chosen")
+	}
+
+	var c answer
+	for i, name := range []string{"laptop", "desktop"} {
+		bob.ok("POST", "/api/deploy", "", &c)
+		if c.User != "bob" || c.Devices == nil || c.Limit == nil || *c.Devices != i || *c.Limit != 2 {
+			t.Errorf("before %s: %+v", name, c)
+		}
+		d, code, text := w.enroll(c.Code, name)
+		if code != 200 {
+			t.Fatal(code, text)
+		}
+		d.send(api.Report{Usage: []api.Call{w.call(i, "", "m", 5, 0)}})
+	}
+	var ds []deviceView
+	if bob.ok("GET", "/api/devices", "", &ds); len(ds) != 2 || ds[0].Name != "laptop" || ds[1].Name != "desktop" {
+		t.Errorf("%+v", ds)
+	}
+	w.admn.ok("GET", "/api/devices", "", &ds)
+	for _, d := range ds {
+		if d.Owner != "bob" {
+			t.Errorf("%s belongs to %s", d.Name, d.Owner)
+		}
+	}
+	old := c.Code
+	if bob.ok("POST", "/api/deploy", "", &c); *c.Devices != 2 {
+		t.Errorf("%+v", c)
+	}
+	if _, code, text := w.enroll(c.Code, "third"); code != 403 || !strings.Contains(text, "上限（2 台）") {
+		t.Error("device limit:", code, text)
+	}
+	if _, code, _ := w.enroll(old, "third"); code != 400 {
+		t.Error("the command before still works:", code)
+	}
+
+	// An administrator has no limit to be told about. Looking at the panel as somebody else changes nothing.
+	var own answer
+	if w.admn.ok("POST", "/api/deploy", "", &own); own.User != "boss" || own.Limit != nil {
+		t.Errorf("%+v", own)
+	}
+	if code, _ := w.admn.do("POST", fmt.Sprint("/api/deploy?as=", bobID), ""); code != 403 {
+		t.Error("a preview created a command:", code)
+	}
+	if code, _ := w.browser().do("POST", "/api/deploy", ""); code != 401 {
+		t.Error("signed out:", code)
+	}
+
+	// Without the permission there is neither a new command, nor does one from before work.
+	if code, _ := amy.do("POST", "/api/deploy", ""); code != 403 {
+		t.Error("amy may not deploy:", code)
+	}
+	w.admn.ok("PUT", fmt.Sprintf("/api/admin/users/%d", bobID), `{"can_deploy":false,"device_limit":5}`, nil)
+	if code, _ := bob.do("POST", "/api/deploy", ""); code != 403 || may(bob, "") {
+		t.Error("bob may not deploy any more:", code)
+	}
+	if _, code, _ := w.enroll(c.Code, "third"); code != 403 {
+		t.Error("the command outlived the permission:", code)
 	}
 }
 

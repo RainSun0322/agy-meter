@@ -127,8 +127,8 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request, v *Viewer) error {
 	}
 	slices.SortFunc(users, func(a, b choice) int { return cmp.Compare(a.ID, b.ID) })
 	out := map[string]any{"version": api.Version, "user": map[string]any{"id": v.ID, "username": v.Name, "admin": v.Admin}, "users": users, "dims": v.dims(),
-		"cycles": v.may(rights{Usage: true, Quota: true}),
-		"can":    rights{v.may(rights{Usage: true}), v.may(rights{Quota: true}), v.may(rights{Accounts: true}), v.may(rights{Devices: true})}}
+		"cycles": v.may(rights{Usage: true, Quota: true}), "deploy": v.Deploy,
+		"can": rights{v.may(rights{Usage: true}), v.may(rights{Quota: true}), v.may(rights{Accounts: true}), v.may(rights{Devices: true})}}
 	if v.Admin {
 		if out["groups"], err = s.groups(r.Context()); err != nil {
 			return err
@@ -158,6 +158,7 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("GET /api/alerts", s.view(s.alerts))
 	m.HandleFunc("GET /api/devices", s.view(s.devices))
 	m.HandleFunc("GET /api/accounts", s.view(s.accountList))
+	m.HandleFunc("POST /api/deploy", s.view(s.deployCode))
 	m.HandleFunc("GET /api/webhooks", s.view(s.listWebhooks))
 	m.HandleFunc("POST /api/webhooks", s.view(s.saveWebhook))
 	m.HandleFunc("PUT /api/webhooks/{id}", s.view(s.saveWebhook))
@@ -166,7 +167,6 @@ func (s *Server) Handler() http.Handler {
 	for route, h := range map[string]viewHandler{
 		"GET /api/admin/users": s.listUsers, "POST /api/admin/users": s.saveUser, "PUT /api/admin/users/{id}": s.saveUser, "DELETE /api/admin/users/{id}": s.deleteUser,
 		"POST /api/admin/users/{id}/link": s.userLink, "POST /api/admin/users/{id}/deploy": s.deployCode, "DELETE /api/admin/users/{id}/deploy": s.revokeCode,
-		"POST /api/admin/deploy": s.deployCode,
 		"POST /api/admin/groups": s.saveGroup, "PUT /api/admin/groups/{id}": s.saveGroup, "DELETE /api/admin/groups/{id}": s.deleteGroup,
 		"PUT /api/admin/devices/{id}": s.saveDevice, "DELETE /api/admin/devices/{id}": s.deleteDevice,
 		"PUT /api/admin/accounts/{id}": s.saveAccount, "PUT /api/admin/pools/{id}": s.savePool, "GET /api/admin/odd": s.odd,

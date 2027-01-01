@@ -113,7 +113,7 @@ esac
 		return string(out)
 	}
 	var code struct{ Unix string }
-	post(t, admin, "POST", base+"/api/admin/deploy", "", &code)
+	post(t, admin, "POST", base+"/api/deploy", "", &code)
 	sh(code.Unix)
 	t.Cleanup(func() { sh("[ ! -e ~/.agy-meter/bin/agy-meter ] || ~/.agy-meter/bin/agy-meter uninstall") })
 

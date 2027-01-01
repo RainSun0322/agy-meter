@@ -200,7 +200,8 @@ func (s *Server) userLink(w http.ResponseWriter, r *http.Request, v *Viewer) err
 	return reply(w, map[string]string{"url": s.base(r) + "/#link=" + token})
 }
 
-// deployCode replaces the deploy code of a user and returns ready-made commands.
+// deployCode replaces the deploy code of a user and returns ready-made commands. Everybody who may
+// deploy can have one for devices of their own, administrators also for those of a sub-user.
 func (s *Server) deployCode(w http.ResponseWriter, r *http.Request, v *Viewer) error {
 	id := pathID(r)
 	if r.PathValue("id") == "" {
@@ -211,7 +212,7 @@ func (s *Server) deployCode(w http.ResponseWriter, r *http.Request, v *Viewer) e
 		return err
 	}
 	if !u.Deploy {
-		return bad("该子用户没有部署权限")
+		return &fail{http.StatusForbidden, "没有部署权限"}
 	}
 	b := make([]byte, 16)
 	rand.Read(b)
@@ -234,10 +235,18 @@ func (s *Server) deployCode(w http.ResponseWriter, r *http.Request, v *Viewer) e
 		return err
 	}
 	base := s.base(r)
-	return reply(w, map[string]any{"code": code.String(), "expires_at": expires.Unix(), "user": u.Name,
+	out := map[string]any{"code": code.String(), "expires_at": expires.Unix(), "user": u.Name,
 		"unix":    "curl -fsSL " + base + "/install.sh | sh -s -- --token " + code.String(),
 		"windows": "$env:AGY_METER_TOKEN='" + code.String() + "'; irm " + base + "/install.ps1 | iex",
-		"offline": base + "/dl/agy-meter-offline-"})
+		"offline": base + "/dl/agy-meter-offline-"}
+	if !v.Admin {
+		var used int
+		if err := s.db.QueryRowContext(r.Context(), `SELECT count(*) FROM devices WHERE user_id=? AND token IS NOT NULL`, id).Scan(&used); err != nil {
+			return err
+		}
+		out["devices"], out["limit"] = used, u.Limit
+	}
+	return reply(w, out)
 }
 
 func (s *Server) revokeCode(w http.ResponseWriter, r *http.Request, v *Viewer) error {

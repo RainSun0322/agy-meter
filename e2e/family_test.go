@@ -104,7 +104,7 @@ func TestFamily(t *testing.T) {
 	}
 
 	var code struct{ Unix string }
-	post(t, admin, "POST", base+"/api/admin/deploy", "", &code)
+	post(t, admin, "POST", base+"/api/deploy", "", &code)
 	type machine struct {
 		home string
 		sh   func(string) string

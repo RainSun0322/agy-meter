@@ -233,8 +233,8 @@ function spent(u, pools = []) {
 
 async function overview() {
   const p = can(), [v, u] = await Promise.all([p.quota && get('/api/pools'), p.usage && get('/api/spending')]);
-  if (admin() && !S.only && !v.pools.length && !u.total.calls) {
-    return card(null, null, el('div', { class: 'empty' }, none('没有数据'), button('添加设备', addDevice, 'primary')));
+  if (self().deploy && !S.only && v && !v.pools.length && !u?.total?.calls) {
+    return card(null, null, el('div', { class: 'empty' }, none('没有数据'), adding()));
   }
   return [v && remaining(v), u && spent(u, v?.pools)];
 }
@@ -523,10 +523,10 @@ const actions = (list, dim, name, change) => (admin() || list.some(x => x.usage)
 
 async function devices() {
   const p = can(), [ds, as, files] = await Promise.all([p.devices && get('/api/devices'), p.accounts && get('/api/accounts'), admin() && api('GET', '/api/admin/imports')]);
-  const size = {};
+  const size = {}, acts = [admin() && button('导入用量', importUsage), adding()].filter(Boolean);
   for (const a of as || []) size[a.pool] = (size[a.pool] || 0) + 1;
   return [
-    ds && card('设备', admin() && el('div', { class: 'acts' }, button('导入用量', importUsage), button('添加设备', addDevice, 'primary')), ds.length ? table(ds, [
+    (ds || acts.length > 0) && card('设备', acts.length > 0 && el('div', { class: 'acts' }, acts), ds && (ds.length ? table(ds, [
       ['名称', d => [d.name, sub(system(d))]],
       ['状态', d => [status(d), d.pending > 0 && sub(`待上报 ${d.pending}`), d.problem && trouble(d)]],
       p.accounts && ['账号', d => [d.account || '–', unknown(d)]],
@@ -534,7 +534,7 @@ async function devices() {
       ds.some(d => d.owner) && ['用户', d => d.owner, 'mute'],
       ['版本', d => d.outdated && d.active ? [d.version, el('div', { class: 'sm' }, link('更新', () => update(d)))] : d.version, 'mute'],
       actions(ds, 'device', '管理', editDevice),
-    ]) : none('没有设备')),
+    ]) : none('没有设备'))),
     as && card('账号', null, as.length ? table(as, [
       ['名称', a => [a.name, a.alias && sub(a.email)]],
       ['套餐', a => a.plan || '–', 'mute'],
@@ -631,14 +631,19 @@ function commands() {
         el('div', { class: 'row' }, el('span', { class: 'mute' }, name), el('span', { class: 'opts' }, files.map(([arch, file]) => el('a', { href: c.offline + file }, arch)))))));
     }
     const [text, copy] = copyable(c[S.os]);
-    box.replaceChildren(tabs, text, el('div', { class: 'opts' }, copy, el('span', { class: 'sm mute' }, `${date(c.expires_at)} 前有效`)));
+    box.replaceChildren(tabs, text, el('div', { class: 'opts' }, copy, el('span', { class: 'sm mute' }, `${date(c.expires_at)} 前有效`),
+      c.limit >= 0 && el('span', { class: c.devices < c.limit ? 'sm mute' : 'sm err' }, `已用 ${c.devices} / ${c.limit} 台`)));
   };
   fill();
   return box;
 }
 
+// adding is the button for everybody who may connect devices of their own. A preview only shows that it
+// is there, as the command would be for the administrator.
+const adding = () => self().deploy && el('button', { type: 'button', class: 'btn primary', disabled: !!S.as, onclick: addDevice }, '添加设备');
+
 async function addDevice() {
-  try { S.code = await api('POST', '/api/admin/deploy'); } catch (e) { return toast(e.message); }
+  try { S.code = await api('POST', '/api/deploy'); } catch (e) { return toast(e.message); }
   show('添加设备', commands(), () => { S.code = null; draw(); });
 }
 
@@ -969,7 +974,7 @@ const PAGES = {
   over: { name: '总览', show: p => p.usage || p.quota, draw: overview, live: true },
   quota: { name: '额度', show: p => p.quota, draw: quota, live: true },
   usage: { name: '用量', show: p => p.usage, draw: usage, live: true, bar: controls },
-  devices: { name: '设备与账号', show: p => p.devices || p.accounts, draw: devices, live: true },
+  devices: { name: '设备与账号', show: p => p.devices || p.accounts || self().deploy, draw: devices, live: true },
   users: { name: '子用户', show: () => admin(), draw: users },
   push: { name: '推送', show: p => p.quota && !S.as, draw: push },
   settings: { name: '设置', show: () => !S.as, draw: preferences },
