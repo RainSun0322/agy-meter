@@ -190,11 +190,20 @@ func (x *snapshot) take(tx *sql.Tx) error {
 			at=excluded.at, device_id=excluded.device_id WHERE excluded.at>=at`, x.account, bucket, r.left, ends, x.at, x.device); err != nil {
 			return err
 		}
+		if ends > x.at {
+			if _, err := tx.Exec(`INSERT INTO levels VALUES(?,?,?,?,?,?) ON CONFLICT DO UPDATE SET at=excluded.at, ends=excluded.ends, remaining=excluded.remaining
+				WHERE excluded.at>=at`, x.account, bucket, x.at/slot, x.at, ends, r.left); err != nil {
+				return err
+			}
+		}
 		if r.reset > 0 && strings.HasSuffix(bucket, weekly) {
 			if err := keepWeek(tx, x.account, bucket, r.reset, x.at); err != nil {
 				return err
 			}
 		}
+	}
+	if _, err := tx.Exec(`DELETE FROM levels WHERE account_id=? AND ends<=?`, x.account, x.at-week); err != nil {
+		return err // no window that was running at the same time is left
 	}
 	_, err = tx.Exec(`DELETE FROM held WHERE account_id=? AND at<=?`, x.account, x.at)
 	return err

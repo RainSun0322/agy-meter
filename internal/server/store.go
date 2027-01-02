@@ -80,6 +80,8 @@ CREATE TABLE IF NOT EXISTS told(account_id INTEGER NOT NULL REFERENCES accounts(
   remaining REAL NOT NULL, PRIMARY KEY(account_id, bucket, reset_at, remaining)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS resets(account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, bucket TEXT NOT NULL, ends INTEGER NOT NULL,
   at INTEGER NOT NULL, low REAL NOT NULL, high REAL NOT NULL, doubt INTEGER NOT NULL, sure INTEGER NOT NULL, PRIMARY KEY(account_id, bucket, at)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS levels(account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, bucket TEXT NOT NULL, slot INTEGER NOT NULL,
+  at INTEGER NOT NULL, ends INTEGER NOT NULL, remaining REAL NOT NULL, PRIMARY KEY(account_id, bucket, slot)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS pool_pairs(a INTEGER NOT NULL REFERENCES pools(id) ON DELETE CASCADE, b INTEGER NOT NULL REFERENCES pools(id) ON DELETE CASCADE, PRIMARY KEY(a, b)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS models(model TEXT PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS model_main(model TEXT PRIMARY KEY, main TEXT NOT NULL) WITHOUT ROWID;
@@ -228,8 +230,11 @@ func (s *Server) migrate() error {
 		return err
 	}
 	// Nor do they keep what was told about the running windows.
-	if _, err := s.db.Exec(`INSERT OR IGNORE INTO told SELECT account_id,bucket,reset_at,remaining FROM quota WHERE reset_at>?`, s.now().Unix()); err != nil {
-		return err
+	for _, q := range []string{`INSERT OR IGNORE INTO told SELECT account_id,bucket,reset_at,remaining FROM quota WHERE reset_at>?`,
+		fmt.Sprintf(`INSERT OR IGNORE INTO levels SELECT account_id,bucket,at/%d,at,reset_at,remaining FROM quota WHERE reset_at>?`, slot)} {
+		if _, err := s.db.Exec(q, s.now().Unix()); err != nil {
+			return err
+		}
 	}
 	// They also move accounts between pools without their limits.
 	if err := s.tx(context.Background(), removeEmptyPools); err != nil {

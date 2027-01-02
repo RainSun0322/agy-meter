@@ -951,7 +951,7 @@ func TestOnlyAdministratorsChangeThings(t *testing.T) {
 	// The only exceptions are one's own webhooks and devices.
 	for _, p := range [][2]string{{"GET", "users"}, {"POST", "users"}, {"PUT", "users/1"}, {"DELETE", "users/1"}, {"POST", "users/1/link"}, {"POST", "users/1/deploy"}, {"DELETE", "users/1/deploy"},
 		{"POST", "groups"}, {"PUT", "groups/1"}, {"DELETE", "groups/1"}, {"PUT", "devices/1"}, {"DELETE", "devices/1"}, {"PUT", "accounts/1"}, {"PUT", "pools/1"},
-		{"GET", "settings"}, {"PUT", "settings"}, {"GET", "prices"}, {"PUT", "prices"}, {"POST", "prices/refresh"}} {
+		{"GET", "resets"}, {"PUT", "resets"}, {"GET", "settings"}, {"PUT", "settings"}, {"GET", "prices"}, {"PUT", "prices"}, {"POST", "prices/refresh"}} {
 		if code, _ := bob.do(p[0], "/api/admin/"+p[1], "{}"); code != 403 {
 			t.Errorf("%s %s as sub-user: %d", p[0], p[1], code)
 		}

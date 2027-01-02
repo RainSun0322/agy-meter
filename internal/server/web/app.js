@@ -448,11 +448,11 @@ async function quota() {
 }
 
 /* ---------- banner ---------- */
-// It asks administrators about accounts whose readings do not go with their pool, and names every
-// limit that is exceeded. Once closed, a limit stays away until there is another one, or the same is
-// exceeded again: in a new week, or after it was not in the meantime, for example because Google has
-// reset the quota.
-let alerts = [], odd = [], closed = {}, asking = 0;
+// It asks administrators about accounts whose readings do not go with their pool, and about pools that
+// may have been reset when others were. It also names every limit that is exceeded. Once closed, a limit
+// stays away until there is another one, or the same is exceeded again: in a new week, or after it was not
+// in the meantime, for example because Google has reset the quota.
+let alerts = [], odd = [], resets = [], closed = {}, asking = 0;
 try { closed = JSON.parse(localStorage.getItem('closed') || '{}'); } catch { /* private mode */ }
 const idOf = a => `${self().user.id}|${a.pool}|${a.user}|${a.bucket}`, week = 7 * 86400 - 600; // from one start to the next
 const standing = () => alerts.filter(a => {
@@ -468,22 +468,36 @@ const hush = button('关闭', () => {
   banner();
 }, 'small');
 
+// steps is what was left before and after, with as many digits as it takes to see the difference.
+function steps({ before, after }) {
+  const write = (x, digits) => `${+(x * 100).toFixed(digits)}%`;
+  let digits = 1;
+  while (digits < 5 && write(before, digits) === write(after, digits)) digits++;
+  return [write(before, digits), '→', write(after, digits)];
+}
+
 function banner() {
   const ids = alerts.map(idOf), over = ([id]) => ids.includes(id) || !id.startsWith(`${self().user.id}|`), list = standing();
   if (!Object.entries(closed).every(over)) keep(Object.entries(closed).filter(over));
   const answer = (a, name, body, done) => el('button', { class: 'btn small', onclick: act(() => api('PUT', `/api/admin/accounts/${a.id}`, body), done) }, name);
   const question = a => el('li', {}, el('span', {}, `${a.name} 与「${a.pool_name}」的额度不一致，移出额度池？`),
     el('span', { class: 'acts' }, answer(a, '移出', { pool: 0 }, '已移出'), answer(a, '仍共用', { shares: true })));
+  const settle = (q, reset, name) => el('button', { class: 'btn small', onclick: act(() => api('PUT', '/api/admin/resets', { pool: q.pool, at: q.at, families: q.windows.map(x => x.family), reset })) }, name);
+  const change = (x, i, { length }) => x.before && [length > 1 && FAMILY[x.family], ...steps(x)].filter(Boolean).join(' ');
+  const overlooked = q => el('li', {}, el('span', {}, '官方', el('span', { title: date(q.at) }, ago(q.at).replace(/^\d/, ' $&')),
+    `重置了「${q.seen[0]}」${q.seen.length > 1 ? `等 ${q.seen.length} 个额度池` : ''}的 ${q.windows.map(x => FAMILY[x.family] || x.family).join('、')} 额度，「${q.name}」也重置了吗？`),
+    el('span', { class: 'mute' }, dotted(...q.windows.map(change))), el('span', { class: 'acts' }, settle(q, true, '已重置'), settle(q, false, '没有')));
   const limit = a => el('li', {}, state('超出周额度上限', 'var(--des)'), admin() && el('strong', {}, a.name),
     el('span', {}, a.pool_name), el('span', {}, bucketName(a)), el('strong', {}, ofLimit(a)), a.reset_at > 0 && el('span', { class: 'mute' }, reset(a)));
-  $('alerts').hidden = !list.length && !odd.length;
+  $('alerts').hidden = !list.length && !odd.length && !resets.length;
   $('alerts').classList.toggle('ask', !list.length);
-  swap($('alerts'), [el('ul', { class: 'low' }, odd.map(question), list.map(limit)), list.length > 0 && hush].filter(Boolean));
+  swap($('alerts'), [el('ul', { class: 'low' }, odd.map(question), resets.map(overlooked), list.map(limit)), list.length > 0 && hush].filter(Boolean));
 }
 async function warn() {
-  const mine = ++asking, both = await Promise.all([api('GET', '/api/alerts' + (S.as ? `?as=${S.as.user.id}` : '')), admin() ? api('GET', '/api/admin/odd') : []]);
+  const mine = ++asking, questions = path => admin() ? api('GET', path) : [];
+  const all = await Promise.all([api('GET', '/api/alerts' + (S.as ? `?as=${S.as.user.id}` : '')), questions('/api/admin/odd'), questions('/api/admin/resets')]);
   if (mine !== asking || !S.me) return;
-  [alerts, odd] = both;
+  [alerts, odd, resets] = all;
   banner();
 }
 

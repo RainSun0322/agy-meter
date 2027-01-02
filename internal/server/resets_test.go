@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -187,4 +188,204 @@ func TestUseAfterAReset(t *testing.T) {
 	step("the second one", time.Minute, "dad 0/14, kid 0/60, mum 1/10, others 0/17, a Pro plan is $0", "", "")
 	h.now = time.Date(2026, 12, 26, 12, 1, 0, 0, time.UTC)
 	step("the next week", 0, "dad 0/0, kid 0/0, mum 0/0, others 0/0, a Pro plan is $0", "", "")
+}
+
+// asks writes down what administrators are asked about resets: about which pool, from which minute on, what
+// was left before and after, and where it was noticed.
+func (w *world) asks(start time.Time) string {
+	w.t.Helper()
+	var list []question
+	w.admn.ok("GET", "/api/admin/resets", "", &list)
+	var out []string
+	for _, q := range list {
+		text := fmt.Sprintf("%s %d:", q.Name[:1], (q.At-start.Unix())/60)
+		for _, x := range q.Windows {
+			text += fmt.Sprintf(" %s %.4g-%.4g", x.Family, x.Before, x.After)
+		}
+		for _, name := range q.Seen {
+			text += " " + name[:1]
+		}
+		out = append(out, text)
+	}
+	return strings.Join(out, ", ")
+}
+
+// The main account says .3 until minute 50, and at minute 60 that all is left. For the others that is only
+// a question if their own readings do not tell.
+func TestAskAboutOtherPools(t *testing.T) {
+	type at struct {
+		minute int
+		left   float64
+	}
+	for _, x := range []struct {
+		name  string
+		began int // in which minute the week of the other account did
+		says  []at
+		want  string
+	}{
+		{"little was used", -5000, []at{{55, .99}, {65, .996}}, "s 60: gemini 0.99-0.996 m"},
+		{"more was used since", -5000, []at{{55, .99}, {65, .98}}, "s 60: gemini 0.99-0.98 m"},
+		{"a part was used at once", -5000, []at{{55, .7}, {65, .9}}, "s 60: gemini 0.7-0.9 m"},
+		{"not used for a while", -5000, []at{{20, .96}, {700, .955}}, "s 60: gemini 0.96-0.955 m"},
+		{"read earlier", -5000, []at{{51, .96}, {57, .99}, {65, .985}}, "s 57: gemini 0.96-0.99 m"},
+		{"nobody knows how it was before", -5000, []at{{65, .6}}, "s 60: gemini 0-0.6 m"},
+
+		{"not read since", -5000, []at{{55, .99}}, ""},
+		{"the same as before", -5000, []at{{55, .99}, {65, .99}}, ""},
+		{"half of it is gone as before", -5000, []at{{55, .5}, {65, .49}}, ""},
+		{"calls give back", -5000, []at{{55, .5}, {65, .54}}, ""},
+		{"it did not last", -5000, []at{{55, .7}, {65, .95}, {71, .69}}, ""},
+		{"all was left before", -5000, []at{{40, .98}, {46, 1}, {65, .99}}, ""},
+		{"noticed as well", -5000, []at{{55, .5}, {65, 1}}, ""},
+		{"noticed two days later", -5000, []at{{45, .5}, {3000, 1}}, ""},
+		{"its week has begun since", 62, []at{{65, .99}, {70, .98}}, ""},
+		{"its week had just begun", 55, []at{{65, .99}, {70, .98}}, ""},
+	} {
+		w := newWorld(t)
+		d, start := map[string]*dev{"main": w.device(0, "pc"), "spare": w.device(0, "laptop")}, w.now
+		ends := map[string]time.Time{"main": start.Add(100 * time.Hour), "spare": start.Add(time.Duration(x.began)*time.Minute + 7*24*time.Hour)}
+		read := func(name string, a at) {
+			w.now = start.Add(time.Duration(a.minute) * time.Minute)
+			end := ends[name]
+			if a.left == 1 {
+				end = time.Unix(0, 0)
+			}
+			w.week(d[name], name, a.left, end)
+		}
+		both := map[int]func(){0: func() { read("main", at{0, .3}) }, 50: func() { read("main", at{50, .3}) }, 60: func() { read("main", at{60, 1}) }}
+		for _, a := range x.says {
+			both[a.minute] = func() { read("spare", a) }
+		}
+		for _, minute := range slices.Sorted(maps.Keys(both)) {
+			both[minute]()
+		}
+		w.now = w.now.Add(15 * time.Minute)
+		w.s.hooks.evaluate(context.Background(), true)
+		if got := w.asks(start); got != x.want {
+			t.Errorf("%s: %q, want %q", x.name, got, x.want)
+		}
+	}
+}
+
+// What administrators answer settles it, for both families at once if both were reset elsewhere.
+func TestAnswersAboutAReset(t *testing.T) {
+	w, in := newWorld(t), newInbox(t)
+	d, start := map[string]*dev{}, w.now
+	hours := map[string]time.Duration{"main": 90, "spare": 100, "extra": 110, "third": 120} // until the week is over
+	for name := range hours {
+		d[name] = w.device(0, name)
+	}
+	n, calls := 0, []api.Call{}
+	say := func(minute int, name string, five, gemini, claude float64) {
+		t.Helper()
+		w.now = start.Add(time.Duration(minute) * time.Minute)
+		rep := api.Report{Accounts: []api.Account{{Key: key(name), Email: name + "***@gmail.com", Current: true}}, Usage: calls}
+		for i, b := range []string{"gemini-5h", "gemini-weekly", "3p-weekly"} {
+			r := api.Reading{Acct: key(name), Bucket: b, Remaining: []float64{five, gemini, claude}[i], At: w.now.Unix()}
+			if _, r.Window, _ = strings.Cut(b, "-"); r.Remaining < 1 {
+				r.ResetAt = start.Add([]time.Duration{4, hours[name], hours[name] + 1}[i] * time.Hour).Unix()
+			}
+			rep.Quota = append(rep.Quota, r)
+		}
+		if calls = nil; r200(d[name].send(rep)) != nil {
+			t.Fatal("rejected")
+		}
+	}
+	spend := func(name string, usd float64) {
+		n++
+		calls = append(calls, w.call(n, name, "gemini-4-neon", int64(usd/3*1e6), 0))
+	}
+	step := func(when string, want string) {
+		t.Helper()
+		w.now = w.now.Add(time.Minute)
+		w.s.hooks.evaluate(context.Background(), true)
+		if got := w.asks(start); got != want {
+			t.Errorf("%s: asked %q, want %q", when, got, want)
+		}
+	}
+	answer := func(name string, minute int, families string, reset bool) {
+		t.Helper()
+		id := w.pools(w.admn, "").find(t, name+"***@gmail.com").ID
+		w.admn.ok("PUT", "/api/admin/resets", fmt.Sprintf(`{"pool":%d,"at":%d,"families":[%s],"reset":%t}`, id, start.Unix()+int64(minute*60), families, reset), nil)
+		w.s.hooks.deliver(context.Background())
+	}
+	shows := func(name, want string) {
+		t.Helper()
+		var out []string
+		for _, g := range w.pools(w.admn, "").find(t, name+"***@gmail.com").Gauges {
+			if at := int64(-1); len(g.Members) > 0 {
+				if g.RefilledAt > 0 {
+					at = (g.RefilledAt - start.Unix()) / 60
+				}
+				out = append(out, fmt.Sprintf("%s %d: %.3g/%.3g", g.Bucket, at, g.Members[0].USD, g.Members[0].All))
+			}
+		}
+		if got := strings.Join(out, ", "); got != want {
+			t.Errorf("%s: %q, want %q", name, got, want)
+		}
+	}
+
+	say(0, "main", .9, .3, .4)
+	spend("spare", 6)
+	say(10, "spare", .8, .7, .97)
+	say(20, "extra", .9, .98, .5)
+	say(40, "third", .9, .5, .5)
+	w.admn.ok("POST", "/api/webhooks", fmt.Sprintf(`{"name":"h","kind":"json","url":"%s","thresholds":[75,95],"on_reset":true,"buckets":["gemini-weekly"]}`, in.url), nil)
+	w.s.hooks.deliver(context.Background())
+	in.take()
+	say(50, "main", .9, .3, .4)
+	say(60, "main", 1, 1, 1)
+	step("nobody else has said anything", "")
+	spend("spare", 9)
+	say(70, "spare", .95, .9, .96)
+	say(75, "extra", .85, .97, .49)
+	step("both have", "s 60: gemini 0.7-0.9 3p 0.97-0.96 m, e 60: gemini 0.98-0.97 m")
+	shows("spare", "gemini-5h -1: 15/0, gemini-weekly -1: 15/0, 3p-weekly -1: 0/0")
+	say(80, "extra", .85, .93, .49)
+	say(81, "extra", .85, .96, .49)
+	if got := w.asks(start); !strings.Contains(got, "e 60: gemini 0.98-0.97 m") {
+		t.Errorf("a call has just given something back: asked %q", got)
+	}
+
+	w.s.hooks.deliver(context.Background())
+	in.take()
+	answer("spare", 60, `"gemini"`, true) // 75% had been reached before
+	if got := events(in.take()); got != "quota_reset:gemini-weekly:0 quota_low:gemini-weekly:95" {
+		t.Errorf("told %q", got)
+	}
+	step("one family is settled", "s 60: 3p 0.97-0.96 m, e 60: gemini 0.98-0.97 m s")
+	answer("spare", 60, `"gemini","3p"`, true)
+	step("one pool is", "e 60: gemini 0.98-0.97 m s")
+	shows("spare", "gemini-5h 60: 9/15, gemini-weekly 60: 9/15, 3p-weekly 60: 0/0")
+	answer("extra", 60, `"gemini"`, false)
+	step("the other one, too", "")
+	shows("extra", "gemini-5h -1: 0/0, gemini-weekly -1: 0/0, 3p-weekly -1: 0/0")
+
+	// Google gets to another pool two hours later. That does not make it another reset.
+	say(85, "third", .9, .5, .5)
+	say(170, "third", .8, .5, .5)
+	say(180, "third", .9, .5, 1)
+	say(185, "extra", .8, .96, .48)
+	say(186, "spare", .9, .89, .95)
+	step("the same one", "")
+
+	// The next one is. It stays a question when the week of the pool that has noticed it is over.
+	say(2000, "main", .5, .5, .9)
+	say(2400, "main", .5, .5, .9)
+	say(2410, "main", 1, 1, .9)
+	say(2420, "extra", .9, .955, .47)
+	say(2421, "spare", .9, .7, .7)
+	step("another one", "e 2410: gemini 0.96-0.955 m")
+	say(91*60, "main", 1, 1, 1)
+	say(92*60, "spare", .9, .75, .7) // only what calls give back, but that is when things are cleared away
+	step("later", "e 2410: gemini 0.96-0.955 m")
+	w.now = start.Add(110 * time.Hour)
+	step("its own week is over, too", "")
+}
+
+func r200(code int, _ api.Reply) error {
+	if code != 200 {
+		return fmt.Errorf("HTTP %d", code)
+	}
+	return nil
 }

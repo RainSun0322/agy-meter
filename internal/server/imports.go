@@ -532,6 +532,7 @@ func takeBack(tx *sql.Tx, id, now int64) error {
 	for _, q := range quota {
 		acct, _ := strconv.ParseInt(q.Acct, 10, 64)
 		for _, x := range []string{`DELETE FROM quota WHERE account_id=?1 AND bucket=?2 AND at=?3`, `DELETE FROM held WHERE account_id=?1 AND bucket=?2 AND at=?3`, `DELETE FROM weeks WHERE account_id=?1 AND bucket=?2 AND at=?3`,
+			`DELETE FROM levels WHERE account_id=?1 AND bucket=?2 AND at=?3`,
 			`DELETE FROM resets WHERE bucket=?2 AND at=?3 AND ` + strings.Replace(members, "?", "?1", 1)} {
 			if _, err := tx.Exec(x, acct, q.Bucket, q.At); err != nil {
 				return err

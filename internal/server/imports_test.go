@@ -112,7 +112,7 @@ func (w *world) dump(query string) string {
 
 const everything_ = `SELECT (SELECT group_concat(name||user_id) FROM (SELECT * FROM devices ORDER BY id)),(SELECT group_concat(key||email||pool_id) FROM (SELECT * FROM accounts ORDER BY id)),(SELECT group_concat(name) FROM pools),
 	(SELECT group_concat(t||device_id||account_id||model||calls||input) FROM usage),(SELECT group_concat(hex(id)||app) FROM seen),(SELECT group_concat(device_id||account_id||at) FROM last_call),
-	(SELECT group_concat(account_id||bucket||remaining||at) FROM quota),(SELECT group_concat(account_id||bucket||reset_at||at) FROM weeks),(SELECT group_concat(device_id||account_id||current) FROM device_accounts),(SELECT count(*) FROM import_calls),
+	(SELECT group_concat(account_id||bucket||remaining||at) FROM quota),(SELECT group_concat(account_id||bucket||reset_at||at) FROM weeks),(SELECT group_concat(account_id||bucket||remaining||at) FROM levels),(SELECT group_concat(device_id||account_id||current) FROM device_accounts),(SELECT count(*) FROM import_calls),
 	(SELECT group_concat(model||name) FROM models)`
 
 func TestImport(t *testing.T) {
